@@ -92,9 +92,11 @@ if(WIN32)
         src/system/MemoryFootprintWin.cpp
         src/system/DeviceNameWin.cpp
         src/system/AutostartWin.cpp
+        src/system/FolderOpenWin.cpp
         src/system/KeepAwakeWin.cpp
         src/system/ConsoleWin.cpp
         src/system/EnvironmentWin.cpp
+        src/system/FileOpsWin.cpp
     )
 else()
     set(deskhub_platform_os
@@ -103,6 +105,7 @@ else()
         src/system/DeviceNamePosix.cpp
         src/system/ConsolePosix.cpp
         src/system/EnvironmentPosix.cpp
+        src/system/FileOpsPosix.cpp
     )
     if(APPLE)
         list(APPEND deskhub_platform_os src/system/MemoryFootprintApple.cpp)
@@ -123,6 +126,14 @@ else()
         list(APPEND deskhub_platform_os src/system/AutostartMac.mm)
     else()
         list(APPEND deskhub_platform_os src/system/AutostartNone.cpp)
+    endif()
+
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        list(APPEND deskhub_platform_os src/system/FolderOpenLinux.cpp)
+    elseif(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        list(APPEND deskhub_platform_os src/system/FolderOpenMac.cpp)
+    else()
+        list(APPEND deskhub_platform_os src/system/FolderOpenNone.cpp)
     endif()
 
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -178,7 +189,24 @@ else()
     endif()
 endif()
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR (APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS"))
+    set(deskhub_platform_local_socket
+        src/net/LocalSocketPosix.cpp
+        src/host/UnattendedClientPosix.cpp
+    )
+    set(deskhub_platform_local_socket_define DESKHUB_LOCAL_SOCKET=1)
+else()
+    set(deskhub_platform_local_socket
+        src/net/LocalSocketNone.cpp
+        src/host/UnattendedClientNone.cpp
+    )
+    set(deskhub_platform_local_socket_define)
+endif()
+
 add_library(platform STATIC
+    src/system/AppDataFile.cpp
+    ${deskhub_platform_local_socket}
+    src/system/ConfigFileLock.cpp
     ${deskhub_platform_os}
     ${deskhub_platform_quic}
     ${deskhub_platform_pty}
@@ -188,9 +216,14 @@ add_library(platform STATIC
     src/audio/AudioPlayer.cpp
     src/audio/AudioBroadcaster.cpp
     src/system/TrustStoreFile.cpp
-    src/system/PairedDevicesFile.cpp
+    src/system/RecentDevicesFile.cpp
+    src/system/AuthorizedKeysFile.cpp
+    src/system/AccessRequestsFile.cpp
+    src/system/PairingTokenFile.cpp
+    src/host/PairingInvite.cpp
     src/auth/AuthNegotiation.cpp
     src/client/HostLink.cpp
+    src/client/HostProfiles.cpp
     src/host/TerminalHost.cpp
     src/client/TerminalViewer.cpp
     src/host/FileHost.cpp
@@ -199,20 +232,26 @@ add_library(platform STATIC
     src/system/FileStore.cpp
     src/net/SessionTransport.cpp
     src/client/SourceQuery.cpp
-    src/client/HostProbe.cpp
-    src/client/DeviceStatusPoller.cpp
-    src/client/LanScanner.cpp
     src/client/ScreenViewerLoop.cpp
     src/host/HostNetLoop.cpp
     src/host/ViewerBroadcast.cpp
     src/host/HostEngine.cpp
+    src/host/UnattendedMode.cpp
+    src/host/UnattendedPush.cpp
+    src/host/UnattendedDaemon.cpp
+    src/system/MachineFolder.cpp
     src/ffi/ClientFfi.cpp
     src/ffi/ShareFfi.cpp
-    src/ffi/DiscoveryFfi.cpp
+    src/ffi/SettingsFfi.cpp
+    src/ffi/DevicesFfi.cpp
     src/ffi/SendFfi.cpp
     src/ffi/TerminalFfi.cpp
+    src/ffi/HostProfileFfi.cpp
+    src/ffi/PairingFfi.cpp
 )
 target_include_directories(platform PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_definitions(platform PUBLIC $<$<CONFIG:Debug>:DESKHUB_DEV_BUILD>
+    ${deskhub_platform_local_socket_define})
 target_compile_features(platform PUBLIC cxx_std_20)
 target_link_libraries(platform PUBLIC core)
 
@@ -278,9 +317,9 @@ if(APPLE)
 endif()
 
 deskhub_target_warnings(platform)
+deskhub_target_hardening(platform)
 if(WIN32)
-    target_link_libraries(platform PUBLIC ws2_32 psapi ole32)
-    target_compile_options(platform PRIVATE /sdl)
+    target_link_libraries(platform PUBLIC ws2_32 psapi ole32 shell32 crypt32 advapi32)
 endif()
 
 if(DESKHUB_PORTAL_FOUND)
@@ -304,24 +343,28 @@ if(DESKHUB_PLATFORM_TESTS)
         tests/support/TestSupport.cpp
 
         tests/diag/LogFileTests.cpp
-        tests/ffi/DiscoveryFfiTests.cpp
         tests/ffi/FfiTextTests.cpp
         tests/ffi/TerminalFfiTests.cpp
         tests/input/LocalInputGateTests.cpp
         tests/media/AudioBroadcasterTests.cpp
         tests/media/OpusCodecTests.cpp
+        tests/client/HostProfilesTests.cpp
         tests/net/NetAddrTests.cpp
         tests/net/SourceQueryTests.cpp
-        tests/net/HostProbeTests.cpp
-        tests/net/LanScannerTests.cpp
         tests/net/UdpSocketTests.cpp
+        tests/net/LocalSocketTests.cpp
         tests/system/AppDataFileTests.cpp
+        tests/system/MachineFolderTests.cpp
+        tests/host/UnattendedPushTests.cpp
+        tests/host/UnattendedDaemonTests.cpp
         tests/system/HostIdentityTests.cpp
         tests/system/AuthProofTests.cpp
+        tests/system/AccessRequestsFileTests.cpp
+        tests/system/PairingTokenFileTests.cpp
         tests/system/PtyTests.cpp
         tests/net/QuicEndpointTests.cpp
         tests/net/SessionTransportTests.cpp
-        tests/session/SharingHostTests.cpp
+        tests/net/TransportAdmissionTests.cpp
         tests/session/ScreenHostCallbackTests.cpp
         tests/session/AuthNegotiationTests.cpp
         tests/session/HostLinkTests.cpp
@@ -333,7 +376,12 @@ if(DESKHUB_PLATFORM_TESTS)
         tests/system/RandomTests.cpp
     )
     target_link_libraries(platform_tests PRIVATE platform)
+    if(DESKHUB_QUIC)
+        target_link_libraries(platform_tests PRIVATE deskhub::quiche)
+    endif()
     target_include_directories(platform_tests PRIVATE tests)
+    target_compile_definitions(platform_tests PRIVATE
+        DESKHUB_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
     deskhub_target_warnings(platform_tests)
 
     include(CTest)

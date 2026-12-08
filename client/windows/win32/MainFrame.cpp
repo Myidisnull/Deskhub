@@ -5,13 +5,16 @@
 #include <wx/hyperlink.h>
 #include <wx/init.h>
 #include <wx/listctrl.h>
+#include <wx/notifmsg.h>
 #include <wx/scrolwin.h>
 #include <wx/clipbrd.h>
 #include <wx/simplebook.h>
 #include <wx/spinctrl.h>
 #include <wx/taskbar.h>
+#include <wx/weakref.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <ctime>
@@ -20,66 +23,100 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #include "MainFrame.h"
 
-#include "PasscodePrompt.h"
+#include "AccessRequestListener.h"
+#include "secure/SecureDesktopStatus.h"
+#include "secure/ServiceControlPipe.h"
+#include "secure/UnattendedAccess.h"
 #include "SourcePickerDialog.h"
 #include "FileSendWindow.h"
 #include "TerminalWindow.h"
 #include "Viewer.h"
 #include "WxUi.h"
+#include "deskhub/auth/PairingTokens.h"
 #include "deskhub/media/QualityPreset.h"
 #include "deskhub/media/SourceLabel.h"
 #include "deskhub/net/BindAddress.h"
+#include "deskhub/net/PairingInvite.h"
 #include "deskhub/net/TrustStore.h"
+#include "deskhub/qr/QrCode.h"
 #include "deskhub/session/host/ShareFlow.h"
-#include "deskhub/net/PairedDevices.h"
 #include "deskhub/ui/AutoShareGate.h"
-#include "deskhub/ui/DeviceRows.h"
+#include "deskhub/ui/HostProfiles.h"
 #include "deskhub/ui/HostRows.h"
 #include "deskhub/ui/RecentDevices.h"
+#include "deskhub/ui/SettingsLayout.h"
 #include "deskhub/ui/Strings.h"
 #include "deskhub/ui/UiSettings.h"
 #include "deskhubp/diag/Log.h"
 #include "deskhubp/media/DisplayEnum.h"
-#include "deskhubp/client/DeviceStatusPoller.h"
-#include "deskhubp/client/LanScanner.h"
 #include "deskhubp/net/NetInfo.h"
 #include "deskhubp/net/UdpSocket.h"
+#include "deskhubp/host/PairingInvite.h"
 #include "deskhubp/host/ShareDriver.h"
 #include "deskhubp/host/SharingHost.h"
+#include "deskhubp/client/HostProfiles.h"
+#include "deskhubp/client/SourceQuery.h"
 #include "deskhubp/client/SourceQueryAsync.h"
 #include "deskhubp/host/ShareController.h"
+#include "deskhubp/system/AccessRequestsFile.h"
+#include "deskhubp/system/AuthProof.h"
 #include "deskhubp/system/FileStore.h"
-#include "deskhubp/system/AppDataFile.h"
+#include "deskhubp/system/FolderOpen.h"
 #include "deskhubp/system/Clock.h"
 #include "deskhubp/system/Autostart.h"
 #include "deskhubp/system/DeviceName.h"
 #include "deskhubp/system/HostIdentity.h"
-#include "deskhubp/system/PairedDevicesFile.h"
+#include "deskhubp/system/PairingTokenFile.h"
+#include "deskhubp/system/TrustStoreFile.h"
+#include "deskhubp/system/RecentDevicesFile.h"
+#include "deskhubp/system/AuthorizedKeysFile.h"
 #include "deskhubp/system/UiSettingsStore.h"
 
 namespace {
 
 namespace ui = deskhub::ui;
 
-constexpr const char* kRecentDevicesFile = "recent-devices.txt";
-
 constexpr int kHostTimerId = 1;
-constexpr int kScanTimerId = 2;
 constexpr int kClipTimerId = 3;
 constexpr int kAutoShareTimerId = 4;
-constexpr int kRescanDelayMs = int(deskhubp::kLanRescanSecs) * 1000;
-constexpr int kPrimaryButtonH = 46;
+constexpr int kCopiedTimerId = 5;
+constexpr int kCopiedButtonTimerId = 6;
+constexpr int kDevicesTimerId = 7;
+constexpr int kQrTickTimerId = 8;
+constexpr int kQrCopiedTimerId = 9;
+constexpr int kQrTickMs = 1000;
+constexpr int kDevicesPollMs = 1000;
+constexpr int kCopiedRevertMs = 1500;
+constexpr int kQrViewDip = 240;
+constexpr int kQrQuietZoneModules = 4;
 constexpr int kConnectionWindowWidth = 460;
 constexpr int kConnectionWindowCascade = 28;
 constexpr int kListMinH = 130;
-constexpr int kHostListMinH = 150;
+constexpr int kHostListMinH = 170;
+constexpr int kPagePad = 16;
+constexpr int kPageGap = 10;
+constexpr int kSectionGap = 6;
+constexpr int kCardPad = 10;
+constexpr int kPickerPad = 8;
+constexpr int kPickerGap = 6;
+constexpr int kSectionMargin = 8;
+constexpr int kDevicesRowGap = 6;
+constexpr int kSettingsRowGap = 10;
+constexpr int kSettingsAreaPad = 16;
+constexpr int kSidebarLinkInset = 8;
+constexpr int kWindowW = 1240;
+constexpr int kWindowH = 780;
+constexpr int kWindowMinW = 1000;
+constexpr int kWindowMinH = 640;
 constexpr int kBannerWrapWidth = 520;
 
 enum Page { kPageHost = 0,
@@ -91,19 +128,22 @@ enum Page { kPageHost = 0,
 const char* const kPageLabels[kPageCount] = {ui::kSidebarHost, ui::kSidebarClient,
     ui::kSidebarDevices, ui::kSidebarSettings};
 
-const wxColour kSidebarBg(31, 41, 55);
-const wxColour kSidebarHover(55, 65, 81);
-const wxColour kAccent(37, 99, 235);
-const wxColour kNavText(209, 213, 219);
-const wxColour kSidebarFootnote(148, 163, 184);
-const wxColour kOnline(0, 145, 60);
-const wxColour kOffline(200, 40, 40);
-const wxColour kWarning(202, 108, 8);
-const wxColour kRowLine(229, 231, 235);
-const wxColour kViewerRowBg(249, 250, 251);
-const wxColour kBannerIdleBg(243, 244, 246);
-const wxColour kBannerLiveBg(232, 250, 239);
-const wxColour kBannerBusyBg(235, 243, 255);
+const wxColour kSidebarBg = ThemeColour(ui::ThemeColor::Sidebar);
+const wxColour kSidebarHover = ThemeColour(ui::ThemeColor::SidebarHover);
+const wxColour kAccent = ThemeColour(ui::ThemeColor::Accent);
+const wxColour kNavText = ThemeColour(ui::ThemeColor::NavText);
+const wxColour kSidebarFootnote = ThemeColour(ui::ThemeColor::Footnote);
+const wxColour kOnline = ThemeColour(ui::ThemeColor::Online);
+const wxColour kOffline = ThemeColour(ui::ThemeColor::Offline);
+const wxColour kErrorText = ThemeColour(ui::ThemeColor::OfflinePressed);
+const wxColour kOnlineText(0x07, 0x5e, 0x2b);
+const wxColour kWarning = ThemeColour(ui::ThemeColor::Warning);
+const wxColour kRowLine = ThemeColour(ui::ThemeColor::RowLine);
+const wxColour kViewerRowBg = ThemeColour(ui::ThemeColor::ViewerRow);
+const wxColour kBannerIdleBg = ThemeColour(ui::ThemeColor::PanelIdle);
+const wxColour kBannerLiveBg = ThemeColour(ui::ThemeColor::PanelLive);
+const wxColour kBannerBusyBg = ThemeColour(ui::ThemeColor::PanelBusy);
+const wxColour kPortCardBg = ThemeColour(ui::ThemeColor::InfoCard);
 
 enum class HostShareState { kIdle,
     kStarting,
@@ -118,26 +158,13 @@ struct HostStateStyle {
     wxColour background;
 };
 
-struct HostColumn {
-    const char* title;
-    int width;
-    long align;
-    bool mono;
-};
+constexpr int kHostColumnCount = int(ui::kHostColumns.size());
+constexpr int kHostActionsWidth = ui::kHostActionWidth + ui::kHostCellGap + ui::kHostActionWidth;
+constexpr int kPortPointSize = 26;
 
-constexpr int kHostColumnCount = 8;
-constexpr int kHostCellGap = 8;
-constexpr int kHostActionWidth = 104;
-constexpr int kHostAttachWidth = 104;
-constexpr int kHostActionsWidth = kHostActionWidth + kHostCellGap + kHostAttachWidth;
-constexpr int kHostRowHeight = 32;
-constexpr int kHostRowBarWidth = 3;
-
-const HostColumn kHostColumns[kHostColumnCount] = {{"Source", 168, wxALIGN_LEFT, false},
-    {"Size", 88, wxALIGN_LEFT, false}, {"Viewers", 58, wxALIGN_RIGHT, true},
-    {"Client", 132, wxALIGN_LEFT, false}, {"Capture", 60, wxALIGN_RIGHT, true},
-    {"Send", 52, wxALIGN_RIGHT, true}, {"Mbps", 56, wxALIGN_RIGHT, true},
-    {"RTT", 54, wxALIGN_RIGHT, true}};
+long WxAlign(ui::ColumnAlign align) {
+    return align == ui::ColumnAlign::Trailing ? wxALIGN_RIGHT : wxALIGN_LEFT;
+}
 
 struct HostRowView {
     wxPanel* panel = nullptr;
@@ -152,10 +179,10 @@ wxFont MonoFont(const wxWindow* window) {
     return font;
 }
 
-void PaintButton(wxButton* button, const wxColour& background) {
-    button->SetBackgroundColour(background);
-    button->SetForegroundColour(*wxWHITE);
-    button->SetFont(button->GetFont().Bold());
+void PaintStatePill(wxStaticText* label) {
+    label->SetFont(label->GetFont().Bold());
+    label->SetForegroundColour(kOnlineText);
+    label->SetBackgroundColour(kBannerLiveBg);
 }
 
 HostStateStyle StyleFor(HostShareState state) {
@@ -169,46 +196,332 @@ HostStateStyle StyleFor(HostShareState state) {
     return {ui::kShareStateOff, kMutedText, kBannerIdleBg};
 }
 
-struct ProbeResult {
-    bool online = false;
-    uint32_t rttMs = 0;
+struct TableRow {
+    wxPanel* panel = nullptr;
+    wxBoxSizer* cells = nullptr;
 };
 
-void SetHintLabel(wxStaticText* hint, const wxString& text) {
-    hint->SetLabel(text);
-    hint->Wrap(hint->FromDIP(kHintWrapDip));
-    hint->GetParent()->Layout();
-}
-
-wxSizer* MakeHeadingRow(wxWindow* parent, const char* heading, const wxString& action,
-    std::function<void()> onClick) {
-    auto* row = new wxBoxSizer(wxHORIZONTAL);
-    row->Add(MakeHeading(parent, heading), wxSizerFlags().CentreVertical());
-    row->AddStretchSpacer(1);
-
-    auto* button = new wxButton(parent, wxID_ANY, action);
-    button->SetMinSize(parent->FromDIP(wxSize(110, 30)));
-    button->Bind(wxEVT_BUTTON,
-        [onClick = std::move(onClick)](wxCommandEvent&) { onClick(); });
-    row->Add(button, wxSizerFlags().CentreVertical());
+TableRow BeginTableRow(wxWindow* list, const wxColour& background) {
+    TableRow row;
+    row.panel = new wxPanel(list);
+    row.panel->SetBackgroundColour(background);
+    row.cells = new wxBoxSizer(wxHORIZONTAL);
     return row;
 }
 
-void CopyTextToClipboard(HWND owner, const wxString& text) {
-    const std::wstring wide = text.ToStdWstring();
-    if (wide.empty() || !OpenClipboard(owner)) return;
-    EmptyClipboard();
-    const size_t bytes = (wide.size() + 1) * sizeof(wchar_t);
-    if (HGLOBAL handle = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
-        if (void* mem = GlobalLock(handle)) {
-            std::memcpy(mem, wide.c_str(), bytes);
-            GlobalUnlock(handle);
-            if (SetClipboardData(CF_UNICODETEXT, handle)) handle = nullptr;
+wxStaticText* AddTableCell(const TableRow& row, const wxString& value, int width, bool heading) {
+    auto* label = new wxStaticText(row.panel, wxID_ANY, value, wxDefaultPosition,
+        row.panel->FromDIP(wxSize(width, -1)), wxST_ELLIPSIZE_END | wxST_NO_AUTORESIZE);
+    if (heading) {
+        label->SetForegroundColour(kMutedText);
+        label->SetFont(label->GetFont().Bold().Scaled(0.85f));
+    }
+    row.cells->Add(label, wxSizerFlags().CentreVertical().Border(wxRIGHT, row.panel->FromDIP(8)));
+    return label;
+}
+
+void EndTableRow(wxBoxSizer* rows, const TableRow& row) {
+    auto* rowSizer = new wxBoxSizer(wxVERTICAL);
+    rowSizer->Add(row.cells, wxSizerFlags(1).Expand().Border(wxALL, row.panel->FromDIP(8)));
+    row.panel->SetSizer(rowSizer);
+    row.panel->SetMinSize(rowSizer->GetMinSize());
+    rows->Add(row.panel, wxSizerFlags().Expand());
+}
+
+void RelayoutTable(wxWindow* list) {
+    if (auto* scrolled = dynamic_cast<wxScrolledWindow*>(list)) scrolled->FitInside();
+    list->Layout();
+    for (wxWindow* ancestor = list->GetParent(); ancestor != nullptr;
+        ancestor = ancestor->GetParent()) {
+        auto* page = dynamic_cast<wxScrolledWindow*>(ancestor);
+        if (page == nullptr) {
+            ancestor->Layout();
+            continue;
         }
-        if (handle) GlobalFree(handle);
+        page->FitInside();
+        page->Layout();
+        return;
+    }
+}
+
+struct SettingsArea {
+    wxPanel* card = nullptr;
+    wxPanel* body = nullptr;
+    wxBoxSizer* sizer = nullptr;
+    int rowGap = kSettingsRowGap;
+};
+
+SettingsArea MakeSettingsArea(wxWindow* parent, const char* title) {
+    SettingsArea area;
+    area.card = new wxPanel(parent);
+    area.card->SetBackgroundColour(kRowLine);
+    area.body = new wxPanel(area.card);
+    area.body->SetBackgroundColour(*wxWHITE);
+
+    auto* row = new wxBoxSizer(wxHORIZONTAL);
+    auto* bar = new wxWindow(area.body, wxID_ANY, wxDefaultPosition,
+        area.body->FromDIP(wxSize(ui::kSettingsAreaBarWidth, -1)));
+    bar->SetBackgroundColour(kAccent);
+    row->Add(bar, wxSizerFlags().Expand());
+
+    area.sizer = new wxBoxSizer(wxVERTICAL);
+    auto* heading = new wxStaticText(area.body, wxID_ANY, ToWx(title));
+    heading->SetFont(heading->GetFont().Bold().Scaled(1.25f));
+    heading->SetForegroundColour(kHeadingText);
+    area.sizer->Add(heading);
+    row->Add(area.sizer, wxSizerFlags(1).Expand().Border(wxALL, area.body->FromDIP(kSettingsAreaPad)));
+    area.body->SetSizer(row);
+
+    auto* cardSizer = new wxBoxSizer(wxVERTICAL);
+    cardSizer->Add(area.body,
+        wxSizerFlags(1).Expand().Border(wxTOP | wxRIGHT | wxBOTTOM, area.body->FromDIP(1)));
+    area.card->SetSizer(cardSizer);
+    return area;
+}
+
+wxSizerFlags AreaRowFlags(const SettingsArea& area) {
+    return wxSizerFlags().Border(wxTOP, area.body->FromDIP(area.rowGap));
+}
+
+wxSizerFlags AreaWideRowFlags(const SettingsArea& area) {
+    return wxSizerFlags().Expand().Border(wxTOP, area.body->FromDIP(area.rowGap));
+}
+
+wxSizerFlags DevicesSectionFlags(const wxWindow* body) {
+    return wxSizerFlags().Expand().Border(wxTOP, body->FromDIP(kPageGap + kSectionMargin));
+}
+
+SettingsArea BeginDevicesSection(wxPanel* body, wxBoxSizer* page, const char* heading) {
+    SettingsArea section{nullptr, body, new wxBoxSizer(wxVERTICAL), kDevicesRowGap};
+    section.sizer->Add(MakeSection(body, heading));
+    page->Add(section.sizer, DevicesSectionFlags(body));
+    return section;
+}
+
+void AddAreaHint(const SettingsArea& area, const char* hint) {
+    area.sizer->Add(MakeHint(area.body, ToWx(hint)), AreaRowFlags(area));
+}
+
+void AddAreaSection(const SettingsArea& area, const char* heading) {
+    area.sizer->Add(MakeSection(area.body, heading), AreaRowFlags(area));
+}
+
+struct AccessRequestsView {
+    wxPanel* list = nullptr;
+    wxBoxSizer* rows = nullptr;
+    wxStaticText* hint = nullptr;
+};
+
+std::vector<deskhubp::PendingClient> PendingAccessRequests() {
+    const auto requests = deskhubp::ListAccessRequests();
+    return requests ? *requests : std::vector<deskhubp::PendingClient>{};
+}
+
+wxStaticText* MakeErrorLabel(wxWindow* parent, const char* text) {
+    auto* label = new wxStaticText(parent, wxID_ANY, ToWx(text));
+    label->SetForegroundColour(kErrorText);
+    label->Wrap(HintWrapWidth(label));
+    label->Hide();
+    return label;
+}
+
+bool WriteClipboardText(const wxString& text) {
+    if (!OpenClipboard(nullptr)) return false;
+    bool written = false;
+    if (EmptyClipboard()) {
+        const std::wstring wide = text.ToStdWstring();
+        const size_t bytes = (wide.size() + 1) * sizeof(wchar_t);
+        if (HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+            if (void* target = GlobalLock(memory)) {
+                std::memcpy(target, wide.c_str(), bytes);
+                GlobalUnlock(memory);
+                written = SetClipboardData(CF_UNICODETEXT, memory) != nullptr;
+            }
+            if (!written) GlobalFree(memory);
+        }
     }
     CloseClipboard();
+    return written;
 }
+
+std::optional<std::string> ReadClipboardText() {
+    if (!IsClipboardFormatAvailable(CF_UNICODETEXT) || !OpenClipboard(nullptr))
+        return std::nullopt;
+    std::optional<std::string> text;
+    if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
+        if (const auto* wide = static_cast<const wchar_t*>(GlobalLock(data))) {
+            text = std::string(wxString(wide).utf8_str());
+            GlobalUnlock(data);
+        }
+    }
+    CloseClipboard();
+    return text;
+}
+
+void CopyTextToClipboard(const wxString& text) {
+    if (!text.empty()) WriteClipboardText(text);
+}
+
+class QrView final : public wxPanel {
+public:
+    explicit QrView(wxWindow* parent) : wxPanel(parent, wxID_ANY) {
+        SetName("pairing-qr");
+        SetBackgroundStyle(wxBG_STYLE_PAINT);
+        SetMinSize(FromDIP(wxSize(kQrViewDip, kQrViewDip)));
+        Bind(wxEVT_PAINT, &QrView::OnPaint, this);
+    }
+
+    void SetCode(std::optional<deskhub::QrCode> code) {
+        code_ = std::move(code);
+        Refresh();
+    }
+
+private:
+    void OnPaint(wxPaintEvent&) {
+        wxAutoBufferedPaintDC dc(this);
+        dc.SetBackground(*wxWHITE_BRUSH);
+        dc.Clear();
+        if (!code_ || code_->size <= 0) return;
+
+        const wxSize area = GetClientSize();
+        const int cells = code_->size + 2 * kQrQuietZoneModules;
+        const int scale = std::max(1, std::min(area.GetWidth(), area.GetHeight()) / cells);
+        const int originX = (area.GetWidth() - scale * cells) / 2 + scale * kQrQuietZoneModules;
+        const int originY = (area.GetHeight() - scale * cells) / 2 + scale * kQrQuietZoneModules;
+
+        dc.SetPen(*wxTRANSPARENT_PEN);
+        dc.SetBrush(*wxBLACK_BRUSH);
+        for (int y = 0; y < code_->size; ++y) {
+            for (int x = 0; x < code_->size; ++x) {
+                if (!code_->Dark(x, y)) continue;
+                dc.DrawRectangle(originX + x * scale, originY + y * scale, scale, scale);
+            }
+        }
+    }
+
+    std::optional<deskhub::QrCode> code_{};
+};
+
+class QrWindow final : public wxFrame {
+public:
+    QrWindow(wxWindow* parent, std::function<std::string()> makeInvite,
+        std::function<void()> onClosed)
+        : wxFrame(parent, wxID_ANY, ToWx(ui::kQrWindowTitle), wxDefaultPosition, wxDefaultSize,
+              wxCAPTION | wxCLOSE_BOX | wxSYSTEM_MENU | wxFRAME_FLOAT_ON_PARENT),
+          makeInvite_(std::move(makeInvite)),
+          onClosed_(std::move(onClosed)) {
+        SetName("pairing-qr-window");
+        SetBackgroundColour(*wxWHITE);
+        auto* panel = new wxPanel(this);
+        panel->SetBackgroundColour(*wxWHITE);
+        auto* column = new wxBoxSizer(wxVERTICAL);
+
+        view_ = new QrView(panel);
+        column->Add(view_, wxSizerFlags().CentreHorizontal());
+
+        auto* inviteRow = new wxBoxSizer(wxHORIZONTAL);
+        invite_ = new wxStaticText(panel, wxID_ANY, wxString(), wxDefaultPosition, wxDefaultSize,
+            wxST_ELLIPSIZE_MIDDLE | wxST_NO_AUTORESIZE);
+        invite_->SetName("pairing-invite");
+        invite_->SetFont(MonoFont(invite_));
+        invite_->SetMinSize(FromDIP(wxSize(kQrViewDip - ui::kButtonMinWidth - kPageGap, -1)));
+        inviteRow->Add(invite_, wxSizerFlags(1).CentreVertical());
+        copy_ = MakeButton(panel, ToWx(ui::kCopyButton));
+        copy_->SetName("copy-pairing-invite");
+        copy_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { CopyInvite(); });
+        inviteRow->Add(copy_, wxSizerFlags().CentreVertical().Border(wxLEFT, FromDIP(kPageGap)));
+        column->Add(inviteRow, wxSizerFlags().Expand().Border(wxTOP, FromDIP(kPageGap)));
+
+        expiry_ = new wxStaticText(panel, wxID_ANY, wxString());
+        expiry_->SetName("qr-expiry");
+        expiry_->SetForegroundColour(kMutedText);
+        column->Add(expiry_, wxSizerFlags().Border(wxTOP, FromDIP(kPageGap)));
+
+        renew_ = MakeButton(panel, ToWx(ui::kNewQrAction));
+        renew_->SetName("new-qr");
+        PaintButton(renew_, kAccent);
+        renew_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { Renew(); });
+        column->Add(renew_, wxSizerFlags().Expand().Border(wxTOP, FromDIP(kPageGap)));
+
+        auto* hint = new wxStaticText(panel, wxID_ANY, ToWx(ui::kQrHint));
+        hint->SetForegroundColour(kMutedText);
+        hint->Wrap(FromDIP(kQrViewDip));
+        column->Add(hint, wxSizerFlags().Border(wxTOP, FromDIP(kPageGap)));
+
+        auto* padded = new wxBoxSizer(wxVERTICAL);
+        padded->Add(column, wxSizerFlags(1).Expand().Border(wxALL, FromDIP(kPagePad)));
+        panel->SetSizer(padded);
+        auto* frameSizer = new wxBoxSizer(wxVERTICAL);
+        frameSizer->Add(panel, wxSizerFlags(1).Expand());
+        SetSizerAndFit(frameSizer);
+
+        tick_.SetOwner(this, kQrTickTimerId);
+        copied_.SetOwner(this, kQrCopiedTimerId);
+        Bind(wxEVT_TIMER, [this](wxTimerEvent&) { Tick(); }, kQrTickTimerId);
+        Bind(wxEVT_TIMER, [this](wxTimerEvent&) { copy_->SetLabel(ToWx(ui::kCopyButton)); }, kQrCopiedTimerId);
+        Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent&) {
+            tick_.Stop();
+            onClosed_();
+            Destroy();
+        });
+    }
+
+    bool Renew() {
+        const std::string invite = makeInvite_();
+        if (invite.empty()) return false;
+        invite_->SetLabelText(ToWx(invite));
+        view_->SetCode(deskhub::EncodeQr(invite));
+        expiresAt_ = std::chrono::steady_clock::now() +
+                     std::chrono::seconds(deskhub::kPairingTokenTtlSeconds);
+        copy_->Enable();
+        renew_->Hide();
+        Tick();
+        tick_.Start(kQrTickMs);
+        Refit();
+        return true;
+    }
+
+private:
+    void Tick() {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            expiresAt_ - std::chrono::steady_clock::now())
+                              .count();
+        if (left > 0) {
+            expiry_->SetLabel(ToWx(ui::QrExpiryLine((left + 999) / 1000)));
+            return;
+        }
+        tick_.Stop();
+        view_->SetCode(std::nullopt);
+        invite_->SetLabelText(wxString());
+        copy_->Disable();
+        expiry_->SetLabel(ToWx(ui::kQrExpiredNote));
+        expiry_->Wrap(FromDIP(kQrViewDip));
+        renew_->Show();
+        Refit();
+    }
+
+    void CopyInvite() {
+        CopyTextToClipboard(invite_->GetLabelText());
+        copy_->SetLabel(ToWx(ui::kCopiedButton));
+        copied_.StartOnce(kCopiedRevertMs);
+    }
+
+    void Refit() {
+        Layout();
+        GetSizer()->SetSizeHints(this);
+    }
+
+    std::function<std::string()> makeInvite_;
+    std::function<void()> onClosed_;
+    QrView* view_ = nullptr;
+    wxStaticText* invite_ = nullptr;
+    wxButton* copy_ = nullptr;
+    wxStaticText* expiry_ = nullptr;
+    wxButton* renew_ = nullptr;
+    wxTimer tick_;
+    wxTimer copied_;
+    std::chrono::steady_clock::time_point expiresAt_{};
+};
 
 class NavItem final : public wxWindow {
 public:
@@ -299,49 +612,60 @@ private:
     wxWindow* BuildClientPage(wxWindow* parent);
     wxWindow* BuildDevicesPage(wxWindow* parent);
     wxWindow* BuildSettingsPage(wxWindow* parent);
+    void AddSetting(const SettingsArea& area, const ui::SettingsEntry& entry,
+        wxFlexGridSizer*& grid);
+    void AddUnattendedSetting(const SettingsArea& area);
+    void OnUnattendedToggled();
+    bool PushUnattendedConfig();
+    void SyncUnattended();
+    void AddLabelledSetting(const SettingsArea& area, wxFlexGridSizer*& grid, const char* label,
+        wxWindow* control);
+    wxSizer* MakeTransferFolderRow(wxWindow* area, const char* label);
+    void AddThisMachineSection(const SettingsArea& area);
+    void RefreshDeviceNameRow();
+    void AddAllowedClientsSection(const SettingsArea& area);
+    void AddSavedHostsSection(const SettingsArea& area);
     void RefreshPairedDevices();
-    bool AskPairing(const PairingRequest& request);
-    void ForgetSelectedDevice();
     void ForgetEveryDevice();
-    static wxTextCtrl* MakePasscodeCtrl(wxWindow* parent);
+    void AllowClientKey();
+    void CopyWithFeedback(wxButton* button, const wxString& text);
+    void RestoreCopiedButton();
+    void RefreshSavedHosts();
+    void ShowHostProfileError(ui::HostProfileError error);
+    void RemoveSavedHost(const std::string& alias);
+    void ConnectSavedHost(const std::string& endpoint);
 
     void SelectPage(int page);
     void RefreshDeviceList();
-    void ApplyRowStatus(long row, const std::string& addr);
-    void ApplyProbeToRows(const std::string& addr);
-    void RecordProbe(const std::string& addr, bool online, uint32_t rttMs);
-    const ProbeResult* ProbeFor(const std::string& addr) const;
-    void StartPoller();
-    void OnDeviceStatus(const deskhubp::DeviceStatus& status);
-
     void OnShare(ShareTrigger trigger = ShareTrigger::kUser);
-    void StartTenants();
     void BeginAutoShare();
     void OnAutoShareTimer(wxTimerEvent& event);
+    void OnDevicesTimer(wxTimerEvent& event);
     void ReportShareProblem(const wxString& text, const wxString& title);
     bool Sharing() const;
-    bool ScreenSharing() const {
-        return screenSharing_;
-    }
     bool TerminalTicked() const;
     bool FilesTicked() const;
     std::filesystem::path TransferFolder() const;
     void StartHosting(const std::vector<ShareSource>& sources, const ShareOptions& options);
     void OnHostStarted(bool started, const std::string& error, uint16_t port,
-        bool allowInput, const std::string& passcode);
+        bool allowInput);
     void StopHosting();
     void StartFileShare();
     void ChooseTransferFolder();
-    void OpenFileSend(const NetAddr& server, const std::string& passcode);
+    void OpenFileSend(const NetAddr& server);
     void ApplySharingBanner();
     void OnHostTimer(wxTimerEvent& event);
     void OnClipboardTimer(wxTimerEvent& event);
+    void ApplyClipboardSync();
     void RefreshDisplayChoices();
     void OnDisplayChanged(wxDisplayChangedEvent& event);
     void UpdateHostRows(const std::vector<ShareSourceStatus>& rows);
     wxWindow* BuildHostTable(wxWindow* parent);
+    wxScrolledWindow* BuildSourcePicker(wxWindow* parent);
+    void RememberHostServiceTicks();
     wxButton* MakeRowAction(wxWindow* parent, const ui::HostRow& ref);
     wxButton* MakeRowAttach(wxWindow* parent, const ui::HostRow& ref);
+    wxButton* MakeRowOpenFolder(wxWindow* parent);
     void RebuildHostTable();
     void ShowHostTable(bool sharing);
     void RelayoutHostPage();
@@ -349,35 +673,47 @@ private:
     void KickViewer(uint8_t sourceId, const std::string& viewerAddr);
     void ApplyHostState(HostShareState state, const wxString& detail);
     void ShowIdleHostState();
+    void ShowPortCard();
+    void CopySharePort();
+    void ShowQrWindow();
+    void CloseQrWindow();
+    std::string MakePairingInvite();
+    void OnQrWindowClosed();
+    wxWindow* BuildAccessRequestsPanel(wxWindow* parent, AccessRequestsView& view);
+    void RefreshAccessRequests();
+    void RebuildAccessRequestRows(const AccessRequestsView& view,
+        const std::vector<deskhubp::PendingClient>& pending);
+    void AddAccessRequestRow(const AccessRequestsView& view,
+        const deskhubp::PendingClient& client);
+    void AnnounceNewAccessRequests(const std::vector<deskhubp::PendingClient>& pending);
+    void OnAccessRequestedByEngine();
+    void ApproveRequestRow(const deskhub::Fingerprint& fingerprint);
+    void DenyRequestRow(const deskhub::Fingerprint& fingerprint);
+    void AccessRequestsChanged();
 
+    deskhubp::SourceQueryAsync::UiPost UiPoster() const;
+    SourceQueryRequest ConnectRequest();
     void StartConnect(const std::string& addr);
-    void OpenShell(const NetAddr& server, const std::string& passcode);
-    std::string ClientDeviceName() const;
+    void StartConnectByInvite(const std::string& invite);
+    void LaunchQuery(const NetAddr& server, const std::string& invite, const std::string& addr);
+    void ShowConnectProgress(const std::string& text);
+    void CancelConnect();
+    void OpenShell(const NetAddr& server);
     void SetClientControl(bool on);
     void ForgetConnection(ConnectionFrame* frame);
     void SetClientStatus(const wxString& text, const wxColour& colour);
-    void ConnectWithPrompt(const std::string& addr, std::string passcode);
-    void StartScan();
-    void RescanNow();
-    void RefreshDeviceStatus();
-    void RefreshDevicesNow();
-    void OnScanTimer(wxTimerEvent& event);
-    void OnScanHit(const deskhubp::ScanHit& hit);
-    void OnScanProgress(const deskhubp::ScanProgress& progress);
-    void OnScanFinished(const deskhubp::ScanProgress& progress);
-    void OnListClick(wxMouseEvent& event);
+    void ShowAddressInFields(const std::string& addr);
+    void ConnectToDevice(const std::string& addr);
     void ConnectRow(long row);
-    void OnSourcesReady(const std::string& addr, const std::string& passcode,
-        const deskhubp::ConnectOutcome& outcome);
-    void OpenConnectionWindow(const std::string& addr, const std::string& passcode,
-        const deskhubp::ConnectOutcome& outcome);
+    void OnSourcesReady(const std::string& addr, const deskhubp::ConnectOutcome& outcome);
+    void ConfirmNewHost(const std::string& addr, const deskhub::Fingerprint& fingerprint);
+    void OpenConnectionWindow(const std::string& addr, const deskhubp::ConnectOutcome& outcome);
     ConnectionFrame* ConnectionFor(const std::string& addr) const;
     void CloseEveryConnection();
-    void DeselectAllRows();
     void SaveSettings();
+    void SaveDeviceName();
     void PopulateBindChoice();
     void RebuildHostAddressRows();
-    void SaveRecentDevices();
     void OnClose(wxCloseEvent& event);
 
     wxSimplebook* book_ = nullptr;
@@ -387,45 +723,59 @@ private:
     wxTextCtrl* connectPortCtrl_ = nullptr;
     wxButton* connectBtn_ = nullptr;
     wxStaticText* clientStatus_ = nullptr;
+    wxButton* cancelConnectBtn_ = nullptr;
+    bool connectCancelled_ = false;
     wxListCtrl* deviceList_ = nullptr;
     wxStaticText* deviceHint_ = nullptr;
-    wxWindow* addressForm_ = nullptr;
-    wxWindow* devicesPanel_ = nullptr;
     std::vector<ConnectionFrame*> connections_;
-    wxListCtrl* pairedList_ = nullptr;
+    wxScrolledWindow* pairedList_ = nullptr;
+    wxBoxSizer* pairedRows_ = nullptr;
     wxStaticText* pairedHint_ = nullptr;
-    wxCheckBox* allowPairingCtrl_ = nullptr;
-    wxButton* forgetDeviceBtn_ = nullptr;
-    std::vector<deskhub::PairedDevice> pairedDevices_;
+    std::vector<deskhubp::AuthorizedClient> pairedDevices_;
+    wxTextCtrl* allowClientCtrl_ = nullptr;
+    wxStaticText* allowClientError_ = nullptr;
+    wxWeakRef<wxButton> copiedButton_;
+    wxString copiedButtonLabel_;
+    wxScrolledWindow* savedHostList_ = nullptr;
+    wxBoxSizer* savedHostRows_ = nullptr;
+    wxStaticText* savedHostHint_ = nullptr;
+    wxStaticText* hostProfileError_ = nullptr;
     wxPanel* hostAddrPanel_ = nullptr;
+    wxButton* qrBtn_ = nullptr;
+    QrWindow* qrWindow_ = nullptr;
+    wxWindow* accessRequestsPanel_ = nullptr;
+    AccessRequestsView hostRequests_;
+    AccessRequestsView deviceRequests_;
+    std::optional<uint64_t> accessRequestsSeen_{};
+    std::set<std::string> announcedRequests_;
+    wxStaticText* deviceNameValue_ = nullptr;
     wxPanel* hostBanner_ = nullptr;
     wxWindow* hostBannerBar_ = nullptr;
     wxStaticText* hostStateLabel_ = nullptr;
     wxStaticText* hostStatusLabel_ = nullptr;
+    wxPanel* hostPortPanel_ = nullptr;
+    wxStaticText* hostPortLabel_ = nullptr;
+    wxButton* hostPortCopyBtn_ = nullptr;
     wxStaticText* hostHint_ = nullptr;
-    wxListCtrl* hostPicker_ = nullptr;
+    wxScrolledWindow* hostPickerFrame_ = nullptr;
+    wxBoxSizer* displayChecksBox_ = nullptr;
+    std::vector<wxCheckBox*> displayChecks_;
+    wxCheckBox* hostTerminalCheck_ = nullptr;
+    wxCheckBox* hostFilesCheck_ = nullptr;
     wxWindow* hostTableHolder_ = nullptr;
     wxScrolledWindow* hostTable_ = nullptr;
     std::vector<HostRowView> hostRowViews_;
     wxButton* shareBtn_ = nullptr;
-    wxTextCtrl* clientPasscodeCtrl_ = nullptr;
     wxTextCtrl* deviceNameCtrl_ = nullptr;
-    wxSpinCtrl* fpsCtrl_ = nullptr;
-    wxSpinCtrl* bitrateCtrl_ = nullptr;
-    wxSpinCtrl* portCtrl_ = nullptr;
+    NumberField* fpsCtrl_ = nullptr;
+    NumberField* bitrateCtrl_ = nullptr;
+    NumberField* portCtrl_ = nullptr;
     wxChoice* qualityChoice_ = nullptr;
-    wxCheckBox* allowInputCtrl_ = nullptr;
-    wxTextCtrl* passcodeCtrl_ = nullptr;
     wxChoice* bindChoice_ = nullptr;
-    wxCheckBox* autoShareCtrl_ = nullptr;
-    wxCheckBox* autostartCtrl_ = nullptr;
-    wxCheckBox* startHiddenCtrl_ = nullptr;
-    wxCheckBox* shareAudioCtrl_ = nullptr;
-    wxCheckBox* playAudioCtrl_ = nullptr;
-    wxCheckBox* keepAwakeCtrl_ = nullptr;
-    wxCheckBox* clipboardCtrl_ = nullptr;
+    std::map<ui::SettingField, wxCheckBox*> settingChecks_;
+    wxCheckBox* unattendedCheck_ = nullptr;
+    wxStaticText* unattendedNote_ = nullptr;
     wxStaticText* transferDirLabel_ = nullptr;
-    wxStaticText* hostFilesHint_ = nullptr;
     DeskhubTrayIcon* trayIcon_ = nullptr;
     bool quitting_ = false;
     std::vector<std::string> bindChoices_;
@@ -438,42 +788,34 @@ private:
     bool terminalRequested_ = false;
     bool filesRequested_ = false;
     uint16_t sharePort_ = 0;
-    std::string sharePasscodeNote_;
     std::string shareBindWarning_;
+    std::string shareScreenNote_;
     bool shareViewOnly_ = false;
     std::vector<ui::HostRow> hostRows_;
     std::vector<ui::RecentDevice> recent_;
-    std::vector<deskhubp::ScanHit> scanned_;
-    std::vector<ui::DeviceRow> deviceRows_;
-    std::vector<std::string> scannedThisRound_;
-    std::map<uint64_t, ProbeResult> probes_;
     deskhubp::SourceQueryAsync connectDriver_;
-    deskhubp::DeviceStatusPoller poller_;
-    deskhubp::LanScanner scanner_;
     deskhubp::ShareController share_;
     deskhubp::ShareDriver shareDriver_;
     wxTimer hostTimer_;
-    wxTimer scanTimer_;
     wxTimer clipTimer_;
     wxTimer autoShareTimer_;
+    wxTimer copiedTimer_;
+    wxTimer copiedButtonTimer_;
+    wxTimer devicesTimer_;
     ui::AutoShareGate autoShareGate_;
     ShareTrigger shareTrigger_ = ShareTrigger::kUser;
     bool hosting_ = false;
     bool hostStarting_ = false;
-    bool prompting_ = false;
     std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 };
 
 class ConnectionFrame final : public wxFrame {
 public:
-    ConnectionFrame(MainFrame* owner, std::string address, std::string passcode,
-        deskhub::HostCaps caps, std::vector<deskhub::SourceInfo> sources, bool control);
+    ConnectionFrame(MainFrame* owner, std::string address, deskhub::HostCaps caps, std::vector<deskhub::SourceInfo> sources, bool control);
 
     const std::string& Address() const {
         return address_;
     }
-
-    void ApplyProbe(const ProbeResult* probe);
 
 private:
     void OpenDesktopSession();
@@ -482,7 +824,6 @@ private:
 
     MainFrame* owner_ = nullptr;
     std::string address_;
-    std::string passcode_;
     deskhub::HostCaps caps_{};
     std::vector<deskhub::SourceInfo> sources_;
     bool control_ = false;
@@ -492,7 +833,7 @@ private:
 
 MainFrame::MainFrame() : wxFrame(nullptr, wxID_ANY, ToWx(ui::kAppTitle)) {
     settings_ = deskhubp::LoadUiSettings();
-    recent_ = ui::ParseRecentDevices(deskhubp::ReadAppDataFile(kRecentDevicesFile));
+    recent_ = deskhubp::LoadRecentDevices();
 
     auto* root = new wxBoxSizer(wxHORIZONTAL);
     root->Add(BuildSidebar(), wxSizerFlags().Expand());
@@ -507,18 +848,22 @@ MainFrame::MainFrame() : wxFrame(nullptr, wxID_ANY, ToWx(ui::kAppTitle)) {
     SetIcon(wxICON(deskhub_app_icon));
 
     SetSizer(root);
-    SetMinClientSize(FromDIP(wxSize(1000, 640)));
-    SetClientSize(FromDIP(wxSize(1240, 780)));
+    SetMinClientSize(FromDIP(wxSize(kWindowMinW, kWindowMinH)));
+    SetClientSize(FromDIP(wxSize(kWindowW, kWindowH)));
     Centre();
 
     hostTimer_.SetOwner(this, kHostTimerId);
-    scanTimer_.SetOwner(this, kScanTimerId);
     clipTimer_.SetOwner(this, kClipTimerId);
     autoShareTimer_.SetOwner(this, kAutoShareTimerId);
+    copiedTimer_.SetOwner(this, kCopiedTimerId);
+    copiedButtonTimer_.SetOwner(this, kCopiedButtonTimerId);
+    devicesTimer_.SetOwner(this, kDevicesTimerId);
     Bind(wxEVT_TIMER, &MainFrame::OnHostTimer, this, kHostTimerId);
-    Bind(wxEVT_TIMER, &MainFrame::OnScanTimer, this, kScanTimerId);
     Bind(wxEVT_TIMER, &MainFrame::OnClipboardTimer, this, kClipTimerId);
     Bind(wxEVT_TIMER, &MainFrame::OnAutoShareTimer, this, kAutoShareTimerId);
+    Bind(wxEVT_TIMER, [this](wxTimerEvent&) { ShowPortCard(); }, kCopiedTimerId);
+    Bind(wxEVT_TIMER, [this](wxTimerEvent&) { RestoreCopiedButton(); }, kCopiedButtonTimerId);
+    Bind(wxEVT_TIMER, &MainFrame::OnDevicesTimer, this, kDevicesTimerId);
     Bind(wxEVT_DISPLAY_CHANGED, &MainFrame::OnDisplayChanged, this);
     Bind(wxEVT_CLOSE_WINDOW, &MainFrame::OnClose, this);
 
@@ -534,22 +879,22 @@ MainFrame::MainFrame() : wxFrame(nullptr, wxID_ANY, ToWx(ui::kAppTitle)) {
         return OpenHostTerminalWindow(this, share_.terminalHost(), termId);
     };
     hooks.onRowsChanged = [this] { UpdateHostRows(hostStatus_); };
-    hooks.askPairing = [this](const PairingRequest& request) { return AskPairing(request); };
     hooks.onBannerChanged = [this] { ApplySharingBanner(); };
     hooks.onNothingLeftShared = [this] { StopHosting(); };
     share_.SetHooks(std::move(hooks));
+    SetAccessRequestedListener([this, post = UiPoster()] {
+        post([this] { OnAccessRequestedByEngine(); });
+    });
 
+    SyncUnattended();
+    RefreshAccessRequests();
     RefreshDeviceList();
-    StartPoller();
-    StartScan();
     SelectPage(kPageClient);
     ApplyTrayMode();
 
     if (settings_.autoShare) {
         SelectPage(kPageHost);
         CallAfter([this] { BeginAutoShare(); });
-    } else {
-        CallAfter([this] { StartTenants(); });
     }
 }
 
@@ -622,12 +967,11 @@ wxWindow* MainFrame::BuildSidebar() {
     repoLink->SetVisitedColour(kNavText);
     repoLink->SetHoverColour(*wxWHITE);
     repoLink->SetToolTip(ToWx(ui::kProjectUrl));
-    sizer->Add(repoLink, wxSizerFlags().Border(wxLEFT | wxRIGHT, FromDIP(16)));
+    sizer->Add(repoLink, wxSizerFlags().Border(wxLEFT, FromDIP(kSidebarLinkInset)));
 
     auto* version = new wxStaticText(panel, wxID_ANY, ToWx(ui::VersionLine()));
     version->SetForegroundColour(kSidebarFootnote);
-    sizer->Add(version,
-        wxSizerFlags().Border(wxLEFT | wxRIGHT | wxBOTTOM | wxTOP, FromDIP(16)));
+    sizer->Add(version, wxSizerFlags().Border(wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(kPagePad)));
 
     panel->SetSizer(sizer);
     return panel;
@@ -638,11 +982,15 @@ wxWindow* MainFrame::BuildHostPage(wxWindow* parent) {
     panel->SetBackgroundColour(*wxWHITE);
     panel->SetScrollRate(0, FromDIP(10));
     hostPage_ = panel;
+    auto* outer = new wxBoxSizer(wxVERTICAL);
     auto* sizer = new wxBoxSizer(wxVERTICAL);
-    const wxSizerFlags pad = wxSizerFlags().Border(wxLEFT | wxRIGHT | wxTOP, FromDIP(16));
+    outer->Add(sizer, wxSizerFlags(1).Expand().Border(wxALL, FromDIP(kPagePad)));
+    const wxSizerFlags row = wxSizerFlags().Border(wxTOP, FromDIP(kPageGap));
+    const wxSizerFlags wideRow = wxSizerFlags().Expand().Border(wxTOP, FromDIP(kPageGap));
+    const wxSizerFlags tallRow = wxSizerFlags(1).Expand().Border(wxTOP, FromDIP(kPageGap));
 
-    sizer->Add(MakeHeading(panel, ui::kHostHeading), pad);
-    sizer->Add(MakeHint(panel, ToWx(ui::kHostIpIntro)), pad);
+    sizer->Add(MakeHeading(panel, ui::kHostHeading));
+    sizer->Add(MakeHint(panel, ToWx(ui::kHostIpIntro)), row);
 
     auto* netRow = new wxBoxSizer(wxHORIZONTAL);
     netRow->Add(new wxStaticText(panel, wxID_ANY, ToWx(ui::kBindInterfaceLabel)),
@@ -654,11 +1002,16 @@ wxWindow* MainFrame::BuildHostPage(wxWindow* parent) {
         RebuildHostAddressRows();
     });
     netRow->Add(bindChoice_, wxSizerFlags().CentreVertical().Border(wxLEFT, FromDIP(14)));
-    sizer->Add(netRow, pad);
+    sizer->Add(netRow, row);
 
+    auto* addrRow = new wxBoxSizer(wxHORIZONTAL);
     hostAddrPanel_ = new wxPanel(panel);
-    sizer->Add(hostAddrPanel_,
-        wxSizerFlags().Expand().Border(wxLEFT | wxRIGHT | wxTOP, FromDIP(14)));
+    addrRow->Add(hostAddrPanel_, wxSizerFlags(1).Expand());
+    qrBtn_ = MakeButton(panel, ToWx(ui::kShowQrAction));
+    qrBtn_->SetName("toggle-qr");
+    qrBtn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { ShowQrWindow(); });
+    addrRow->Add(qrBtn_, wxSizerFlags().Top().Border(wxLEFT, FromDIP(14)));
+    sizer->Add(addrRow, wideRow);
     RebuildHostAddressRows();
 
     hostBanner_ = new wxPanel(panel);
@@ -674,45 +1027,82 @@ wxWindow* MainFrame::BuildHostPage(wxWindow* parent) {
     hostStatusLabel_ = new wxStaticText(hostBanner_, wxID_ANY, wxString());
     hostStatusLabel_->SetForegroundColour(kMutedText);
     bannerText->Add(hostStatusLabel_);
-    bannerRow->Add(bannerText, wxSizerFlags(1).Expand().Border(wxALL, FromDIP(10)));
+    bannerRow->Add(bannerText, wxSizerFlags(1).Expand().Border(wxALL, FromDIP(kCardPad)));
 
     hostBanner_->SetSizer(bannerRow);
-    sizer->Add(hostBanner_, wxSizerFlags().Expand().Border(wxLEFT | wxRIGHT | wxTOP, FromDIP(16)));
+    sizer->Add(hostBanner_, wideRow);
 
-    hostPicker_ = new wxListCtrl(panel, wxID_ANY, wxDefaultPosition, wxDefaultSize,
-        wxLC_REPORT | wxLC_NO_HEADER | wxLC_SINGLE_SEL);
-    hostPicker_->InsertColumn(0, "Source", wxLIST_FORMAT_LEFT, FromDIP(560));
-    hostPicker_->SetMinSize(FromDIP(wxSize(-1, kHostListMinH)));
-    const auto onTick = [this](wxListEvent& event) {
-        event.Skip();
-        if (!Sharing()) ShowHostTable(false);
-    };
-    hostPicker_->Bind(wxEVT_LIST_ITEM_CHECKED, onTick);
-    hostPicker_->Bind(wxEVT_LIST_ITEM_UNCHECKED, onTick);
-    sizer->Add(hostPicker_,
-        wxSizerFlags(1).Expand().Border(wxLEFT | wxRIGHT | wxTOP, FromDIP(14)));
+    hostPortPanel_ = new wxPanel(panel);
+    hostPortPanel_->SetBackgroundColour(kPortCardBg);
+    auto* portRow = new wxBoxSizer(wxHORIZONTAL);
+    auto* portText = new wxBoxSizer(wxVERTICAL);
+    auto* portHeading = new wxStaticText(hostPortPanel_, wxID_ANY, ToWx(ui::kUdpPortLabel));
+    portHeading->SetForegroundColour(kMutedText);
+    portText->Add(portHeading);
+    hostPortLabel_ = new wxStaticText(hostPortPanel_, wxID_ANY, wxString());
+    wxFont portFont = MonoFont(hostPortLabel_).Bold();
+    portFont.SetPointSize(kPortPointSize);
+    hostPortLabel_->SetFont(portFont);
+    portText->Add(hostPortLabel_, wxSizerFlags().Border(wxTOP, FromDIP(2)));
+    portRow->Add(portText, wxSizerFlags(1).Expand().Border(wxALL, FromDIP(kCardPad)));
+    hostPortCopyBtn_ = MakeButton(hostPortPanel_, ToWx(ui::kCopyButton));
+    hostPortCopyBtn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { CopySharePort(); });
+    portRow->Add(hostPortCopyBtn_,
+        wxSizerFlags().CentreVertical().Border(wxRIGHT, FromDIP(kCardPad)));
+    hostPortPanel_->SetSizer(portRow);
+    sizer->Add(hostPortPanel_, wideRow);
+
+    hostPickerFrame_ = BuildSourcePicker(panel);
+    sizer->Add(hostPickerFrame_, tallRow);
+
+    accessRequestsPanel_ = BuildAccessRequestsPanel(panel, hostRequests_);
+    sizer->Add(accessRequestsPanel_, wideRow);
 
     hostTableHolder_ = BuildHostTable(panel);
     hostTableHolder_->SetMinSize(FromDIP(wxSize(-1, kHostListMinH)));
-    sizer->Add(hostTableHolder_,
-        wxSizerFlags(1).Expand().Border(wxLEFT | wxRIGHT | wxTOP, FromDIP(14)));
+    sizer->Add(hostTableHolder_, tallRow);
 
     hostHint_ = MakeHint(panel, ToWx(ui::kPickSourcesHint));
-    sizer->Add(hostHint_, pad);
+    sizer->Add(hostHint_, row);
 
-    hostFilesHint_ = MakeHint(panel, wxString());
-    sizer->Add(hostFilesHint_, pad);
-
-    shareBtn_ = new wxButton(panel, wxID_ANY, wxString());
-    shareBtn_->SetMinSize(FromDIP(wxSize(-1, kPrimaryButtonH)));
+    shareBtn_ = MakePrimaryButton(panel, wxString());
     shareBtn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { OnShare(); });
-    sizer->Add(shareBtn_, wxSizerFlags().Expand().Border(wxALL, FromDIP(14)));
+    sizer->Add(shareBtn_, wideRow);
 
-    panel->SetSizer(sizer);
+    panel->SetSizer(outer);
     panel->FitInside();
     ShowIdleHostState();
     RefreshDisplayChoices();
     return panel;
+}
+
+wxScrolledWindow* MainFrame::BuildSourcePicker(wxWindow* parent) {
+    auto* frame = new wxScrolledWindow(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+        wxVSCROLL | wxBORDER_SIMPLE);
+    frame->SetName("source-picker");
+    frame->SetBackgroundColour(*wxWHITE);
+    frame->SetScrollRate(0, FromDIP(10));
+    frame->SetMinSize(FromDIP(wxSize(-1, kHostListMinH)));
+
+    auto* picker = new wxBoxSizer(wxVERTICAL);
+    displayChecksBox_ = new wxBoxSizer(wxVERTICAL);
+    picker->Add(displayChecksBox_, wxSizerFlags().Expand());
+    hostTerminalCheck_ = new wxCheckBox(frame, wxID_ANY, ToWx(ui::kTerminalPickerLabel));
+    hostTerminalCheck_->SetValue(settings_.shareTerminal);
+    hostTerminalCheck_->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { RememberHostServiceTicks(); });
+    picker->Add(hostTerminalCheck_, wxSizerFlags().Border(wxTOP, FromDIP(kPickerGap)));
+    hostFilesCheck_ = new wxCheckBox(frame, wxID_ANY, ToWx(ui::kFilesPickerLabel));
+    hostFilesCheck_->SetValue(settings_.shareFiles);
+    hostFilesCheck_->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) {
+        RememberHostServiceTicks();
+        if (!Sharing()) ShowIdleHostState();
+    });
+    picker->Add(hostFilesCheck_, wxSizerFlags().Border(wxTOP, FromDIP(kPickerGap)));
+
+    auto* padded = new wxBoxSizer(wxVERTICAL);
+    padded->Add(picker, wxSizerFlags().Expand().Border(wxALL, FromDIP(kPickerPad)));
+    frame->SetSizer(padded);
+    return frame;
 }
 
 void MainFrame::PopulateBindChoice() {
@@ -748,134 +1138,239 @@ void MainFrame::RebuildHostAddressRows() {
         holder->Add(new wxStaticText(hostAddrPanel_, wxID_ANY, ToWx(text)));
     } else {
         auto* grid = new wxFlexGridSizer(3, FromDIP(wxSize(14, 10)));
-        grid->AddGrowableCol(1, 1);
         for (const auto& a : shown) {
             grid->Add(new wxStaticText(hostAddrPanel_, wxID_ANY, ToWx(a.name)),
                 wxSizerFlags().CentreVertical());
             auto* ipText = new wxStaticText(hostAddrPanel_, wxID_ANY, ToWx(a.ip));
             ipText->SetFont(ipText->GetFont().Bold());
             grid->Add(ipText, wxSizerFlags().CentreVertical());
-            auto* copy = new wxButton(hostAddrPanel_, wxID_ANY, "Copy");
-            copy->SetMinSize(FromDIP(wxSize(84, 32)));
+            auto* copy = MakeButton(hostAddrPanel_, ToWx(ui::kCopyButton));
             const wxString ip = ToWx(a.ip);
-            copy->Bind(wxEVT_BUTTON, [this, ip](wxCommandEvent&) {
-                CopyTextToClipboard(HWND(GetHandle()), ip);
+            copy->Bind(wxEVT_BUTTON, [ip](wxCommandEvent&) {
+                CopyTextToClipboard(ip);
             });
             grid->Add(copy);
         }
-        holder->Add(grid, wxSizerFlags(1).Expand());
+        holder->Add(grid);
     }
     hostAddrPanel_->SetSizer(holder);
     RelayoutHostPage();
 }
 
-wxTextCtrl* MainFrame::MakePasscodeCtrl(wxWindow* parent) {
-    auto* ctrl = new wxTextCtrl(parent, wxID_ANY, wxString(), wxDefaultPosition,
-        parent->FromDIP(wxSize(64, -1)), wxTE_PROCESS_ENTER,
-        wxTextValidator(wxFILTER_DIGITS));
-    ctrl->SetMaxLength(deskhub::kPasscodeDigits);
-    return ctrl;
+void MainFrame::ShowQrWindow() {
+    if (qrWindow_ != nullptr) {
+        qrWindow_->Show();
+        qrWindow_->Raise();
+        return;
+    }
+    qrWindow_ = new QrWindow(this, [this] { return MakePairingInvite(); }, [this] { OnQrWindowClosed(); });
+    if (!qrWindow_->Renew()) {
+        qrWindow_->Close();
+        wxMessageBox(ToWx(ui::kQrUnavailable), "Deskhub", wxOK | wxICON_WARNING, this);
+        return;
+    }
+    qrWindow_->CentreOnParent();
+    qrWindow_->Show();
+    qrWindow_->Raise();
+}
+
+void MainFrame::CloseQrWindow() {
+    if (qrWindow_ != nullptr) qrWindow_->Close();
+}
+
+void MainFrame::OnQrWindowClosed() {
+    qrWindow_ = nullptr;
+    deskhubp::RevokePairingTokens();
+}
+
+std::string MainFrame::MakePairingInvite() {
+    deskhubp::RevokePairingTokens();
+    const uint16_t port = uint16_t(hosting_ ? sharePort_ : settings_.port);
+    return deskhubp::BuildPairingInvite(port, settings_.bindIp,
+        ui::TruncateDeviceName(deskhubp::SessionDeviceName()));
+}
+
+wxWindow* MainFrame::BuildAccessRequestsPanel(wxWindow* parent, AccessRequestsView& view) {
+    auto* holder = new wxPanel(parent);
+    holder->SetBackgroundColour(*wxWHITE);
+    auto* sizer = new wxBoxSizer(wxVERTICAL);
+
+    sizer->Add(MakeSection(holder, ui::kAccessRequestsHeading));
+
+    view.list = new wxPanel(holder);
+    view.list->SetName("access-requests");
+    view.list->SetBackgroundColour(*wxWHITE);
+    view.rows = new wxBoxSizer(wxVERTICAL);
+    view.list->SetSizer(view.rows);
+    sizer->Add(view.list, wxSizerFlags().Expand().Border(wxTOP, FromDIP(kSectionGap)));
+
+    view.hint = MakeHint(holder, ToWx(ui::kAccessRequestsEmpty));
+    sizer->Add(view.hint, wxSizerFlags().Border(wxTOP, FromDIP(kSectionGap)));
+
+    holder->SetSizer(sizer);
+    RebuildAccessRequestRows(view, PendingAccessRequests());
+    return holder;
+}
+
+void MainFrame::RefreshAccessRequests() {
+    const uint64_t generation = deskhubp::AccessRequestsGeneration();
+    if (accessRequestsSeen_ == generation) return;
+    accessRequestsSeen_ = generation;
+    const std::vector<deskhubp::PendingClient> pending = PendingAccessRequests();
+    RebuildAccessRequestRows(hostRequests_, pending);
+    RebuildAccessRequestRows(deviceRequests_, pending);
+    AnnounceNewAccessRequests(pending);
+}
+
+void MainFrame::OnAccessRequestedByEngine() {
+    accessRequestsSeen_.reset();
+    RefreshAccessRequests();
+}
+
+void MainFrame::AnnounceNewAccessRequests(
+    const std::vector<deskhubp::PendingClient>& pending) {
+    for (const deskhubp::PendingClient& client : pending) {
+        const bool firstSeen =
+            announcedRequests_.insert(deskhub::FormatFingerprint(client.fingerprint)).second;
+        if (!firstSeen) continue;
+        wxNotificationMessage notice(ToWx(ui::kAccessRequestNotificationTitle),
+            ToWx(ui::AccessRequestNotificationBody(client.label, client.address)), this);
+        notice.SetIcon(wxICON(deskhub_app_icon));
+        notice.Show();
+    }
+}
+
+void MainFrame::RebuildAccessRequestRows(const AccessRequestsView& view,
+    const std::vector<deskhubp::PendingClient>& pending) {
+    if (view.list == nullptr) return;
+    view.rows->Clear(true);
+    for (const deskhubp::PendingClient& client : pending)
+        AddAccessRequestRow(view, client);
+    view.hint->Show(pending.empty());
+    RelayoutTable(view.list);
+}
+
+void MainFrame::AddAccessRequestRow(const AccessRequestsView& view,
+    const deskhubp::PendingClient& client) {
+    const TableRow row = BeginTableRow(view.list, *wxWHITE);
+    AddTableCell(row, ToWx(client.label.empty() ? std::string(ui::kUnnamedClient) : client.label),
+        180, false);
+    AddTableCell(row, ToWx(deskhub::ShortFingerprint(client.fingerprint)), 130, false)
+        ->SetToolTip(ToWx(deskhub::FormatFingerprint(client.fingerprint)));
+    AddTableCell(row, ToWx(client.address), 170, false);
+
+    const deskhub::Fingerprint fingerprint = client.fingerprint;
+    auto* approve = MakeRowButton(row.panel, ToWx(ui::kApproveAction), kAccent);
+    approve->SetName("approve-request");
+    approve->Bind(wxEVT_BUTTON, [this, fingerprint](wxCommandEvent&) {
+        CallAfter([this, fingerprint] { ApproveRequestRow(fingerprint); });
+    });
+    row.cells->Add(approve, wxSizerFlags().CentreVertical().Border(wxRIGHT, FromDIP(8)));
+
+    auto* deny = MakeRowButton(row.panel, ToWx(ui::kDenyAction), kOffline);
+    deny->SetName("deny-request");
+    deny->Bind(wxEVT_BUTTON, [this, fingerprint](wxCommandEvent&) {
+        CallAfter([this, fingerprint] { DenyRequestRow(fingerprint); });
+    });
+    row.cells->Add(deny, wxSizerFlags().CentreVertical());
+    EndTableRow(view.rows, row);
+}
+
+void MainFrame::ApproveRequestRow(const deskhub::Fingerprint& fingerprint) {
+    deskhubp::ApproveAccessRequest(fingerprint);
+    SyncUnattended();
+    AccessRequestsChanged();
+}
+
+void MainFrame::DenyRequestRow(const deskhub::Fingerprint& fingerprint) {
+    deskhubp::DenyAccessRequest(fingerprint);
+    AccessRequestsChanged();
+}
+
+void MainFrame::AccessRequestsChanged() {
+    accessRequestsSeen_.reset();
+    RefreshAccessRequests();
+    RefreshPairedDevices();
 }
 
 wxWindow* MainFrame::BuildClientPage(wxWindow* parent) {
     auto* panel = new wxScrolledWindow(parent);
     panel->SetBackgroundColour(*wxWHITE);
     panel->SetScrollRate(0, FromDIP(10));
+    auto* outer = new wxBoxSizer(wxVERTICAL);
     auto* sizer = new wxBoxSizer(wxVERTICAL);
-    const wxSizerFlags pad = wxSizerFlags().Border(wxLEFT | wxRIGHT | wxTOP, FromDIP(16));
+    outer->Add(sizer, wxSizerFlags(1).Expand().Border(wxALL, FromDIP(kPagePad)));
+    const wxSizerFlags row = wxSizerFlags().Border(wxTOP, FromDIP(kPageGap));
+    const wxSizerFlags wideRow = wxSizerFlags().Expand().Border(wxTOP, FromDIP(kPageGap));
 
-    sizer->Add(MakeHeading(panel, ui::kClientHeading), pad);
+    sizer->Add(MakeHeading(panel, ui::kClientHeading));
 
     auto connectNow = [this](wxCommandEvent&) {
+        const std::string typed = ui::TrimAscii(std::string(addrCtrl_->GetValue().utf8_str()));
+        if (deskhub::IsPairingInvite(typed)) {
+            StartConnectByInvite(typed);
+            return;
+        }
         const uint16_t port =
             ui::PortOrDefault(std::string(connectPortCtrl_->GetValue().utf8_str()));
-        StartConnect(ui::AddressWithPort(std::string(addrCtrl_->GetValue().utf8_str()), port));
+        StartConnect(ui::AddressWithPort(typed, port));
     };
 
-    auto* form = new wxPanel(panel);
-    form->SetBackgroundColour(*wxWHITE);
-    auto* formSizer = new wxBoxSizer(wxVERTICAL);
-    addressForm_ = form;
-
     auto* grid = new wxFlexGridSizer(2, FromDIP(wxSize(12, 12)));
-
-    grid->Add(new wxStaticText(form, wxID_ANY, ToWx(ui::kClientIpPrompt)),
+    grid->Add(new wxStaticText(panel, wxID_ANY, ToWx(ui::kClientIpPrompt)),
         wxSizerFlags().CentreVertical());
-    addrCtrl_ = new wxTextCtrl(form, wxID_ANY, wxString(), wxDefaultPosition,
-        FromDIP(wxSize(260, -1)), wxTE_PROCESS_ENTER);
+    const Field<wxTextCtrl> address =
+        MakeTextField(panel, wxString(), ui::kAddressFieldWidth, wxTE_PROCESS_ENTER);
+    addrCtrl_ = address.control;
     addrCtrl_->SetName("address-field");
     addrCtrl_->SetHint(ToWx(ui::kClientIpPlaceholder));
     addrCtrl_->Bind(wxEVT_TEXT_ENTER, connectNow);
-    grid->Add(addrCtrl_, wxSizerFlags().CentreVertical());
-
-    grid->Add(new wxStaticText(form, wxID_ANY, ToWx(ui::kUdpPortLabel)),
+    grid->Add(address.box, wxSizerFlags().CentreVertical());
+    grid->Add(new wxStaticText(panel, wxID_ANY, ToWx(ui::kUdpPortLabel)),
         wxSizerFlags().CentreVertical());
-    connectPortCtrl_ = new wxTextCtrl(form, wxID_ANY,
-        ToWx(std::to_string(deskhub::kDeskhubPort)), wxDefaultPosition,
-        FromDIP(wxSize(80, -1)), wxTE_PROCESS_ENTER);
+    const Field<wxTextCtrl> port = MakeTextField(panel,
+        ToWx(std::to_string(deskhub::kDeskhubPort)), ui::kPortFieldWidth, wxTE_PROCESS_ENTER);
+    connectPortCtrl_ = port.control;
     connectPortCtrl_->Bind(wxEVT_TEXT_ENTER, connectNow);
-    grid->Add(connectPortCtrl_, wxSizerFlags().CentreVertical());
+    grid->Add(port.box, wxSizerFlags().CentreVertical());
+    sizer->Add(grid, row);
 
-    grid->Add(new wxStaticText(form, wxID_ANY, ToWx(ui::kClientPasscodePrompt)),
-        wxSizerFlags().CentreVertical());
-    clientPasscodeCtrl_ = MakePasscodeCtrl(form);
-    clientPasscodeCtrl_->SetName("passcode-field");
-    clientPasscodeCtrl_->SetToolTip(ToWx(ui::kClientPasscodeHint));
-    clientPasscodeCtrl_->Bind(wxEVT_TEXT_ENTER, connectNow);
-    grid->Add(clientPasscodeCtrl_, wxSizerFlags().CentreVertical());
-
-    grid->Add(new wxStaticText(form, wxID_ANY, ToWx(ui::kDeviceNameLabel)),
-        wxSizerFlags().CentreVertical());
-    const std::string initialName =
-        settings_.deviceName.empty() ? deskhubp::LocalDeviceName() : settings_.deviceName;
-    deviceNameCtrl_ = new wxTextCtrl(form, wxID_ANY, ToWx(initialName), wxDefaultPosition,
-        FromDIP(wxSize(260, -1)), wxTE_PROCESS_ENTER);
-    deviceNameCtrl_->SetName("name-field");
-    deviceNameCtrl_->Bind(wxEVT_TEXT_ENTER, connectNow);
-    grid->Add(deviceNameCtrl_, wxSizerFlags().CentreVertical());
-
-    formSizer->Add(grid, wxSizerFlags().Border(wxTOP, FromDIP(16)));
-
-    connectBtn_ = new wxButton(form, wxID_ANY, ToWx(ui::kConnectButton));
+    connectBtn_ = MakePrimaryButton(panel, ToWx(ui::kConnectButton));
     connectBtn_->SetName("connect-button");
-    connectBtn_->SetMinSize(FromDIP(wxSize(-1, kPrimaryButtonH)));
     PaintButton(connectBtn_, kAccent);
     connectBtn_->Bind(wxEVT_BUTTON, connectNow);
-    formSizer->Add(connectBtn_, wxSizerFlags().Expand().Border(wxTOP, FromDIP(16)));
-    form->SetSizer(formSizer);
-    sizer->Add(form, wxSizerFlags().Expand().Border(wxLEFT | wxRIGHT, FromDIP(16)));
+    sizer->Add(connectBtn_, wideRow);
 
+    auto* statusRow = new wxBoxSizer(wxHORIZONTAL);
     clientStatus_ = new wxStaticText(panel, wxID_ANY, wxString());
     clientStatus_->SetName("client-status");
     clientStatus_->SetForegroundColour(kMutedText);
-    sizer->Add(clientStatus_, wxSizerFlags().Centre().Border(wxTOP, FromDIP(8)));
+    statusRow->Add(clientStatus_, wxSizerFlags(1).Top());
+    cancelConnectBtn_ = MakeButton(panel, ToWx(ui::kCancelAction));
+    cancelConnectBtn_->SetName("cancel-connect");
+    cancelConnectBtn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { CancelConnect(); });
+    cancelConnectBtn_->Hide();
+    statusRow->Add(cancelConnectBtn_, wxSizerFlags().Top().Border(wxLEFT, FromDIP(kPageGap)));
+    sizer->Add(statusRow, wideRow);
 
-    auto* devices = new wxPanel(panel);
-    devices->SetBackgroundColour(*wxWHITE);
-    auto* devicesSizer = new wxBoxSizer(wxVERTICAL);
-    devicesPanel_ = devices;
+    sizer->Add(MakeHeading(panel, ui::kDevicesHeading), row);
 
-    devicesSizer->Add(MakeHeadingRow(devices, ui::kDevicesHeading, ToWx(ui::kRefreshNow),
-                          [this] { RefreshDevicesNow(); }),
-        wxSizerFlags().Expand().Border(wxTOP, FromDIP(16)));
-
-    deviceList_ = new wxListCtrl(devices, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+    deviceList_ = new wxListCtrl(panel, wxID_ANY, wxDefaultPosition, wxDefaultSize,
         wxLC_REPORT | wxLC_SINGLE_SEL);
-    deviceList_->InsertColumn(0, "Device", wxLIST_FORMAT_LEFT, FromDIP(170));
-    deviceList_->InsertColumn(1, ToWx(ui::kDeviceColumnWhere), wxLIST_FORMAT_LEFT, FromDIP(120));
-    deviceList_->InsertColumn(2, "Status", wxLIST_FORMAT_LEFT, FromDIP(100));
-    deviceList_->InsertColumn(3, "Ping", wxLIST_FORMAT_RIGHT, FromDIP(70));
-    deviceList_->InsertColumn(4, "Last connected", wxLIST_FORMAT_LEFT, FromDIP(150));
+    deviceList_->InsertColumn(0, ToWx(ui::kDeviceNameLabel), wxLIST_FORMAT_LEFT, FromDIP(180));
+    deviceList_->InsertColumn(1, ToWx(ui::kHostAddressLabel), wxLIST_FORMAT_LEFT, FromDIP(170));
+    deviceList_->InsertColumn(2, "Last connected", wxLIST_FORMAT_LEFT, FromDIP(150));
     deviceList_->SetMinSize(FromDIP(wxSize(-1, kListMinH)));
-    deviceList_->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& event) { OnListClick(event); });
-    devicesSizer->Add(deviceList_, wxSizerFlags(1).Expand().Border(wxTOP, FromDIP(16)));
+    deviceList_->Bind(wxEVT_LIST_ITEM_ACTIVATED, [this](wxListEvent& event) {
+        const long index = event.GetIndex();
+        CallAfter([this, index] { ConnectRow(index); });
+    });
+    sizer->Add(deviceList_, wxSizerFlags(1).Expand().Border(wxTOP, FromDIP(kPageGap)));
 
-    deviceHint_ = MakeHint(devices, ToWx(ui::kLanDevicesEmpty));
-    devicesSizer->Add(deviceHint_, wxSizerFlags().Border(wxTOP | wxBOTTOM, FromDIP(16)));
-    devices->SetSizer(devicesSizer);
-    sizer->Add(devices, wxSizerFlags(1).Expand().Border(wxLEFT | wxRIGHT, FromDIP(16)));
+    deviceHint_ = MakeHint(panel, ToWx(ui::kLanDevicesEmpty));
+    sizer->Add(deviceHint_, row);
 
-    panel->SetSizer(sizer);
+    panel->SetSizer(outer);
     panel->FitInside();
     return panel;
 }
@@ -884,104 +1379,250 @@ wxWindow* MainFrame::BuildDevicesPage(wxWindow* parent) {
     auto* panel = new wxScrolledWindow(parent);
     panel->SetBackgroundColour(*wxWHITE);
     panel->SetScrollRate(0, FromDIP(10));
+    auto* outer = new wxBoxSizer(wxVERTICAL);
     auto* sizer = new wxBoxSizer(wxVERTICAL);
-    const wxSizerFlags pad = wxSizerFlags().Border(wxLEFT | wxRIGHT | wxTOP, FromDIP(16));
+    outer->Add(sizer, wxSizerFlags(1).Expand().Border(wxALL, FromDIP(kPagePad)));
 
-    sizer->Add(MakeHeading(panel, ui::kPairedHeading), pad);
-    sizer->Add(MakeHint(panel, ToWx(ui::kPairedHint)), pad);
+    sizer->Add(MakeHeading(panel, ui::kDevicesHeading));
+    AddThisMachineSection(BeginDevicesSection(panel, sizer, ui::kThisMachineHeading));
+    sizer->Add(BuildAccessRequestsPanel(panel, deviceRequests_), DevicesSectionFlags(panel));
+    AddAllowedClientsSection(BeginDevicesSection(panel, sizer, ui::kPairedHeading));
+    AddSavedHostsSection(BeginDevicesSection(panel, sizer, ui::kSavedHostsHeading));
 
-    pairedList_ = new wxListCtrl(panel, wxID_ANY, wxDefaultPosition, wxDefaultSize,
-        wxLC_REPORT | wxLC_SINGLE_SEL);
-    pairedList_->InsertColumn(0, ToWx(ui::kPairedColumnName), wxLIST_FORMAT_LEFT, FromDIP(200));
-    pairedList_->InsertColumn(1, ToWx(ui::kPairedColumnKey), wxLIST_FORMAT_LEFT, FromDIP(130));
-    pairedList_->InsertColumn(2, ToWx(ui::kPairedColumnPaired), wxLIST_FORMAT_LEFT, FromDIP(150));
-    pairedList_->InsertColumn(3, ToWx(ui::kPairedColumnLastSeen), wxLIST_FORMAT_LEFT,
-        FromDIP(150));
-    pairedList_->SetMinSize(FromDIP(wxSize(-1, kListMinH)));
-    sizer->Add(pairedList_, wxSizerFlags(1).Expand().Border(wxLEFT | wxRIGHT | wxTOP,
-                                FromDIP(16)));
-
-    pairedHint_ = MakeHint(panel, ToWx(ui::kPairedEmpty));
-    sizer->Add(pairedHint_, pad);
-
-    auto* buttons = new wxBoxSizer(wxHORIZONTAL);
-    forgetDeviceBtn_ = new wxButton(panel, wxID_ANY, ToWx(ui::kPairedForget));
-    forgetDeviceBtn_->SetName("forget-device");
-    forgetDeviceBtn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { ForgetSelectedDevice(); });
-    buttons->Add(forgetDeviceBtn_);
-    auto* forgetAll = new wxButton(panel, wxID_ANY, ToWx(ui::kPairedForgetAll));
-    forgetAll->SetName("forget-all-devices");
-    forgetAll->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { ForgetEveryDevice(); });
-    buttons->AddSpacer(FromDIP(8));
-    buttons->Add(forgetAll);
-    sizer->Add(buttons, pad);
-
-    sizer->Add(MakeHint(panel, ToWx(ui::kPairedForgetNote)), pad);
-
-    sizer->AddSpacer(FromDIP(12));
-    allowPairingCtrl_ = new wxCheckBox(panel, wxID_ANY, ToWx(ui::kAllowPairingLabel));
-    allowPairingCtrl_->SetName("allow-pairing");
-    allowPairingCtrl_->SetValue(settings_.allowNewPairings);
-    allowPairingCtrl_->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) {
-        settings_.allowNewPairings = allowPairingCtrl_->GetValue();
-        deskhubp::SaveUiSettings(settings_);
-    });
-    sizer->Add(allowPairingCtrl_, pad);
-    sizer->Add(MakeHint(panel, ToWx(ui::kAllowPairingHint)), pad);
-
-    sizer->AddSpacer(FromDIP(12));
-    sizer->Add(MakeSection(panel, ui::kThisMachineHeading), pad);
-    const std::string name =
-        settings_.deviceName.empty() ? deskhubp::LocalDeviceName() : settings_.deviceName;
-    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity(name);
-    auto* keyText = new wxStaticText(panel, wxID_ANY,
-        ToWx(identity.Valid() ? deskhub::FormatFingerprint(identity.fingerprint)
-                              : std::string(ui::kShareNoHostIdentity)));
-    keyText->SetName("own-fingerprint");
-    sizer->Add(keyText, pad);
-    sizer->Add(MakeHint(panel, ToWx(ui::kThisMachineHint)),
-        wxSizerFlags().Border(wxALL, FromDIP(16)));
-
-    panel->SetSizer(sizer);
+    panel->SetSizer(outer);
     panel->FitInside();
     RefreshPairedDevices();
+    RefreshSavedHosts();
     return panel;
+}
+
+void MainFrame::AddThisMachineSection(const SettingsArea& area) {
+    AddAreaHint(area, ui::kThisMachineHint);
+
+    auto* nameRow = new wxBoxSizer(wxHORIZONTAL);
+    auto* nameLabel = new wxStaticText(area.body, wxID_ANY, ToWx(ui::kDeviceNameLabel));
+    nameLabel->SetForegroundColour(kMutedText);
+    nameRow->Add(nameLabel, wxSizerFlags().CentreVertical().Border(wxRIGHT, FromDIP(kPageGap)));
+    deviceNameValue_ = new wxStaticText(area.body, wxID_ANY, wxString());
+    deviceNameValue_->SetName("this-machine-name");
+    nameRow->Add(deviceNameValue_, wxSizerFlags().CentreVertical());
+    area.sizer->Add(nameRow, AreaRowFlags(area));
+    RefreshDeviceNameRow();
+
+    const deskhubp::HostIdentity hostIdentity = deskhubp::LoadOrCreateHostIdentity();
+    const bool valid = hostIdentity.Valid();
+    const wxString fingerprintText = ToWx(valid
+                                              ? deskhub::FormatFingerprint(hostIdentity.fingerprint)
+                                              : std::string(ui::kShareNoHostIdentity));
+
+    auto* row = new wxBoxSizer(wxHORIZONTAL);
+    auto* fingerprint = new wxTextCtrl(area.body, wxID_ANY, fingerprintText, wxDefaultPosition,
+        wxDefaultSize, wxTE_READONLY | wxBORDER_NONE);
+    fingerprint->SetName("host-fingerprint");
+    fingerprint->SetFont(MonoFont(fingerprint));
+    fingerprint->SetBackgroundColour(*wxWHITE);
+    fingerprint->SetInitialSize(
+        wxSize(fingerprint->GetTextExtent(fingerprintText).x + FromDIP(kPageGap), -1));
+    row->Add(fingerprint, wxSizerFlags().CentreVertical());
+
+    auto* copy = MakeButton(area.body, ToWx(ui::kCopyButton));
+    copy->SetName("copy-host-fingerprint");
+    copy->Enable(valid);
+    copy->Bind(wxEVT_BUTTON, [this, copy, fingerprint](wxCommandEvent&) {
+        CopyWithFeedback(copy, fingerprint->GetValue());
+    });
+    row->Add(copy, wxSizerFlags().CentreVertical().Border(wxLEFT, FromDIP(kPageGap)));
+
+    auto* copyPublicKey = MakeButton(area.body, ToWx(ui::kCopyPublicKeyAction));
+    copyPublicKey->SetName("copy-public-key");
+    copyPublicKey->Enable(valid);
+    copyPublicKey->Bind(wxEVT_BUTTON, [this, copyPublicKey, hostIdentity](wxCommandEvent&) {
+        CopyWithFeedback(copyPublicKey,
+            ToWx(deskhubp::IdentityPublicKeyLine(hostIdentity,
+                ui::TruncateDeviceName(deskhubp::SessionDeviceName()))));
+    });
+    row->Add(copyPublicKey, wxSizerFlags().CentreVertical().Border(wxLEFT, FromDIP(kPageGap)));
+    area.sizer->Add(row, AreaRowFlags(area));
+}
+
+void MainFrame::RefreshDeviceNameRow() {
+    if (deviceNameValue_ == nullptr) return;
+    deviceNameValue_->SetLabel(ToWx(deskhubp::SessionDeviceName()));
+    deviceNameValue_->GetParent()->Layout();
+}
+
+void MainFrame::AddAllowedClientsSection(const SettingsArea& area) {
+    AddAreaHint(area, ui::kPairedHint);
+
+    auto* allowRow = new wxBoxSizer(wxHORIZONTAL);
+    const Field<wxTextCtrl> allowKey =
+        MakeTextField(area.body, wxString(), -1, wxTE_PROCESS_ENTER);
+    allowClientCtrl_ = allowKey.control;
+    allowClientCtrl_->SetName("allow-client-field");
+    allowClientCtrl_->SetHint(ToWx(ui::kAllowClientPlaceholder));
+    allowClientCtrl_->Bind(wxEVT_TEXT_ENTER, [this](wxCommandEvent&) { AllowClientKey(); });
+    allowRow->Add(allowKey.box, wxSizerFlags(1).CentreVertical());
+    auto* allow = MakeButton(area.body, ToWx(ui::kAllowClientAction));
+    allow->SetName("allow-client");
+    allow->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { AllowClientKey(); });
+    allowRow->Add(allow, wxSizerFlags().CentreVertical().Border(wxLEFT, FromDIP(kPageGap)));
+    area.sizer->Add(allowRow, AreaWideRowFlags(area));
+
+    allowClientError_ = MakeErrorLabel(area.body, ui::kAllowClientInvalid);
+    allowClientError_->SetName("allow-client-error");
+    area.sizer->Add(allowClientError_, AreaRowFlags(area));
+
+    pairedList_ = new wxScrolledWindow(area.body, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+        wxVSCROLL | wxHSCROLL | wxBORDER_SIMPLE);
+    pairedList_->SetScrollRate(FromDIP(10), FromDIP(10));
+    pairedRows_ = new wxBoxSizer(wxVERTICAL);
+    pairedList_->SetSizer(pairedRows_);
+    pairedList_->SetMinSize(FromDIP(wxSize(-1, kListMinH)));
+    area.sizer->Add(pairedList_, AreaWideRowFlags(area));
+
+    pairedHint_ = MakeHint(area.body, ToWx(ui::kPairedEmpty));
+    area.sizer->Add(pairedHint_, AreaRowFlags(area));
+
+    auto* forgetAll = MakePrimaryButton(area.body, ToWx(ui::kPairedForgetAll));
+    forgetAll->SetName("forget-all-devices");
+    forgetAll->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { ForgetEveryDevice(); });
+    area.sizer->Add(forgetAll, AreaRowFlags(area));
+    AddAreaHint(area, ui::kPairedForgetNote);
+}
+
+void MainFrame::AllowClientKey() {
+    const std::string keyText =
+        ui::TrimAscii(std::string(allowClientCtrl_->GetValue().utf8_str()));
+    const bool allowed = deskhubp::RememberAuthorizedKey(keyText);
+    allowClientError_->Show(!allowed);
+    if (allowed) allowClientCtrl_->Clear();
+    if (allowed) SyncUnattended();
+    RefreshPairedDevices();
+}
+
+void MainFrame::CopyWithFeedback(wxButton* button, const wxString& text) {
+    CopyTextToClipboard(text);
+    RestoreCopiedButton();
+    copiedButton_ = button;
+    copiedButtonLabel_ = button->GetLabel();
+    button->SetLabel(ToWx(ui::kCopiedButton));
+    copiedButtonTimer_.StartOnce(kCopiedRevertMs);
+}
+
+void MainFrame::RestoreCopiedButton() {
+    copiedButtonTimer_.Stop();
+    if (copiedButton_) copiedButton_->SetLabel(copiedButtonLabel_);
+    copiedButton_ = nullptr;
 }
 
 void MainFrame::RefreshPairedDevices() {
     if (pairedList_ == nullptr) return;
-    pairedDevices_ = deskhubp::LoadPairedDevices().Devices();
+    const auto authorized = deskhubp::ListAuthorizedClients();
+    pairedDevices_ = authorized ? *authorized : std::vector<deskhubp::AuthorizedClient>{};
 
-    pairedList_->DeleteAllItems();
-    for (size_t i = 0; i < pairedDevices_.size(); ++i) {
-        const deskhub::PairedDevice& device = pairedDevices_[i];
-        const long row = pairedList_->InsertItem(long(i),
-            ToWx(device.name.empty() ? std::string("(unnamed)") : device.name));
-        pairedList_->SetItem(row, 1, ToWx(deskhub::ShortFingerprint(device.fingerprint)));
-        pairedList_->SetItem(row, 2, ToWx(FormatUnixMinute(device.pairedUnix)));
-        pairedList_->SetItem(row, 3, ToWx(FormatUnixMinute(device.lastSeenUnix)));
+    pairedRows_->Clear(true);
+    const TableRow header = BeginTableRow(pairedList_, *wxWHITE);
+    AddTableCell(header, ToWx(ui::kPairedColumnName), 200, true);
+    AddTableCell(header, ToWx(ui::kPairedColumnKey), 130, true);
+    header.cells->AddSpacer(FromDIP(ui::kHostActionWidth));
+    EndTableRow(pairedRows_, header);
+    for (const deskhubp::AuthorizedClient& device : pairedDevices_) {
+        const TableRow row = BeginTableRow(pairedList_, *wxWHITE);
+        AddTableCell(row,
+            ToWx(device.label.empty() ? std::string(ui::kUnnamedClient) : device.label), 200,
+            false);
+        AddTableCell(row, ToWx(deskhub::ShortFingerprint(device.fingerprint)), 130, false);
+        auto* forget = MakeRowButton(row.panel, ToWx(ui::kPairedForget), kOffline);
+        forget->SetName("forget-device");
+        const deskhub::Fingerprint fingerprint = device.fingerprint;
+        forget->Bind(wxEVT_BUTTON, [this, fingerprint](wxCommandEvent&) {
+            deskhubp::ForgetAuthorizedClient(fingerprint);
+            SyncUnattended();
+            RefreshPairedDevices();
+        });
+        row.cells->Add(forget, wxSizerFlags().CentreVertical());
+        EndTableRow(pairedRows_, row);
     }
-    SetHintLabel(pairedHint_, ToWx(ui::kPairedEmpty));
     pairedHint_->Show(pairedDevices_.empty());
-    forgetDeviceBtn_->Enable(!pairedDevices_.empty());
+    RelayoutTable(pairedList_);
 }
 
-bool MainFrame::AskPairing(const PairingRequest& request) {
-    wxString body = ToWx(ui::PairingRequestBody(request.name,
-        NetAddr::Unpack(request.addrPacked).ToString(), request.shortKey));
-    wxMessageDialog dialog(this, body, ToWx(ui::kPairingRequestTitle),
-        wxYES_NO | wxNO_DEFAULT | wxICON_QUESTION);
-    dialog.SetYesNoLabels(ToWx(ui::kPairingAllow), ToWx(ui::kPairingDeny));
-    const bool allowed = dialog.ShowModal() == wxID_YES;
-    if (allowed) RefreshPairedDevices();
-    return allowed;
+void MainFrame::AddSavedHostsSection(const SettingsArea& area) {
+    wxWindow* panel = area.body;
+    AddAreaHint(area, ui::kSavedHostsHint);
+
+    savedHostList_ = new wxScrolledWindow(panel, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+        wxVSCROLL | wxHSCROLL | wxBORDER_SIMPLE);
+    savedHostList_->SetScrollRate(FromDIP(10), FromDIP(10));
+    savedHostRows_ = new wxBoxSizer(wxVERTICAL);
+    savedHostList_->SetSizer(savedHostRows_);
+    savedHostList_->SetMinSize(FromDIP(wxSize(-1, kListMinH)));
+    area.sizer->Add(savedHostList_, AreaWideRowFlags(area));
+
+    savedHostHint_ = MakeHint(panel, ToWx(ui::kSavedHostsEmpty));
+    area.sizer->Add(savedHostHint_, AreaRowFlags(area));
+
+    hostProfileError_ = MakeErrorLabel(panel, "");
+    hostProfileError_->SetName("host-profile-error");
+    area.sizer->Add(hostProfileError_, AreaRowFlags(area));
 }
 
-void MainFrame::ForgetSelectedDevice() {
-    const long row = pairedList_->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
-    if (row < 0 || size_t(row) >= pairedDevices_.size()) return;
-    deskhubp::ForgetPairedDevice(pairedDevices_[size_t(row)].fingerprint);
-    RefreshPairedDevices();
+void MainFrame::RefreshSavedHosts() {
+    if (savedHostList_ == nullptr) return;
+    const std::optional<deskhub::TrustStore> store = deskhubp::TryLoadTrustStore();
+    const std::vector<deskhub::TrustedHost> hosts =
+        store ? store->Hosts() : std::vector<deskhub::TrustedHost>{};
+
+    savedHostRows_->Clear(true);
+    const TableRow header = BeginTableRow(savedHostList_, *wxWHITE);
+    AddTableCell(header, ToWx(ui::kHostNameLabel), 150, true);
+    AddTableCell(header, ToWx(ui::kHostLastAddressLabel), 170, true);
+    AddTableCell(header, ToWx(ui::kHostKeyLabel), 130, true);
+    header.cells->AddSpacer(FromDIP(2 * ui::kHostActionWidth + 8));
+    EndTableRow(savedHostRows_, header);
+    for (const deskhub::TrustedHost& host : hosts) {
+        const TableRow row = BeginTableRow(savedHostList_, *wxWHITE);
+        AddTableCell(row, ToWx(host.label), 150, false);
+        AddTableCell(row, ToWx(host.endpoint), 170, false);
+        AddTableCell(row, ToWx(deskhub::ShortFingerprint(host.fingerprint)), 130, false)
+            ->SetToolTip(ToWx(deskhub::FormatFingerprint(host.fingerprint)));
+
+        auto* connect = MakeRowButton(row.panel, ToWx(ui::kConnectButton), kAccent);
+        connect->SetName("connect-saved-host");
+        connect->Bind(wxEVT_BUTTON,
+            [this, endpoint = host.endpoint](wxCommandEvent&) { ConnectSavedHost(endpoint); });
+        row.cells->Add(connect, wxSizerFlags().CentreVertical().Border(wxRIGHT, FromDIP(8)));
+
+        auto* remove = MakeRowButton(row.panel, ToWx(ui::kRemoveHostAction), kOffline);
+        remove->SetName("remove-saved-host");
+        remove->Bind(wxEVT_BUTTON,
+            [this, alias = host.label](wxCommandEvent&) {
+                CallAfter([this, alias] { RemoveSavedHost(alias); });
+            });
+        row.cells->Add(remove, wxSizerFlags().CentreVertical());
+        EndTableRow(savedHostRows_, row);
+    }
+    savedHostHint_->Show(store.has_value() && hosts.empty());
+    if (!store) ShowHostProfileError(ui::HostProfileError::StoreUnreadable);
+    RelayoutTable(savedHostList_);
+}
+
+void MainFrame::ShowHostProfileError(ui::HostProfileError error) {
+    const bool failed = error != ui::HostProfileError::None;
+    hostProfileError_->SetLabel(failed ? ToWx(ui::HostProfileErrorText(error)) : wxString());
+    hostProfileError_->Wrap(HintWrapWidth(hostProfileError_));
+    hostProfileError_->Show(failed);
+    RelayoutTable(savedHostList_);
+}
+
+void MainFrame::RemoveSavedHost(const std::string& alias) {
+    ShowHostProfileError(deskhubp::RemoveHostProfile(alias));
+    RefreshSavedHosts();
+}
+
+void MainFrame::ConnectSavedHost(const std::string& endpoint) {
+    SelectPage(kPageClient);
+    ConnectToDevice(endpoint);
 }
 
 void MainFrame::ForgetEveryDevice() {
@@ -989,128 +1630,172 @@ void MainFrame::ForgetEveryDevice() {
     wxMessageDialog dialog(this, ToWx(ui::kPairedForgetAllPrompt), "Deskhub",
         wxYES_NO | wxNO_DEFAULT | wxICON_WARNING);
     if (dialog.ShowModal() != wxID_YES) return;
-    deskhubp::ForgetAllPairedDevices();
+    deskhubp::ClearAuthorizedKeys();
+    SyncUnattended();
     RefreshPairedDevices();
 }
 
-wxWindow* MainFrame::BuildSettingsPage(wxWindow* parent) {
-    auto* panel = new wxPanel(parent);
-    panel->SetBackgroundColour(*wxWHITE);
-    auto* sizer = new wxBoxSizer(wxVERTICAL);
-    const wxSizerFlags pad = wxSizerFlags().Border(wxLEFT | wxRIGHT | wxTOP, FromDIP(16));
+void MainFrame::AddLabelledSetting(const SettingsArea& area, wxFlexGridSizer*& grid,
+    const char* label, wxWindow* control) {
+    if (grid == nullptr) {
+        grid = new wxFlexGridSizer(2, FromDIP(wxSize(14, 10)));
+        area.sizer->Add(grid, AreaRowFlags(area));
+    }
+    grid->Add(new wxStaticText(area.body, wxID_ANY, ToWx(label)), wxSizerFlags().CentreVertical());
+    grid->Add(control);
+}
 
-    sizer->Add(MakeHeading(panel, ui::kSettingsHeading), pad);
-    sizer->Add(MakeHint(panel, ToWx(ui::kSettingsHint)), pad);
-
-    sizer->AddSpacer(FromDIP(8));
-    sizer->Add(MakeSection(panel, ui::kSettingsSectionVideo), pad);
-    auto* videoGrid = new wxFlexGridSizer(2, FromDIP(wxSize(14, 10)));
-
-    videoGrid->Add(new wxStaticText(panel, wxID_ANY, ToWx(ui::kFpsLabel)),
-        wxSizerFlags().CentreVertical());
-    fpsCtrl_ = new wxSpinCtrl(panel, wxID_ANY, wxString(), wxDefaultPosition, wxDefaultSize,
-        wxSP_ARROW_KEYS, 1, int(ui::kMaxSettingsFps), int(settings_.fps));
-    videoGrid->Add(fpsCtrl_);
-
-    videoGrid->Add(new wxStaticText(panel, wxID_ANY, ToWx(ui::kBitrateLabel)),
-        wxSizerFlags().CentreVertical());
-    bitrateCtrl_ = new wxSpinCtrl(panel, wxID_ANY, wxString(), wxDefaultPosition, wxDefaultSize,
-        wxSP_ARROW_KEYS, 1, int(ui::kMaxSettingsBitrateMbps), int(settings_.bitrateMbps));
-    videoGrid->Add(bitrateCtrl_);
-
-    videoGrid->Add(new wxStaticText(panel, wxID_ANY, ToWx(ui::kQualityLabel)),
-        wxSizerFlags().CentreVertical());
-    qualityChoice_ = new wxChoice(panel, wxID_ANY);
-    for (const auto& preset : deskhub::media::kQualityPresets)
-        qualityChoice_->Append(ToWx(preset.label));
-    qualityChoice_->SetSelection(int(deskhub::media::QualityPresetIndex(settings_.maxDim)));
-    videoGrid->Add(qualityChoice_);
-
-    sizer->Add(videoGrid, wxSizerFlags().Border(wxLEFT | wxRIGHT | wxTOP, FromDIP(16)));
-
-    sizer->AddSpacer(FromDIP(12));
-    sizer->Add(MakeSection(panel, ui::kSettingsSectionConnection), pad);
-    auto* netGrid = new wxFlexGridSizer(2, FromDIP(wxSize(14, 10)));
-
-    netGrid->Add(new wxStaticText(panel, wxID_ANY, ToWx(ui::kUdpPortLabel)),
-        wxSizerFlags().CentreVertical());
-    portCtrl_ = new wxSpinCtrl(panel, wxID_ANY, wxString(), wxDefaultPosition, wxDefaultSize,
-        wxSP_ARROW_KEYS, 1, int(ui::kMaxSettingsPort), int(settings_.port));
-    netGrid->Add(portCtrl_);
-
-    sizer->Add(netGrid, wxSizerFlags().Border(wxLEFT | wxRIGHT | wxTOP, FromDIP(16)));
-
-    sizer->AddSpacer(FromDIP(12));
-    sizer->Add(MakeSection(panel, ui::kSettingsSectionSecurity), pad);
-    auto* securityGrid = new wxFlexGridSizer(2, FromDIP(wxSize(14, 10)));
-    securityGrid->Add(new wxStaticText(panel, wxID_ANY, ToWx(ui::kPasscodeLabel)),
-        wxSizerFlags().CentreVertical());
-    passcodeCtrl_ = MakePasscodeCtrl(panel);
-    passcodeCtrl_->SetValue(ToWx(settings_.passcode));
-    securityGrid->Add(passcodeCtrl_);
-    sizer->Add(securityGrid, wxSizerFlags().Border(wxLEFT | wxRIGHT | wxTOP, FromDIP(16)));
-    sizer->Add(MakeHint(panel, ToWx(ui::kPasscodeHint)),
-        wxSizerFlags().Border(wxLEFT | wxRIGHT | wxTOP, FromDIP(16)));
-    allowInputCtrl_ = new wxCheckBox(panel, wxID_ANY, ToWx(ui::kAllowControlLabel));
-    allowInputCtrl_->SetValue(settings_.allowInput);
-    sizer->Add(allowInputCtrl_, wxSizerFlags().Border(wxLEFT | wxRIGHT | wxTOP, FromDIP(16)));
-
-    sizer->AddSpacer(FromDIP(12));
-    sizer->Add(MakeSection(panel, ui::kSettingsSectionSession), pad);
-    clipboardCtrl_ = new wxCheckBox(panel, wxID_ANY, ToWx(ui::kClipboardSyncLabel));
-    clipboardCtrl_->SetValue(settings_.clipboardSync);
-    sizer->Add(clipboardCtrl_, wxSizerFlags().Border(wxLEFT | wxRIGHT | wxTOP, FromDIP(16)));
-    shareAudioCtrl_ = new wxCheckBox(panel, wxID_ANY, ToWx(ui::kShareAudioLabel));
-    shareAudioCtrl_->SetValue(settings_.shareAudio);
-    sizer->Add(shareAudioCtrl_, wxSizerFlags().Border(wxLEFT | wxRIGHT | wxTOP, FromDIP(16)));
-    playAudioCtrl_ = new wxCheckBox(panel, wxID_ANY, ToWx(ui::kPlayAudioLabel));
-    playAudioCtrl_->SetValue(settings_.playAudio);
-    sizer->Add(playAudioCtrl_, wxSizerFlags().Border(wxLEFT | wxRIGHT | wxTOP, FromDIP(16)));
-    keepAwakeCtrl_ = new wxCheckBox(panel, wxID_ANY, ToWx(ui::kKeepAwakeLabel));
-    keepAwakeCtrl_->SetValue(settings_.keepAwake);
-    sizer->Add(keepAwakeCtrl_, wxSizerFlags().Border(wxLEFT | wxRIGHT | wxTOP, FromDIP(16)));
-
+wxSizer* MainFrame::MakeTransferFolderRow(wxWindow* area, const char* label) {
     auto* folderRow = new wxBoxSizer(wxHORIZONTAL);
-    folderRow->Add(new wxStaticText(panel, wxID_ANY, ToWx(ui::kTransferFolderLabel)),
-        wxSizerFlags().CentreVertical());
-    transferDirLabel_ = new wxStaticText(panel, wxID_ANY, ToWx(deskhubp::PathText(TransferFolder())),
+    folderRow->Add(new wxStaticText(area, wxID_ANY, ToWx(label)), wxSizerFlags().CentreVertical());
+    transferDirLabel_ = new wxStaticText(area, wxID_ANY, ToWx(deskhubp::PathText(TransferFolder())),
         wxDefaultPosition, wxDefaultSize, wxST_ELLIPSIZE_MIDDLE);
     transferDirLabel_->SetForegroundColour(kMutedText);
-    folderRow->Add(transferDirLabel_, wxSizerFlags(1).CentreVertical().Border(wxLEFT,
-                                          FromDIP(8)));
-    auto* folderBtn = new wxButton(panel, wxID_ANY, ToWx(ui::kTransferChooseButton));
+    folderRow->Add(transferDirLabel_,
+        wxSizerFlags(1).CentreVertical().Border(wxLEFT, FromDIP(kPageGap)));
+    auto* folderBtn = MakeButton(area, ToWx(ui::kTransferChooseButton));
     folderBtn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { ChooseTransferFolder(); });
-    folderRow->Add(folderBtn, wxSizerFlags().CentreVertical().Border(wxLEFT, FromDIP(8)));
-    sizer->Add(folderRow, wxSizerFlags().Expand().Border(wxLEFT | wxRIGHT | wxTOP, FromDIP(16)));
+    folderRow->Add(folderBtn, wxSizerFlags().CentreVertical().Border(wxLEFT, FromDIP(kPageGap)));
+    return folderRow;
+}
 
-    sizer->AddSpacer(FromDIP(12));
-    sizer->Add(MakeSection(panel, ui::kSettingsSectionLaunch), pad);
-    autostartCtrl_ = new wxCheckBox(panel, wxID_ANY, ToWx(ui::kAutostartLabel));
-    autostartCtrl_->SetValue(deskhubp::AutostartEnabled());
-    sizer->Add(autostartCtrl_, wxSizerFlags().Border(wxLEFT | wxRIGHT | wxTOP, FromDIP(16)));
-    autoShareCtrl_ = new wxCheckBox(panel, wxID_ANY, ToWx(ui::kAutoShareLabel));
-    autoShareCtrl_->SetValue(settings_.autoShare);
-    sizer->Add(autoShareCtrl_, wxSizerFlags().Border(wxLEFT | wxRIGHT | wxTOP, FromDIP(16)));
-    startHiddenCtrl_ = new wxCheckBox(panel, wxID_ANY, ToWx(ui::kCloseToTrayLabel));
-    startHiddenCtrl_->SetValue(settings_.startHidden);
-    sizer->Add(startHiddenCtrl_, wxSizerFlags().Border(wxLEFT | wxRIGHT | wxTOP, FromDIP(16)));
+void MainFrame::AddSetting(const SettingsArea& area, const ui::SettingsEntry& entry,
+    wxFlexGridSizer*& grid) {
+    const wxSizerFlags pad = AreaRowFlags(area);
+    wxWindow* parent = area.body;
+    Field<wxTextCtrl> name;
+    switch (entry.field) {
+        case ui::SettingField::Fps:
+            fpsCtrl_ = new NumberField(parent, settings_.fps, ui::kMaxSettingsFps);
+            AddLabelledSetting(area, grid, entry.text, fpsCtrl_);
+            return;
+        case ui::SettingField::Bitrate:
+            bitrateCtrl_ =
+                new NumberField(parent, settings_.bitrateMbps, ui::kMaxSettingsBitrateMbps);
+            AddLabelledSetting(area, grid, entry.text, bitrateCtrl_);
+            return;
+        case ui::SettingField::Quality:
+            qualityChoice_ = new wxChoice(parent, wxID_ANY);
+            for (const auto& preset : deskhub::media::kQualityPresets)
+                qualityChoice_->Append(ToWx(preset.label));
+            qualityChoice_->SetSelection(
+                int(deskhub::media::QualityPresetIndex(settings_.maxDim)));
+            AddLabelledSetting(area, grid, entry.text, qualityChoice_);
+            return;
+        case ui::SettingField::Port:
+            portCtrl_ = new NumberField(parent, settings_.port, ui::kMaxSettingsPort);
+            AddLabelledSetting(area, grid, entry.text, portCtrl_);
+            return;
+        case ui::SettingField::DeviceName:
+            name = MakeTextField(parent, ToWx(settings_.deviceName), ui::kAddressFieldWidth);
+            deviceNameCtrl_ = name.control;
+            deviceNameCtrl_->SetName("name-field");
+            deviceNameCtrl_->SetMaxLength(deskhub::kMaxClientNameBytes);
+            deviceNameCtrl_->SetHint(ToWx(deskhubp::LocalDeviceName()));
+            AddLabelledSetting(area, grid, entry.text, name.box);
+            return;
+        case ui::SettingField::TransferFolder:
+            grid = nullptr;
+            area.sizer->Add(MakeTransferFolderRow(parent, entry.text), AreaWideRowFlags(area));
+            return;
+        case ui::SettingField::Permissions:
+            grid = nullptr;
+            AddUnattendedSetting(area);
+            return;
+        case ui::SettingField::None:
+        case ui::SettingField::Count: return;
+        case ui::SettingField::AllowInput:
+        case ui::SettingField::ShareAudio:
+        case ui::SettingField::AutoShare:
+        case ui::SettingField::PlayAudio:
+        case ui::SettingField::ClipboardSync:
+        case ui::SettingField::KeepAwake:
+        case ui::SettingField::Autostart:
+        case ui::SettingField::CloseToTray: break;
+    }
+    grid = nullptr;
+    auto* check = new wxCheckBox(parent, wxID_ANY, ToWx(entry.text));
+    const bool* flag = ui::SettingFlag(settings_, entry.field);
+    check->SetValue(entry.field == ui::SettingField::Autostart ? deskhubp::AutostartEnabled()
+                                                               : flag != nullptr && *flag);
+    check->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { SaveSettings(); });
+    settingChecks_[entry.field] = check;
+    area.sizer->Add(check, pad);
+}
 
-    fpsCtrl_->Bind(wxEVT_SPINCTRL, [this](wxSpinEvent&) { SaveSettings(); });
-    fpsCtrl_->Bind(wxEVT_TEXT, [this](wxCommandEvent&) { SaveSettings(); });
-    bitrateCtrl_->Bind(wxEVT_SPINCTRL, [this](wxSpinEvent&) { SaveSettings(); });
-    bitrateCtrl_->Bind(wxEVT_TEXT, [this](wxCommandEvent&) { SaveSettings(); });
-    portCtrl_->Bind(wxEVT_SPINCTRL, [this](wxSpinEvent&) { SaveSettings(); });
-    portCtrl_->Bind(wxEVT_TEXT, [this](wxCommandEvent&) { SaveSettings(); });
+void MainFrame::AddUnattendedSetting(const SettingsArea& area) {
+    const bool installed = SecureDesktopServiceInstalled();
+    unattendedCheck_ = new wxCheckBox(area.body, wxID_ANY, ToWx(ui::kUnattendedLabel));
+    unattendedCheck_->SetName("unattended-check");
+    unattendedCheck_->SetValue(installed && settings_.unattended);
+    unattendedCheck_->Enable(installed);
+    unattendedCheck_->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { OnUnattendedToggled(); });
+    area.sizer->Add(unattendedCheck_, AreaRowFlags(area));
+    unattendedNote_ = MakeHint(area.body,
+        ToWx(installed ? ui::kUnattendedHintWindows : ui::kUnattendedServiceMissingNote));
+    area.sizer->Add(unattendedNote_, AreaRowFlags(area));
+}
+
+void MainFrame::OnUnattendedToggled() {
+    settings_.unattended = unattendedCheck_->GetValue();
+    const bool accepted = PushUnattendedConfig();
+    if (!accepted) {
+        settings_.unattended = false;
+        unattendedCheck_->SetValue(false);
+    }
+    unattendedNote_->SetLabel(
+        ToWx(accepted ? ui::kUnattendedHintWindows : ui::kUnattendedPushFailedNote));
+    unattendedNote_->GetParent()->Layout();
+    deskhubp::SaveUiSettings(settings_);
+}
+
+bool MainFrame::PushUnattendedConfig() {
+    return PushUnattendedAccess(settings_);
+}
+
+void MainFrame::SyncUnattended() {
+    SyncUnattendedAccess(settings_);
+}
+
+wxWindow* MainFrame::BuildSettingsPage(wxWindow* parent) {
+    auto* panel = new wxScrolledWindow(parent);
+    panel->SetBackgroundColour(*wxWHITE);
+    panel->SetScrollRate(0, FromDIP(10));
+    auto* outer = new wxBoxSizer(wxVERTICAL);
+    auto* sizer = new wxBoxSizer(wxVERTICAL);
+    outer->Add(sizer, wxSizerFlags(1).Expand().Border(wxALL, FromDIP(kPagePad)));
+
+    sizer->Add(MakeHeading(panel, ui::kSidebarSettings));
+
+    SettingsArea area;
+    wxFlexGridSizer* grid = nullptr;
+    for (const ui::SettingsEntry& entry : ui::DesktopSettingsLayout()) {
+        switch (entry.kind) {
+            case ui::SettingsEntryKind::Area:
+                area = MakeSettingsArea(panel, entry.text);
+                sizer->Add(area.card, wxSizerFlags().Expand().Border(wxTOP, FromDIP(kPageGap)));
+                grid = nullptr;
+                break;
+            case ui::SettingsEntryKind::Hint:
+                grid = nullptr;
+                AddAreaHint(area, entry.text);
+                break;
+            case ui::SettingsEntryKind::Section:
+                grid = nullptr;
+                AddAreaSection(area, entry.text);
+                break;
+            case ui::SettingsEntryKind::Setting: AddSetting(area, entry, grid); break;
+        }
+    }
+
+    fpsCtrl_->OnChange([this] { SaveSettings(); });
+    bitrateCtrl_->OnChange([this] { SaveSettings(); });
+    portCtrl_->OnChange([this] { SaveSettings(); });
     qualityChoice_->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) { SaveSettings(); });
-    allowInputCtrl_->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { SaveSettings(); });
-    clipboardCtrl_->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { SaveSettings(); });
-    keepAwakeCtrl_->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { SaveSettings(); });
-    autoShareCtrl_->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { SaveSettings(); });
-    autostartCtrl_->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { SaveSettings(); });
-    startHiddenCtrl_->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { SaveSettings(); });
-    passcodeCtrl_->Bind(wxEVT_TEXT, [this](wxCommandEvent&) { SaveSettings(); });
+    deviceNameCtrl_->Bind(wxEVT_TEXT, [this](wxCommandEvent&) { SaveDeviceName(); });
 
-    panel->SetSizer(sizer);
+    panel->SetSizer(outer);
+    panel->FitInside();
     return panel;
 }
 
@@ -1118,50 +1803,58 @@ void MainFrame::SelectPage(int page) {
     for (int i = 0; i < kPageCount; ++i) pageButtons_[i]->SetSelected(i == page);
     book_->ChangeSelection(size_t(page));
     if (page == kPageHost && !Sharing()) RefreshDisplayChoices();
-    if (page == kPageDevices) RefreshPairedDevices();
+    if (page != kPageDevices) {
+        devicesTimer_.Stop();
+        return;
+    }
+    RefreshDeviceNameRow();
+    RefreshPairedDevices();
+    RefreshSavedHosts();
+    RefreshAccessRequests();
+    devicesTimer_.Start(kDevicesPollMs);
+}
+
+void MainFrame::OnDevicesTimer(wxTimerEvent&) {
+    RefreshAccessRequests();
 }
 
 void MainFrame::RefreshDisplayChoices() {
     std::map<std::string, bool> previousTicks;
-    for (size_t i = 0; i < availableDisplays_.size(); ++i) {
-        if (long(i) >= hostPicker_->GetItemCount()) break;
-        previousTicks[availableDisplays_[i].name] = hostPicker_->IsItemChecked(long(i));
-    }
-    const bool terminalWasTicked = hostPicker_->GetItemCount() == 0 || TerminalTicked();
-    const bool filesWasTicked = hostPicker_->GetItemCount() == 0 || FilesTicked();
+    for (size_t i = 0; i < displayChecks_.size() && i < availableDisplays_.size(); ++i)
+        previousTicks[availableDisplays_[i].name] = displayChecks_[i]->GetValue();
 
+    displayChecksBox_->Clear(true);
+    displayChecks_.clear();
     availableDisplays_ = deskhubp::ListDisplays();
     hostRows_.clear();
     RebuildHostTable();
-    hostPicker_->DeleteAllItems();
-    hostPicker_->EnableCheckBoxes(true);
     for (size_t i = 0; i < availableDisplays_.size(); ++i) {
         const ShareSource& source = availableDisplays_[i];
-        const long row = hostPicker_->InsertItem(long(i),
+        auto* check = new wxCheckBox(hostPickerFrame_, wxID_ANY,
             ToWx(deskhub::media::SourcePickerLabel(source.name, uint8_t(i), source.width,
                 source.height)));
         const auto seen = previousTicks.find(source.name);
-        hostPicker_->CheckItem(row, seen == previousTicks.end() || seen->second);
+        check->SetValue(seen == previousTicks.end() || seen->second);
+        displayChecksBox_->Add(check,
+            wxSizerFlags().Border(wxTOP, i == 0 ? 0 : FromDIP(kPickerGap)));
+        displayChecks_.push_back(check);
     }
-    const long terminalRow = hostPicker_->InsertItem(long(availableDisplays_.size()),
-        ToWx(ui::kTerminalPickerLabel));
-    hostPicker_->CheckItem(terminalRow, terminalWasTicked);
-    const long filesRow = hostPicker_->InsertItem(long(availableDisplays_.size()) + 1,
-        ToWx(ui::kFilesPickerLabel));
-    hostPicker_->CheckItem(filesRow, filesWasTicked);
+    hostPickerFrame_->FitInside();
     ShowHostTable(false);
 }
 
+void MainFrame::RememberHostServiceTicks() {
+    settings_.shareTerminal = TerminalTicked();
+    settings_.shareFiles = FilesTicked();
+    deskhubp::SaveUiSettings(settings_);
+}
+
 bool MainFrame::TerminalTicked() const {
-    const long row = long(availableDisplays_.size());
-    if (row >= hostPicker_->GetItemCount()) return false;
-    return hostPicker_->IsItemChecked(row);
+    return hostTerminalCheck_->GetValue();
 }
 
 bool MainFrame::FilesTicked() const {
-    const long row = long(availableDisplays_.size()) + 1;
-    if (row >= hostPicker_->GetItemCount()) return false;
-    return hostPicker_->IsItemChecked(row);
+    return hostFilesCheck_->GetValue();
 }
 
 std::filesystem::path MainFrame::TransferFolder() const {
@@ -1198,14 +1891,14 @@ wxWindow* MainFrame::BuildHostTable(wxWindow* parent) {
     header->SetBackgroundColour(kBannerIdleBg);
     header->SetMinSize(FromDIP(wxSize(-1, 30)));
     auto* headerRow = new wxBoxSizer(wxHORIZONTAL);
-    headerRow->AddSpacer(FromDIP(kHostRowBarWidth + kHostCellGap));
-    for (const HostColumn& column : kHostColumns) {
+    headerRow->AddSpacer(FromDIP(ui::kHostRowBarWidth + ui::kHostCellGap));
+    for (const ui::HostColumn& column : ui::kHostColumns) {
         auto* title = new wxStaticText(header, wxID_ANY, ToWx(column.title),
-            wxDefaultPosition, FromDIP(wxSize(column.width, -1)), column.align);
+            wxDefaultPosition, FromDIP(wxSize(column.width, -1)), WxAlign(column.align));
         title->SetForegroundColour(kMutedText);
         title->SetFont(title->GetFont().Bold().Scaled(0.85f));
         headerRow->Add(title, wxSizerFlags().CentreVertical().Border(wxRIGHT,
-                                  FromDIP(kHostCellGap)));
+                                  FromDIP(ui::kHostCellGap)));
     }
     headerRow->AddSpacer(FromDIP(kHostActionsWidth));
     header->SetSizer(headerRow);
@@ -1238,19 +1931,16 @@ bool CanAttachLocally(const ui::HostRow& ref) {
 wxButton* MainFrame::MakeRowAction(wxWindow* parent, const ui::HostRow& ref) {
     const bool viewer = ref.viewer;
     if (ref.files) {
-        auto* stop = new wxButton(parent, wxID_ANY, ToWx(ui::kStopDisplayAction));
-        stop->SetMinSize(FromDIP(wxSize(kHostActionWidth, 26)));
-        PaintButton(stop, kOffline);
+        auto* stop = MakeRowButton(parent, ToWx(ui::kStopDisplayAction), kOffline);
         stop->Bind(wxEVT_BUTTON,
             [this](wxCommandEvent&) { share_.StopFilesRow(screenSharing_); });
         stop->Show(!viewer);
         return stop;
     }
     const bool remoteRow = viewer && !IsAttachedLocally(ref);
-    auto* button = new wxButton(parent, wxID_ANY,
-        ToWx(remoteRow ? ui::kDisconnectViewerAction : ui::kStopDisplayAction));
-    button->SetMinSize(FromDIP(wxSize(kHostActionWidth, 26)));
-    PaintButton(button, remoteRow ? kWarning : kOffline);
+    auto* button = MakeRowButton(parent,
+        ToWx(remoteRow ? ui::kDisconnectViewerAction : ui::kStopDisplayAction),
+        remoteRow ? kWarning : kOffline);
 
     if (ref.terminal) {
         const uint32_t termId = ref.termId;
@@ -1277,12 +1967,17 @@ wxButton* MainFrame::MakeRowAction(wxWindow* parent, const ui::HostRow& ref) {
 }
 
 wxButton* MainFrame::MakeRowAttach(wxWindow* parent, const ui::HostRow& ref) {
-    auto* button = new wxButton(parent, wxID_ANY, ToWx(ui::kAttachShellAction));
-    button->SetMinSize(FromDIP(wxSize(kHostAttachWidth, 26)));
-    PaintButton(button, kOffline);
+    auto* button = MakeRowButton(parent, ToWx(ui::kAttachShellAction), kOffline);
     const uint32_t termId = ref.termId;
     button->Bind(wxEVT_BUTTON,
         [this, termId](wxCommandEvent&) { share_.StopAndAttachShell(termId); });
+    return button;
+}
+
+wxButton* MainFrame::MakeRowOpenFolder(wxWindow* parent) {
+    auto* button = MakeRowButton(parent, ToWx(ui::kOpenFolderAction), kAccent);
+    button->Bind(wxEVT_BUTTON,
+        [this](wxCommandEvent&) { deskhubp::OpenFolder(TransferFolder()); });
     return button;
 }
 
@@ -1302,32 +1997,34 @@ void MainFrame::RebuildHostTable() {
         HostRowView view;
         view.panel = new wxPanel(hostTable_);
         view.panel->SetBackgroundColour(ref.viewer ? kViewerRowBg : *wxWHITE);
-        view.panel->SetMinSize(FromDIP(wxSize(-1, kHostRowHeight)));
+        view.panel->SetMinSize(FromDIP(wxSize(-1, ui::kHostRowHeight)));
 
         auto* row = new wxBoxSizer(wxHORIZONTAL);
         view.bar = new wxWindow(view.panel, wxID_ANY, wxDefaultPosition,
-            FromDIP(wxSize(kHostRowBarWidth, -1)));
+            FromDIP(wxSize(ui::kHostRowBarWidth, -1)));
         row->Add(view.bar, wxSizerFlags().Expand());
-        row->AddSpacer(FromDIP(kHostCellGap));
+        row->AddSpacer(FromDIP(ui::kHostCellGap));
 
         for (int c = 0; c < kHostColumnCount; ++c) {
-            const HostColumn& column = kHostColumns[c];
+            const ui::HostColumn& column = ui::kHostColumns[size_t(c)];
             view.cells[c] = new wxStaticText(view.panel, wxID_ANY, wxString(), wxDefaultPosition,
-                FromDIP(wxSize(column.width, -1)), column.align);
+                FromDIP(wxSize(column.width, -1)), WxAlign(column.align));
             if (column.mono) view.cells[c]->SetFont(MonoFont(view.cells[c]));
             if (c == 0 && !ref.viewer)
                 view.cells[c]->SetFont(view.cells[c]->GetFont().Bold());
             row->Add(view.cells[c], wxSizerFlags().CentreVertical().Border(wxRIGHT,
-                                        FromDIP(kHostCellGap)));
+                                        FromDIP(ui::kHostCellGap)));
         }
         row->Add(MakeRowAction(view.panel, ref), wxSizerFlags().CentreVertical());
-        row->AddSpacer(FromDIP(kHostCellGap));
+        row->AddSpacer(FromDIP(ui::kHostCellGap));
         if (CanAttachLocally(ref)) {
             row->Add(MakeRowAttach(view.panel, ref), wxSizerFlags().CentreVertical());
+        } else if (ref.files && !ref.viewer) {
+            row->Add(MakeRowOpenFolder(view.panel), wxSizerFlags().CentreVertical());
         } else {
-            row->AddSpacer(FromDIP(kHostAttachWidth));
+            row->AddSpacer(FromDIP(ui::kHostActionWidth));
         }
-        row->AddSpacer(FromDIP(kHostCellGap));
+        row->AddSpacer(FromDIP(ui::kHostCellGap));
         view.panel->SetSizer(row);
 
         rows->Add(view.panel, wxSizerFlags().Expand());
@@ -1339,85 +2036,28 @@ void MainFrame::RebuildHostTable() {
 }
 
 void MainFrame::ShowHostTable(bool sharing) {
-    hostPicker_->Show(!sharing);
+    hostPickerFrame_->Show(!sharing);
     hostTableHolder_->Show(sharing);
     hostHint_->Show(!sharing);
-
-    const bool showFolder = !sharing && FilesTicked();
-    hostFilesHint_->SetLabel(
-        ToWx(std::string(ui::kTransferFolderLabel) + " " + deskhubp::PathText(TransferFolder())));
-    hostFilesHint_->Show(showFolder);
     RelayoutHostPage();
 }
 
 void MainFrame::RefreshDeviceList() {
-    std::vector<std::string> scannedAddrs;
-    scannedAddrs.reserve(scanned_.size());
-    for (const deskhubp::ScanHit& hit : scanned_) scannedAddrs.push_back(hit.addr);
-    deviceRows_ = ui::BuildDeviceRows(scannedAddrs, recent_);
-
     deviceList_->DeleteAllItems();
-    for (size_t i = 0; i < deviceRows_.size(); ++i) {
-        const ui::DeviceRow& device = deviceRows_[i];
-        const long row = deviceList_->InsertItem(long(i), ToWx(device.addr));
-        deviceList_->SetItem(row, 1, ToWx(ui::DeviceOriginLabel(device.origin)));
-        deviceList_->SetItem(row, 4,
+    for (size_t i = 0; i < recent_.size(); ++i) {
+        const ui::RecentDevice& device = recent_[i];
+        const long row = deviceList_->InsertItem(
+            long(i), device.name.empty() ? wxString("-") : ToWx(device.name));
+        deviceList_->SetItem(row, 1, ToWx(device.addr));
+        deviceList_->SetItem(row, 2,
             device.lastConnectedUnix != 0 ? ToWx(FormatUnixMinute(device.lastConnectedUnix))
                                           : wxString("-"));
-        ApplyRowStatus(row, device.addr);
     }
-}
-
-const ProbeResult* MainFrame::ProbeFor(const std::string& addr) const {
-    uint64_t key = 0;
-    if (!HostKeyOf(addr, key)) return nullptr;
-    const auto it = probes_.find(key);
-    return it == probes_.end() ? nullptr : &it->second;
-}
-
-void MainFrame::RecordProbe(const std::string& addr, bool online, uint32_t rttMs) {
-    uint64_t key = 0;
-    if (!HostKeyOf(addr, key)) return;
-    probes_[key] = ProbeResult{online, rttMs};
-}
-
-void MainFrame::ApplyRowStatus(long row, const std::string& addr) {
-    const ProbeResult* probe = ProbeFor(addr);
-    if (!probe) {
-        deviceList_->SetItem(row, 2, ToWx(ui::kStatusChecking));
-        deviceList_->SetItem(row, 3, "-");
-        deviceList_->SetItemTextColour(row, kMutedText);
-        return;
-    }
-    deviceList_->SetItem(row, 2, ToWx(probe->online ? ui::kStatusOnline : ui::kStatusOffline));
-    deviceList_->SetItem(row, 3, probe->online ? ToWx(ui::PingMs(probe->rttMs)) : wxString("-"));
-    deviceList_->SetItemTextColour(row, probe->online ? kOnline : kOffline);
-}
-
-void MainFrame::ApplyProbeToRows(const std::string& addr) {
-    uint64_t key = 0;
-    if (!HostKeyOf(addr, key)) return;
-    for (size_t i = 0; i < deviceRows_.size(); ++i)
-        if (SameHost(deviceRows_[i].addr, key)) ApplyRowStatus(long(i), deviceRows_[i].addr);
-}
-
-void MainFrame::StartPoller() {
-    poller_.SetAddresses(ui::AddressesOf(recent_));
-    poller_.Start([this](const deskhubp::DeviceStatus& status) {
-        CallAfter([this, status] { OnDeviceStatus(status); });
-    });
-}
-
-void MainFrame::OnDeviceStatus(const deskhubp::DeviceStatus& status) {
-    RecordProbe(status.addr, status.online, status.rttMs);
-    ApplyProbeToRows(status.addr);
-    for (ConnectionFrame* frame : connections_)
-        if (ui::SameDeviceAddr(frame->Address(), status.addr))
-            frame->ApplyProbe(ProbeFor(status.addr));
 }
 
 void MainFrame::ApplyHostState(HostShareState state, const wxString& detail) {
     const HostStateStyle style = StyleFor(state);
+    const bool live = hosting_ || state == HostShareState::kStarting;
 
     hostStateLabel_->SetLabel(ToWx(style.label));
     hostStateLabel_->SetForegroundColour(style.tint);
@@ -1426,24 +2066,42 @@ void MainFrame::ApplyHostState(HostShareState state, const wxString& detail) {
     hostStatusLabel_->Wrap(FromDIP(kBannerWrapWidth));
     hostStatusLabel_->Show(!detail.empty());
     hostStatusLabel_->SetBackgroundColour(style.background);
+    hostBanner_->Show(state != HostShareState::kIdle);
+    ShowPortCard();
+    hostPortPanel_->Show(live);
     hostBannerBar_->SetBackgroundColour(style.tint);
     hostBanner_->SetBackgroundColour(style.background);
     hostBanner_->Layout();
-    if (wxWindow* page = hostBanner_->GetParent()) page->Layout();
+    RelayoutHostPage();
     hostBanner_->Refresh();
 
-    const bool screen = screenSharing_ || state == HostShareState::kStarting;
-    shareBtn_->SetLabel(ToWx(screen ? ui::kStopSharing : ui::kStartSharing));
-    PaintButton(shareBtn_, screen ? kOffline : kAccent);
+    shareBtn_->SetLabel(ToWx(live ? ui::kStopSharing : ui::kStartSharing));
+    PaintButton(shareBtn_, live ? kOffline : kAccent);
     shareBtn_->Refresh();
 
-    bindChoice_->Enable(!screen);
-    ShowHostTable(screen);
+    bindChoice_->Enable(!live);
+    qrBtn_->Show(live);
+    if (!live) CloseQrWindow();
+    accessRequestsPanel_->Show(live);
+    ShowHostTable(live);
 }
 
 void MainFrame::ShowIdleHostState() {
     ApplyHostState(HostShareState::kIdle,
         ToWx(ui::UdpPortLine(uint16_t(settings_.port)) + "."));
+}
+
+void MainFrame::ShowPortCard() {
+    copiedTimer_.Stop();
+    hostPortLabel_->SetLabel(ToWx(std::to_string(hosting_ ? sharePort_ : settings_.port)));
+    hostPortCopyBtn_->SetLabel(ToWx(ui::kCopyButton));
+    hostPortPanel_->Layout();
+}
+
+void MainFrame::CopySharePort() {
+    CopyTextToClipboard(hostPortLabel_->GetLabel());
+    hostPortCopyBtn_->SetLabel(ToWx(ui::kCopiedButton));
+    copiedTimer_.StartOnce(kCopiedRevertMs);
 }
 
 void MainFrame::BeginAutoShare() {
@@ -1486,24 +2144,12 @@ void MainFrame::OnDisplayChanged(wxDisplayChangedEvent& event) {
     RefreshDisplayChoices();
 }
 
-void MainFrame::StartTenants() {
-    if (hostStarting_ || Sharing()) return;
-    const bool terminal = TerminalTicked();
-    const bool files = FilesTicked();
-    if (!terminal && !files) return;
-    terminalRequested_ = terminal;
-    filesRequested_ = files;
-    StartHosting({}, deskhub::ShareOptionsOf(settings_, terminal, files));
-}
-
 void MainFrame::OnShare(ShareTrigger trigger) {
     if (hostStarting_) return;
-    if (screenSharing_) {
+    if (Sharing()) {
         StopHosting();
-        StartTenants();
         return;
     }
-    if (Sharing()) StopHosting();
     shareTrigger_ = trigger;
 
     const bool terminal = TerminalTicked();
@@ -1516,10 +2162,8 @@ void MainFrame::OnShare(ShareTrigger trigger) {
     }
 
     std::vector<ShareSource> chosen;
-    for (size_t i = 0; i < availableDisplays_.size(); ++i) {
-        if (long(i) >= hostPicker_->GetItemCount()) break;
-        if (hostPicker_->IsItemChecked(long(i))) chosen.push_back(availableDisplays_[i]);
-    }
+    for (size_t i = 0; i < displayChecks_.size() && i < availableDisplays_.size(); ++i)
+        if (displayChecks_[i]->GetValue()) chosen.push_back(availableDisplays_[i]);
     if (chosen.empty() && !terminal && !files) {
         ReportShareProblem(ToWx(ui::kNoDisplayTicked), "Deskhub");
         return;
@@ -1547,8 +2191,8 @@ void MainFrame::ApplySharingBanner() {
     banner.hosting = hosting_;
     banner.port = sharePort_;
     banner.viewOnly = shareViewOnly_;
-    banner.passcodeNote = sharePasscodeNote_;
     banner.bindWarning = shareBindWarning_;
+    banner.screenNote = shareScreenNote_;
     ApplyHostState(HostShareState::kSharing, ToWx(share_.BannerText(banner)));
 }
 
@@ -1562,21 +2206,13 @@ void MainFrame::StartHosting(const std::vector<ShareSource>& sources,
 
     shareDriver_.Join();
     shareDriver_.StartAsync(
-        share_.sharingHost(), sources, options,
-        [alive = alive_](std::function<void()> fn) {
-            if (!wxTheApp) return;
-            wxTheApp->CallAfter([alive, fn = std::move(fn)] {
-                if (*alive) fn();
-            });
-        },
-        [this, port = options.port, allowInput = options.allowInput,
-            passcode = options.passcode](bool started, const std::string& error) {
-            OnHostStarted(started, error, port, allowInput, passcode);
-        });
+        share_.sharingHost(), sources, options, UiPoster(),
+        [this, port = options.port, allowInput = options.allowInput](bool started,
+            const std::string& error) { OnHostStarted(started, error, port, allowInput); });
 }
 
 void MainFrame::OnHostStarted(bool started, const std::string& error, uint16_t port,
-    bool allowInput, const std::string& passcode) {
+    bool allowInput) {
     hostStarting_ = false;
     shareBtn_->Enable();
 
@@ -1592,36 +2228,27 @@ void MainFrame::OnHostStarted(bool started, const std::string& error, uint16_t p
     hosting_ = true;
     screenSharing_ = !share_.sharingHost().Status().empty();
     sharePort_ = port;
-    sharePasscodeNote_ = ui::PasscodeNote(passcode);
     shareViewOnly_ = !allowInput;
     shareBindWarning_ = share_.sharingHost().BindWarning();
+    shareScreenNote_ = SecureDesktopMissing() ? ui::kSecureDesktopMissingNote : "";
     if (terminalRequested_) share_.StartTerminalShare();
     if (filesRequested_) StartFileShare();
     ApplySharingBanner();
+    accessRequestsSeen_.reset();
+    RefreshAccessRequests();
     hostTimer_.Start(int(deskhubp::kShareStatusPollMs));
     if (settings_.clipboardSync) clipTimer_.Start(1000);
 }
 
 void MainFrame::OnClipboardTimer(wxTimerEvent&) {
     if (!hosting_) return;
-    const wxLogNull quietWhileClipboardIsBusy;
     if (!pendingClipboard_) pendingClipboard_ = share_.sharingHost().TakeRemoteClipboard();
     if (pendingClipboard_) {
-        if (!wxTheClipboard->Open()) return;
-        const bool put =
-            wxTheClipboard->SetData(new wxTextDataObject(wxString::FromUTF8(*pendingClipboard_)));
-        wxTheClipboard->Close();
-        if (put) pendingClipboard_.reset();
+        if (WriteClipboardText(wxString::FromUTF8(*pendingClipboard_))) pendingClipboard_.reset();
         return;
     }
-    if (!wxTheClipboard->Open()) return;
-    if (wxTheClipboard->IsSupported(wxDF_UNICODETEXT)) {
-        wxTextDataObject data;
-        wxTheClipboard->GetData(data);
-        const std::string text(data.GetText().utf8_str());
-        if (!text.empty()) share_.sharingHost().OfferLocalClipboard(text);
-    }
-    wxTheClipboard->Close();
+    const std::optional<std::string> text = ReadClipboardText();
+    if (text && !text->empty()) share_.sharingHost().OfferLocalClipboard(*text);
 }
 
 void MainFrame::StopHosting() {
@@ -1631,13 +2258,14 @@ void MainFrame::StopHosting() {
     share_.StopFileShare();
     share_.sharingHost().Stop();
     shareDriver_.Join();
+    SyncUnattended();
     hosting_ = false;
     screenSharing_ = false;
     terminalRequested_ = false;
     filesRequested_ = false;
     pendingClipboard_.reset();
-    sharePasscodeNote_.clear();
     shareBindWarning_.clear();
+    shareScreenNote_.clear();
     shareViewOnly_ = false;
     hostStatus_.clear();
     ShowIdleHostState();
@@ -1645,7 +2273,6 @@ void MainFrame::StopHosting() {
 }
 
 void MainFrame::OnHostTimer(wxTimerEvent&) {
-    share_.DrainPairingRequests();
     if (!Sharing()) {
         hostTimer_.Stop();
         return;
@@ -1670,6 +2297,7 @@ void MainFrame::OnHostTimer(wxTimerEvent&) {
     share_.RefreshShells();
     share_.RefreshTransfers();
     UpdateHostRows(hostStatus_);
+    RefreshAccessRequests();
 }
 
 void MainFrame::UpdateHostRows(const std::vector<ShareSourceStatus>& rows) {
@@ -1732,45 +2360,47 @@ void MainFrame::KickViewer(uint8_t sourceId, const std::string& viewerAddr) {
 void MainFrame::SetClientStatus(const wxString& text, const wxColour& colour) {
     clientStatus_->SetLabel(text);
     clientStatus_->SetForegroundColour(colour);
-    clientStatus_->Wrap(FromDIP(kHintWrapDip));
+    clientStatus_->Wrap(HintWrapWidth(clientStatus_));
     clientStatus_->GetParent()->Layout();
 }
 
-std::string MainFrame::ClientDeviceName() const {
-    std::string name =
-        ui::TruncateDeviceName(std::string(deviceNameCtrl_->GetValue().utf8_str()));
-    if (name.empty()) name = deskhubp::LocalDeviceName();
-    return name;
-}
-
-void MainFrame::OpenFileSend(const NetAddr& server, const std::string& passcode) {
+void MainFrame::OpenFileSend(const NetAddr& server) {
     FileSendLaunch launch;
     launch.address = server.ToString();
-    launch.passcode = passcode;
-    launch.clientName = ClientDeviceName();
+    launch.clientName = deskhubp::SessionDeviceName();
 
     std::thread([launch] { RunStandaloneFileSend(launch); }).detach();
 }
 
-void MainFrame::OpenShell(const NetAddr& server, const std::string& passcode) {
+void MainFrame::OpenShell(const NetAddr& server) {
     TerminalLaunch launch;
     launch.address = server.ToString();
-    launch.passcode = passcode;
-    launch.clientName = ClientDeviceName();
+    launch.clientName = deskhubp::SessionDeviceName();
 
     if (!OpenTerminalWindow(this, launch))
-        SetClientStatus(ToWx(ui::kTerminalUnreachable), kOffline);
+        SetClientStatus(ToWx(ui::kTerminalUnreachable), kErrorText);
+}
+
+deskhubp::SourceQueryAsync::UiPost MainFrame::UiPoster() const {
+    return [alive = alive_](std::function<void()> fn) {
+        if (!wxTheApp) return;
+        wxTheApp->CallAfter([alive, fn = std::move(fn)] {
+            if (*alive) fn();
+        });
+    };
+}
+
+SourceQueryRequest MainFrame::ConnectRequest() {
+    SourceQueryRequest request;
+    request.onProgress = [this, post = UiPoster()](std::string_view text) {
+        post([this, line = std::string(text)] { ShowConnectProgress(line); });
+    };
+    return request;
 }
 
 void MainFrame::StartConnect(const std::string& rawAddr) {
     LOGI("[UI] Connect requested for \"%s\".", rawAddr.c_str());
     SetClientStatus(wxString(), kMutedText);
-    const std::string deviceName = ClientDeviceName();
-    deviceNameCtrl_->ChangeValue(ToWx(deviceName));
-    if (deviceName != settings_.deviceName) {
-        settings_.deviceName = deviceName;
-        deskhubp::SaveUiSettings(settings_);
-    }
     const std::string addr = ui::TrimAscii(rawAddr);
     if (addr.empty()) {
         wxMessageBox("Enter the host machine's IP address first (e.g., 192.168.1.10).",
@@ -1784,156 +2414,101 @@ void MainFrame::StartConnect(const std::string& rawAddr) {
             "Deskhub", wxOK | wxICON_ERROR, this);
         return;
     }
+    LaunchQuery(server, std::string(), addr);
+}
 
-    const std::string passcode =
-        ui::TrimAscii(std::string(clientPasscodeCtrl_->GetValue().utf8_str()));
-    if (!passcode.empty() && !deskhub::IsValidPasscode(passcode)) {
-        wxMessageBox(ToWx(ui::kPasscodeInvalid), "Deskhub", wxOK | wxICON_ERROR, this);
-        clientPasscodeCtrl_->SetFocus();
+void MainFrame::StartConnectByInvite(const std::string& invite) {
+    LOGI("[UI] Connect requested with a pairing invite.");
+    SetClientStatus(wxString(), kMutedText);
+    if (!deskhub::ParsePairingInvite(invite)) {
+        SetClientStatus(ToWx(ui::kInviteInvalid), kErrorText);
         return;
     }
+    LaunchQuery(NetAddr{}, invite, std::string());
+}
 
-    const bool started = connectDriver_.QueryAsync(
-        server, passcode,
-        [alive = alive_](std::function<void()> fn) {
-            if (!wxTheApp) return;
-            wxTheApp->CallAfter([alive, fn = std::move(fn)] {
-                if (*alive) fn();
-            });
-        },
-        [this, addr, passcode](const deskhubp::ConnectOutcome& outcome) {
-            OnSourcesReady(addr, passcode, outcome);
-        });
-    if (!started) {
-        SetClientStatus(ToWx(ui::kQueryingSources), kMutedText);
-        return;
-    }
+void MainFrame::LaunchQuery(const NetAddr& server, const std::string& invite,
+    const std::string& addr) {
+    const bool started = connectDriver_.QueryAsync(server, ConnectRequest(), invite, UiPoster(),
+        [this, addr](const deskhubp::ConnectOutcome& outcome) { OnSourcesReady(addr, outcome); });
+    if (!started) return;
+    connectCancelled_ = false;
+    cancelConnectBtn_->Enable();
     connectBtn_->Disable();
     SetClientStatus(ToWx(ui::kQueryingSources), kMutedText);
 }
 
-void MainFrame::StartScan() {
-    scannedThisRound_.clear();
-    const bool started = scanner_.Start(
-        uint16_t(settings_.port),
-        [alive = alive_](std::function<void()> fn) {
-            if (!wxTheApp) return;
-            wxTheApp->CallAfter([alive, fn = std::move(fn)] {
-                if (*alive) fn();
-            });
-        },
-        [this](const deskhubp::ScanHit& hit) { OnScanHit(hit); },
-        [this](const deskhubp::ScanProgress& progress) { OnScanProgress(progress); },
-        [this](const deskhubp::ScanProgress& progress) { OnScanFinished(progress); });
-    if (!started) scanTimer_.StartOnce(kRescanDelayMs);
+void MainFrame::ShowConnectProgress(const std::string& text) {
+    cancelConnectBtn_->Show();
+    SetClientStatus(ToWx(text), kMutedText);
 }
 
-void MainFrame::RescanNow() {
-    scanTimer_.Stop();
-    SetHintLabel(deviceHint_, ToWx(ui::kLanDevicesEmpty));
-    StartScan();
-}
-
-void MainFrame::RefreshDeviceStatus() {
-    for (const ui::RecentDevice& device : recent_) {
-        uint64_t key = 0;
-        if (HostKeyOf(device.addr, key)) probes_.erase(key);
-    }
-    RefreshDeviceList();
-    poller_.RefreshNow();
-}
-
-void MainFrame::RefreshDevicesNow() {
-    RefreshDeviceStatus();
-    RescanNow();
-}
-
-void MainFrame::OnScanTimer(wxTimerEvent&) {
-    StartScan();
-}
-
-void MainFrame::OnScanHit(const deskhubp::ScanHit& hit) {
-    scannedThisRound_.push_back(hit.addr);
-    RecordProbe(hit.addr, true, hit.rttMs);
-
-    const auto known = std::find_if(scanned_.begin(), scanned_.end(),
-        [&hit](const deskhubp::ScanHit& seen) { return seen.addr == hit.addr; });
-    if (known == scanned_.end()) {
-        scanned_.push_back(hit);
-        RefreshDeviceList();
-    } else {
-        known->rttMs = hit.rttMs;
-    }
-    ApplyProbeToRows(hit.addr);
-}
-
-void MainFrame::OnScanProgress(const deskhubp::ScanProgress& progress) {
-    SetHintLabel(deviceHint_,
-        ToWx(ui::ScanningStatus(progress.probed, progress.total, uint16_t(settings_.port))));
-}
-
-void MainFrame::OnScanFinished(const deskhubp::ScanProgress& progress) {
-    const auto gone = [this](const deskhubp::ScanHit& hit) {
-        return std::find(scannedThisRound_.begin(), scannedThisRound_.end(), hit.addr) ==
-               scannedThisRound_.end();
-    };
-    scanned_.erase(std::remove_if(scanned_.begin(), scanned_.end(), gone), scanned_.end());
-    RefreshDeviceList();
-
-    SetHintLabel(deviceHint_,
-        ToWx(ui::LanDevicesNote(scanned_.size(), progress.total, deskhubp::kLanRescanSecs)));
-    scanTimer_.StartOnce(kRescanDelayMs);
-}
-
-void MainFrame::OnListClick(wxMouseEvent& event) {
-    event.Skip();
-    int flags = 0;
-    const long row = deviceList_->HitTest(event.GetPosition(), flags);
-    LOGI("[UI] device list click: row %ld%s.", row, prompting_ ? " (prompt already open)" : "");
-
-    if (row == wxNOT_FOUND || prompting_) return;
-
-    prompting_ = true;
-    CallAfter([this, row] {
-        ConnectRow(row);
-        prompting_ = false;
-    });
+void MainFrame::CancelConnect() {
+    connectCancelled_ = true;
+    connectDriver_.Cancel();
+    cancelConnectBtn_->Disable();
 }
 
 void MainFrame::ConnectRow(long row) {
-    if (row < 0 || size_t(row) >= deviceRows_.size()) return;
-    const std::string addr = deviceRows_[size_t(row)].addr;
-    ConnectWithPrompt(addr, ui::PasscodeForDevice(recent_, addr));
+    if (row < 0 || size_t(row) >= recent_.size()) return;
+    const std::string addr = recent_[size_t(row)].addr;
+    ConnectToDevice(addr);
 }
 
-void MainFrame::ConnectWithPrompt(const std::string& addr, std::string passcode) {
-    std::string target = addr;
-    if (!ShowPasscodePrompt(this, target, passcode)) return;
-    const uint16_t port = ui::AddressPort(target);
-    addrCtrl_->ChangeValue(ToWx(ui::AddressHost(target)));
+void MainFrame::ShowAddressInFields(const std::string& addr) {
+    const uint16_t port = ui::AddressPort(addr);
+    addrCtrl_->ChangeValue(ToWx(ui::AddressHost(addr)));
     connectPortCtrl_->ChangeValue(
         ToWx(std::to_string(port != 0 ? port : deskhub::kDeskhubPort)));
-    clientPasscodeCtrl_->ChangeValue(ToWx(ui::TrimAscii(passcode)));
-    StartConnect(target);
 }
 
-void MainFrame::OnSourcesReady(const std::string& addr, const std::string& passcode,
-    const deskhubp::ConnectOutcome& outcome) {
-    connectBtn_->Enable();
-    SetClientStatus(wxString(), kMutedText);
-    DeselectAllRows();
+void MainFrame::ConnectToDevice(const std::string& addr) {
+    ShowAddressInFields(addr);
+    StartConnect(addr);
+}
 
+void MainFrame::OnSourcesReady(const std::string& addr, const deskhubp::ConnectOutcome& outcome) {
+    connectBtn_->Enable();
+    cancelConnectBtn_->Hide();
+    SetClientStatus(wxString(), kMutedText);
+
+    const std::string address = outcome.answeredAddress.empty() ? addr : outcome.answeredAddress;
+    if (!outcome.ok && connectCancelled_) return;
+    if (!outcome.ok && outcome.unknownHostKey) {
+        ConfirmNewHost(address, *outcome.unknownHostKey);
+        return;
+    }
     if (!outcome.ok) {
-        wxMessageBox(ToWx(ui::SourceQueryFailed(addr)), "Deskhub", wxOK | wxICON_ERROR, this);
+        if (outcome.failureKind == SourceQueryFailure::AwaitingApproval) ShowAddressInFields(address);
+        wxMessageBox(ToWx(outcome.failure), "Deskhub", wxOK | wxICON_ERROR, this);
         return;
     }
 
-    ui::TouchRecentDevice(recent_, addr, NowUnixSeconds(), passcode);
-    SaveRecentDevices();
-    poller_.SetAddresses(ui::AddressesOf(recent_));
+    ShowAddressInFields(address);
+    deskhubp::RememberRecentDevice(address, outcome.hostName);
+    recent_ = deskhubp::LoadRecentDevices();
     RefreshDeviceList();
+    RefreshSavedHosts();
 
-    OpenConnectionWindow(addr, passcode, outcome);
+    OpenConnectionWindow(address, outcome);
+}
+
+void MainFrame::ConfirmNewHost(const std::string& addr, const deskhub::Fingerprint& fingerprint) {
+    const std::string prompt = ui::TrustNewHostPrompt(addr,
+        deskhub::FormatFingerprint(fingerprint),
+        deskhubp::PreviousOwnerWarningFor(addr, fingerprint));
+    wxMessageDialog dialog(this, ToWx(prompt), ToWx(ui::kTrustNewHostTitle),
+        wxOK | wxCANCEL | wxCANCEL_DEFAULT | wxICON_WARNING);
+    dialog.SetOKCancelLabels(ToWx(ui::kTrustNewHostAction), ToWx(ui::kCancelAction));
+    if (dialog.ShowModal() != wxID_OK) return;
+
+    const ui::HostProfileError error = deskhubp::TrustNewHost(addr, fingerprint);
+    if (error != ui::HostProfileError::None) {
+        wxMessageBox(ToWx(ui::HostProfileErrorText(error)), "Deskhub", wxOK | wxICON_ERROR, this);
+        return;
+    }
+    RefreshSavedHosts();
+    StartConnect(addr);
 }
 
 ConnectionFrame* MainFrame::ConnectionFor(const std::string& addr) const {
@@ -1942,7 +2517,7 @@ ConnectionFrame* MainFrame::ConnectionFor(const std::string& addr) const {
     return nullptr;
 }
 
-void MainFrame::OpenConnectionWindow(const std::string& addr, const std::string& passcode,
+void MainFrame::OpenConnectionWindow(const std::string& addr,
     const deskhubp::ConnectOutcome& outcome) {
     if (ConnectionFrame* open = ConnectionFor(addr)) {
         open->Raise();
@@ -1950,12 +2525,11 @@ void MainFrame::OpenConnectionWindow(const std::string& addr, const std::string&
         return;
     }
 
-    auto* frame = new ConnectionFrame(this, addr, passcode, outcome.caps, outcome.sources,
+    auto* frame = new ConnectionFrame(this, addr, outcome.caps, outcome.sources,
         settings_.clientControl);
     const int cascade = FromDIP(kConnectionWindowCascade) * int(connections_.size());
     frame->Move(GetPosition() + wxPoint(FromDIP(48) + cascade, FromDIP(48) + cascade));
     connections_.push_back(frame);
-    frame->ApplyProbe(ProbeFor(addr));
     frame->Show();
 }
 
@@ -1976,22 +2550,13 @@ void MainFrame::SetClientControl(bool on) {
     deskhubp::SaveUiSettings(settings_);
 }
 
-void MainFrame::DeselectAllRows() {
-    for (long row = 0; row < deviceList_->GetItemCount(); ++row)
-        deviceList_->SetItemState(row, 0, wxLIST_STATE_SELECTED);
-}
-
 void MainFrame::SaveSettings() {
     settings_.fps = uint32_t(fpsCtrl_->GetValue());
     settings_.bitrateMbps = uint32_t(bitrateCtrl_->GetValue());
     settings_.port = uint32_t(portCtrl_->GetValue());
-    settings_.allowInput = allowInputCtrl_->GetValue();
-    settings_.clipboardSync = clipboardCtrl_->GetValue();
-    settings_.shareAudio = shareAudioCtrl_->GetValue();
-    settings_.playAudio = playAudioCtrl_->GetValue();
-    settings_.keepAwake = keepAwakeCtrl_->GetValue();
-    const std::string passcode(passcodeCtrl_->GetValue().utf8_str());
-    if (passcode.empty() || deskhub::IsValidPasscode(passcode)) settings_.passcode = passcode;
+    const bool autostartWas = settings_.autostart;
+    for (const auto& [field, check] : settingChecks_)
+        if (bool* flag = ui::SettingFlag(settings_, field)) *flag = check->GetValue();
     const int quality = qualityChoice_->GetSelection();
     if (quality != wxNOT_FOUND)
         settings_.maxDim = deskhub::media::QualityPresetMaxDim(size_t(quality),
@@ -1999,21 +2564,35 @@ void MainFrame::SaveSettings() {
     const int bindSel = bindChoice_->GetSelection();
     if (bindSel != wxNOT_FOUND && size_t(bindSel) < bindChoices_.size())
         settings_.bindIp = bindChoices_[size_t(bindSel)];
-    settings_.autoShare = autoShareCtrl_->GetValue();
-    settings_.startHidden = startHiddenCtrl_->GetValue();
     ApplyTrayMode();
-    const bool autostart = autostartCtrl_->GetValue();
-    if (autostart != settings_.autostart) {
-        deskhubp::SetAutostartEnabled(autostart);
+    if (settings_.autostart != autostartWas) {
+        deskhubp::SetAutostartEnabled(settings_.autostart);
         settings_.autostart = deskhubp::AutostartEnabled();
-        autostartCtrl_->SetValue(settings_.autostart);
+        settingChecks_[ui::SettingField::Autostart]->SetValue(settings_.autostart);
     }
     deskhubp::SaveUiSettings(settings_);
+    ApplyClipboardSync();
+    SyncUnattended();
     if (!Sharing()) ShowIdleHostState();
 }
 
-void MainFrame::SaveRecentDevices() {
-    deskhubp::WriteAppDataFile(kRecentDevicesFile, ui::SerializeRecentDevices(recent_));
+void MainFrame::ApplyClipboardSync() {
+    if (!hosting_) return;
+    share_.sharingHost().SetClipboardSync(settings_.clipboardSync);
+    if (settings_.clipboardSync) {
+        if (!clipTimer_.IsRunning()) clipTimer_.Start(1000);
+        return;
+    }
+    clipTimer_.Stop();
+    pendingClipboard_.reset();
+}
+
+void MainFrame::SaveDeviceName() {
+    const std::string name = ui::TruncateDeviceName(
+        ui::TrimAscii(std::string(deviceNameCtrl_->GetValue().utf8_str())));
+    if (name == settings_.deviceName) return;
+    settings_.deviceName = name;
+    SaveSettings();
 }
 
 void MainFrame::OnClose(wxCloseEvent& event) {
@@ -2029,52 +2608,54 @@ void MainFrame::OnClose(wxCloseEvent& event) {
         trayIcon_ = nullptr;
     }
     *alive_ = false;
+    SetAccessRequestedListener(nullptr);
+    devicesTimer_.Stop();
+    CloseQrWindow();
     CloseEveryConnection();
     share_.terminalHost().Stop();
     hostTimer_.Stop();
     clipTimer_.Stop();
-    scanTimer_.Stop();
     autoShareTimer_.Stop();
-    scanner_.Cancel();
     share_.sharingHost().Stop();
     shareDriver_.Join();
-    poller_.Stop();
     event.Skip();
 }
 
-ConnectionFrame::ConnectionFrame(MainFrame* owner, std::string address, std::string passcode,
-    deskhub::HostCaps caps, std::vector<deskhub::SourceInfo> sources, bool control)
-    : wxFrame(nullptr, wxID_ANY, ToWx(address)), owner_(owner), address_(std::move(address)), passcode_(std::move(passcode)), caps_(caps), sources_(std::move(sources)), control_(control) {
+ConnectionFrame::ConnectionFrame(MainFrame* owner, std::string address, deskhub::HostCaps caps,
+    std::vector<deskhub::SourceInfo> sources, bool control)
+    : wxFrame(nullptr, wxID_ANY, ToWx(address)), owner_(owner), address_(std::move(address)), caps_(caps), sources_(std::move(sources)), control_(control) {
     SetIcon(wxICON(deskhub_app_icon));
     SetBackgroundColour(*wxWHITE);
 
     auto* panel = new wxPanel(this);
     panel->SetBackgroundColour(*wxWHITE);
     auto* sizer = new wxBoxSizer(wxVERTICAL);
+    const wxSizerFlags row = wxSizerFlags().Border(wxTOP, FromDIP(kPageGap));
+    const wxSizerFlags wideRow = wxSizerFlags().Expand().Border(wxTOP, FromDIP(kPageGap));
 
     auto* addressRow = new wxBoxSizer(wxHORIZONTAL);
     addressRow->Add(MakeSection(panel, address_.c_str()), wxSizerFlags(1).CentreVertical());
-    auto* disconnectBtn = new wxButton(panel, wxID_ANY, ToWx(ui::kDisconnectButton));
+    auto* disconnectBtn = MakeButton(panel, ToWx(ui::kDisconnectButton));
     disconnectBtn->SetName("disconnect-button");
     PaintButton(disconnectBtn, kOffline);
     disconnectBtn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { Close(); });
-    addressRow->Add(disconnectBtn, wxSizerFlags().CentreVertical());
-    sizer->Add(addressRow, wxSizerFlags().Expand().Border(wxTOP, FromDIP(16)));
+    addressRow->Add(disconnectBtn, wxSizerFlags().CentreVertical().Border(wxLEFT, FromDIP(12)));
+    sizer->Add(addressRow, wxSizerFlags().Expand());
 
     auto* stateRow = new wxBoxSizer(wxHORIZONTAL);
     stateLabel_ = new wxStaticText(panel, wxID_ANY, ToWx(ui::kConnectedPickSession));
-    stateLabel_->SetForegroundColour(kOnline);
-    stateRow->Add(stateLabel_, wxSizerFlags(1).CentreVertical());
+    PaintStatePill(stateLabel_);
+    stateRow->Add(stateLabel_, wxSizerFlags().CentreVertical());
     pingLabel_ = new wxStaticText(panel, wxID_ANY, wxString());
-    pingLabel_->SetForegroundColour(kOnline);
-    stateRow->Add(pingLabel_, wxSizerFlags().CentreVertical());
-    sizer->Add(stateRow, wxSizerFlags().Expand().Border(wxTOP, FromDIP(8)));
+    PaintStatePill(pingLabel_);
+    stateRow->Add(pingLabel_, wxSizerFlags().CentreVertical().Border(wxLEFT, FromDIP(8)));
+    sizer->Add(stateRow, row);
 
-    auto* openDesktopBtn = new wxButton(panel, wxID_ANY, ToWx(ui::kOpenDesktopLabel));
+    auto* openDesktopBtn = MakeButton(panel, ToWx(ui::kOpenDesktopLabel));
     openDesktopBtn->SetName("open-desktop");
     openDesktopBtn->Enable(!sources_.empty());
     openDesktopBtn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { OpenDesktopSession(); });
-    sizer->Add(openDesktopBtn, wxSizerFlags().Expand().Border(wxTOP, FromDIP(12)));
+    sizer->Add(openDesktopBtn, wideRow);
 
     auto* controlRow = new wxBoxSizer(wxHORIZONTAL);
     controlRow->AddSpacer(FromDIP(24));
@@ -2087,25 +2668,26 @@ ConnectionFrame::ConnectionFrame(MainFrame* owner, std::string address, std::str
         owner_->SetClientControl(control_);
     });
     controlRow->Add(controlCtrl, wxSizerFlags().CentreVertical());
-    sizer->Add(controlRow, wxSizerFlags().Border(wxTOP, FromDIP(8)));
+    sizer->Add(controlRow, row);
 
-    auto* openShellBtn = new wxButton(panel, wxID_ANY, ToWx(ui::kOpenShellLabel));
-    openShellBtn->SetName("open-shell");
-    openShellBtn->Enable(caps_.terminal);
-    openShellBtn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { OpenShellSession(); });
-    sizer->Add(openShellBtn, wxSizerFlags().Expand().Border(wxTOP, FromDIP(8)));
+    if (caps_.terminal) {
+        auto* openShellBtn = MakeButton(panel, ToWx(ui::kOpenShellLabel));
+        openShellBtn->SetName("open-shell");
+        openShellBtn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { OpenShellSession(); });
+        sizer->Add(openShellBtn, wideRow);
+    }
 
-    auto* openFilesBtn = new wxButton(panel, wxID_ANY, ToWx(ui::kOpenFilesLabel));
-    openFilesBtn->SetName("open-files");
-    openFilesBtn->Enable(caps_.files);
-    openFilesBtn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { OpenFileSendSession(); });
-    sizer->Add(openFilesBtn, wxSizerFlags().Expand().Border(wxTOP, FromDIP(8)));
+    if (caps_.files) {
+        auto* openFilesBtn = MakeButton(panel, ToWx(ui::kOpenFilesLabel));
+        openFilesBtn->SetName("open-files");
+        openFilesBtn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { OpenFileSendSession(); });
+        sizer->Add(openFilesBtn, wideRow);
+    }
 
-    sizer->Add(MakeHint(panel, ToWx(ui::kMobileHostNote)),
-        wxSizerFlags().Border(wxTOP | wxBOTTOM, FromDIP(8)));
+    sizer->Add(MakeHint(panel, ToWx(ui::kMobileHostNote)), row);
 
     auto* pagePad = new wxBoxSizer(wxVERTICAL);
-    pagePad->Add(sizer, wxSizerFlags(1).Expand().Border(wxLEFT | wxRIGHT, FromDIP(16)));
+    pagePad->Add(sizer, wxSizerFlags(1).Expand().Border(wxALL, FromDIP(kPagePad)));
     panel->SetSizerAndFit(pagePad);
 
     auto* frameSizer = new wxBoxSizer(wxVERTICAL);
@@ -2122,32 +2704,24 @@ ConnectionFrame::ConnectionFrame(MainFrame* owner, std::string address, std::str
     });
 }
 
-void ConnectionFrame::ApplyProbe(const ProbeResult* probe) {
-    const bool online = probe && probe->online;
-    const wxColour tint = probe && !probe->online ? kOffline : kOnline;
-    stateLabel_->SetForegroundColour(tint);
-    pingLabel_->SetForegroundColour(tint);
-    pingLabel_->SetLabel(online ? ToWx(ui::PingMs(probe->rttMs)) : wxString());
-    Layout();
-}
-
 void ConnectionFrame::OpenDesktopSession() {
     if (sources_.empty()) return;
     std::vector<deskhub::SourceInfo> picked;
     if (!ShowSourcePickerDialog(HWND(GetHandle()), sources_, picked)) return;
-    std::thread([addr = address_, passcode = passcode_, picked = std::move(picked),
-                    control = control_] { RunViewer(addr, picked, control, passcode); })
+    std::thread([addr = address_, picked = std::move(picked), control = control_] {
+        RunViewer(addr, picked, control);
+    })
         .detach();
 }
 
 void ConnectionFrame::OpenShellSession() {
     NetAddr server{};
-    if (ParseNetAddr(address_, server)) owner_->OpenShell(server, passcode_);
+    if (ParseNetAddr(address_, server)) owner_->OpenShell(server);
 }
 
 void ConnectionFrame::OpenFileSendSession() {
     NetAddr server{};
-    if (ParseNetAddr(address_, server)) owner_->OpenFileSend(server, passcode_);
+    if (ParseNetAddr(address_, server)) owner_->OpenFileSend(server);
 }
 
 wxMenu* DeskhubTrayIcon::CreatePopupMenu() {
@@ -2157,7 +2731,7 @@ wxMenu* DeskhubTrayIcon::CreatePopupMenu() {
                 ToWx(frame_.IsShown() ? ui::kTrayHideWindow : ui::kTrayShowWindow))
             ->GetId();
     const int toggleShareId =
-        menu->Append(wxID_ANY, ToWx(frame_.ScreenSharing() ? ui::kStopSharing : ui::kStartSharing))
+        menu->Append(wxID_ANY, ToWx(frame_.Sharing() ? ui::kStopSharing : ui::kStartSharing))
             ->GetId();
     menu->AppendSeparator();
     const int quitId = menu->Append(wxID_ANY, ToWx(ui::kTrayQuit))->GetId();

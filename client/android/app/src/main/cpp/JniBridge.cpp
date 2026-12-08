@@ -14,24 +14,22 @@
 #include "deskhub/protocol/Wire.h"
 #include "deskhubp/diag/LogFile.h"
 #include "deskhubp/ffi/ClientFfi.h"
-#include "deskhubp/ffi/DiscoveryFfi.h"
+#include "deskhubp/ffi/DevicesFfi.h"
+#include "deskhubp/ffi/SettingsFfi.h"
 #include "deskhubp/ffi/SendFfi.h"
 
 static_assert(DHPhaseIdle == 0 && DHPhaseConnecting == 1 && DHPhaseStreaming == 2 &&
               DHPhaseEnded == 3 && DHPhaseReattaching == 5);
 static_assert(DHStrClientIpPrompt == 3 && DHStrQueryingSources == 12 &&
               DHStrInvalidAddressHint == 17 && DHStrSessionEnded == 18);
-static_assert(DHStrDisconnectButton == 152 && DHStrLinkQualityGood == 153 &&
-              DHStrLinkQualityFair == 154 && DHStrLinkQualityPoor == 155 &&
-              DHStrLinkNoReading == 156 && DHStrLinkReattaching == 157);
-static_assert(DHLinkQualityUnknown == 0 && DHLinkQualityGood == 1 && DHLinkQualityFair == 2 &&
-              DHLinkQualityPoor == 3);
+static_assert(DHStrDisconnectButton == 152 && DHStrLinkReattaching == 157);
 static_assert(int32_t(deskhub::MouseButton::Left) == 1 &&
               int32_t(deskhub::MouseButton::Right) == 2);
 
 namespace {
 
 DHScreen* g_session = nullptr;
+bool g_soundMuted = false;
 ANativeWindow* g_window = nullptr;
 
 jclass g_nativeClientClass = nullptr;
@@ -98,6 +96,31 @@ jfloatArray NewFloatArray2(JNIEnv* env, jfloat a, jfloat b) {
     return arr;
 }
 
+constexpr int kFailureCapacity = 512;
+constexpr int kNewHostKeyCapacity = 128;
+constexpr int kAnsweredAddressCapacity = 64;
+constexpr int kQueryStatusCapacity = 320;
+constexpr int kHostPublicKeyCapacity = 512;
+constexpr jsize kFailureSlot = 0;
+constexpr jsize kNewHostKeySlot = 1;
+constexpr jsize kAnsweredAddressSlot = 2;
+
+void StoreText(JNIEnv* env, jobjectArray out, jsize slot, const char* value) {
+    if (!out || env->GetArrayLength(out) <= slot) return;
+    jstring text = env->NewStringUTF(value);
+    env->SetObjectArrayElement(out, slot, text);
+    env->DeleteLocalRef(text);
+}
+
+void StoreInt(JNIEnv* env, jintArray out, jint value) {
+    if (!out || env->GetArrayLength(out) < 1) return;
+    env->SetIntArrayRegion(out, 0, 1, &value);
+}
+
+const char* OptionalText(const std::string& text) {
+    return text.empty() ? nullptr : text.c_str();
+}
+
 void DropWindow() {
     if (!g_window) return;
     dh_screen_set_layer(g_session, nullptr);
@@ -134,6 +157,11 @@ Java_com_deskhub_app_NativeClient_nativeString(JNIEnv* env, jobject, jint id) {
     return env->NewStringUTF(dh_string(DHStringId(id)));
 }
 
+JNIEXPORT jint JNICALL
+Java_com_deskhub_app_NativeClient_nativeThemeColor(JNIEnv*, jobject, jint id, jboolean dark) {
+    return jint(dh_theme_color(DHThemeColor(id), dark == JNI_TRUE));
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_deskhub_app_NativeClient_nativeParseAddress(JNIEnv* env, jobject, jstring addrStr) {
     return dh_parse_address(FromJString(env, addrStr).c_str()) ? JNI_TRUE : JNI_FALSE;
@@ -152,6 +180,16 @@ Java_com_deskhub_app_NativeClient_nativeConnectingTo(JNIEnv* env, jobject, jstri
     const std::string addr = FromJString(env, addrStr);
     char buf[320];
     dh_connecting_to(addr.c_str(), buf, int(sizeof(buf)));
+    return env->NewStringUTF(buf);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_deskhub_app_NativeClient_nativeAccessRequestNotification(JNIEnv* env, jobject,
+    jstring nameStr, jstring addrStr) {
+    const std::string name = FromJString(env, nameStr);
+    const std::string addr = FromJString(env, addrStr);
+    char buf[320];
+    dh_access_request_notification(name.c_str(), addr.c_str(), buf, int(sizeof(buf)));
     return env->NewStringUTF(buf);
 }
 
@@ -187,7 +225,7 @@ Java_com_deskhub_app_NativeClient_nativeIsZoomed(JNIEnv*, jobject, jfloat zoom) 
 
 JNIEXPORT jobjectArray JNICALL
 Java_com_deskhub_app_NativeClient_nativeListSources(JNIEnv* env, jobject, jstring addrStr,
-    jstring passcodeStr, jbooleanArray capsOut) {
+    jstring inviteStr, jbooleanArray capsOut, jobjectArray textOut, jintArray failureKindOut) {
     jclass cls = env->FindClass(kSourceClass);
     if (!cls) return nullptr;
     jmethodID ctor =
@@ -195,12 +233,23 @@ Java_com_deskhub_app_NativeClient_nativeListSources(JNIEnv* env, jobject, jstrin
     if (!ctor) return nullptr;
 
     const std::string addr = FromJString(env, addrStr);
-    const std::string passcode = FromJString(env, passcodeStr);
+    const std::string invite = FromJString(env, inviteStr);
     DHSourceInfo sources[deskhub::kMaxSources];
     DHHostCaps caps{};
-    const int count = dh_list_sources(addr.c_str(), sources, int(deskhub::kMaxSources),
-        passcode.c_str(), &caps);
-    if (count == DH_SOURCE_QUERY_FAILED) return nullptr;
+    char failure[kFailureCapacity] = {};
+    char newHostKey[kNewHostKeyCapacity] = {};
+    char answeredAddress[kAnsweredAddressCapacity] = {};
+    int failureKind = DHSourceQueryLocalError;
+    const int count = dh_list_sources(OptionalText(addr), OptionalText(invite), sources,
+        int(deskhub::kMaxSources), &caps, failure, int(sizeof(failure)), newHostKey,
+        int(sizeof(newHostKey)), answeredAddress, int(sizeof(answeredAddress)), &failureKind);
+    StoreText(env, textOut, kAnsweredAddressSlot, answeredAddress);
+    StoreInt(env, failureKindOut, jint(failureKind));
+    if (count == DH_SOURCE_QUERY_FAILED) {
+        StoreText(env, textOut, kFailureSlot, failure);
+        StoreText(env, textOut, kNewHostKeySlot, newHostKey);
+        return nullptr;
+    }
 
     if (capsOut && env->GetArrayLength(capsOut) >= 2) {
         const jboolean flags[2] = {static_cast<jboolean>(caps.terminal ? JNI_TRUE : JNI_FALSE),
@@ -220,6 +269,23 @@ Java_com_deskhub_app_NativeClient_nativeListSources(JNIEnv* env, jobject, jstrin
         env->DeleteLocalRef(displayName);
     }
     return arr;
+}
+
+JNIEXPORT void JNICALL
+Java_com_deskhub_app_NativeClient_nativeListSourcesCancel(JNIEnv*, jobject) {
+    dh_list_sources_cancel();
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_deskhub_app_NativeClient_nativeSourceQueryStatus(JNIEnv* env, jobject) {
+    char buf[kQueryStatusCapacity] = {};
+    dh_source_query_status(buf, int(sizeof(buf)));
+    return env->NewStringUTF(buf);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_deskhub_app_NativeClient_nativeIsPairingInvite(JNIEnv* env, jobject, jstring textStr) {
+    return dh_is_pairing_invite(FromJString(env, textStr).c_str()) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jint JNICALL
@@ -350,14 +416,12 @@ Java_com_deskhub_app_NativeClient_nativeSendCheck(JNIEnv* env, jobject, jobjectA
 
 JNIEXPORT jlong JNICALL
 Java_com_deskhub_app_NativeClient_nativeSendStart(JNIEnv* env, jobject, jstring addrStr,
-    jstring passcodeStr, jstring nameStr, jobjectArray pathArr) {
+    jstring nameStr, jobjectArray pathArr) {
     const std::string addr = FromJString(env, addrStr);
-    const std::string passcode = FromJString(env, passcodeStr);
     const std::string name = FromJString(env, nameStr);
     const std::vector<std::string> paths = PathsFrom(env, pathArr);
     const std::vector<const char*> pointers = PointersTo(paths);
-    DHSend* handle = dh_send_start(addr.c_str(), passcode.c_str(), name.c_str(), pointers.data(),
-        int(pointers.size()));
+    DHSend* handle = dh_send_start(addr.c_str(), name.c_str(), pointers.data(), int(pointers.size()));
     return jlong(reinterpret_cast<uintptr_t>(handle));
 }
 
@@ -370,28 +434,9 @@ Java_com_deskhub_app_NativeClient_nativeSendSnapshot(JNIEnv* env, jobject, jlong
     dh_send_snapshot(send, &raw);
     const bool active = raw.state == DHSendConnecting || raw.state == DHSendSending;
     const bool done = raw.state == DHSendDone;
-    const bool failed =
-        raw.state == DHSendRefused || raw.state == DHSendFailed || raw.state == DHSendKeyChanged;
+    const bool failed = raw.state == DHSendRefused || raw.state == DHSendFailed;
     return NewTransfer(env, active, done, failed, raw.fileIndex, raw.fileCount, raw.bytes,
         raw.total, raw.name, raw.message);
-}
-
-JNIEXPORT jstring JNICALL
-Java_com_deskhub_app_NativeClient_nativeSendChangedKey(JNIEnv* env, jobject, jlong handle) {
-    auto* send = reinterpret_cast<DHSend*>(uintptr_t(handle));
-    char text[96] = {};
-    if (send) {
-        DHSendProgress raw{};
-        dh_send_snapshot(send, &raw);
-        if (raw.state == DHSendKeyChanged) dh_send_fingerprint(send, text, int(sizeof(text)));
-    }
-    return env->NewStringUTF(text);
-}
-
-JNIEXPORT jboolean JNICALL
-Java_com_deskhub_app_NativeClient_nativeSendAcceptKey(JNIEnv*, jobject, jlong handle) {
-    return dh_send_accept_key(reinterpret_cast<DHSend*>(uintptr_t(handle))) ? JNI_TRUE
-                                                                            : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL
@@ -416,21 +461,6 @@ Java_com_deskhub_app_NativeClient_nativeSetDeviceName(JNIEnv* env, jobject, jstr
     dh_set_device_name(FromJString(env, nameStr).c_str());
 }
 
-JNIEXPORT jboolean JNICALL
-Java_com_deskhub_app_NativeClient_nativeScanStart(JNIEnv*, jobject, jint port) {
-    return dh_scan_start(uint16_t(port)) ? JNI_TRUE : JNI_FALSE;
-}
-
-JNIEXPORT jboolean JNICALL
-Java_com_deskhub_app_NativeClient_nativeScanRestart(JNIEnv*, jobject, jint port) {
-    return dh_scan_restart(uint16_t(port)) ? JNI_TRUE : JNI_FALSE;
-}
-
-JNIEXPORT jint JNICALL
-Java_com_deskhub_app_NativeClient_nativeRescanSeconds(JNIEnv*, jobject) {
-    return jint(dh_scan_rescan_secs());
-}
-
 JNIEXPORT jint JNICALL
 Java_com_deskhub_app_NativeClient_nativeSettingsPort(JNIEnv*, jobject) {
     const DHUiSettings stored = dh_settings_load();
@@ -442,24 +472,7 @@ JNIEXPORT void JNICALL
 Java_com_deskhub_app_NativeClient_nativeSetSettingsPort(JNIEnv*, jobject, jint port) {
     const DHUiSettings stored = dh_settings_load();
     dh_settings_save(stored.fps, stored.bitrateMbps, stored.maxDim, uint32_t(port),
-        stored.allowInput, stored.clientControl, stored.passcode);
-}
-
-JNIEXPORT void JNICALL
-Java_com_deskhub_app_NativeClient_nativeScanCancel(JNIEnv*, jobject) {
-    dh_scan_cancel();
-}
-
-JNIEXPORT jboolean JNICALL
-Java_com_deskhub_app_NativeClient_nativeScanRunning(JNIEnv*, jobject) {
-    return dh_scan_state().running ? JNI_TRUE : JNI_FALSE;
-}
-
-JNIEXPORT jstring JNICALL
-Java_com_deskhub_app_NativeClient_nativeScanStatusText(JNIEnv* env, jobject, jint port) {
-    char buf[256];
-    dh_scan_status_text(uint16_t(port), buf, int(sizeof(buf)));
-    return env->NewStringUTF(buf);
+        stored.allowInput, stored.clientControl);
 }
 
 JNIEXPORT void JNICALL
@@ -502,21 +515,12 @@ Java_com_deskhub_app_NativeClient_nativeAddressPort(JNIEnv* env, jobject, jstrin
     return jint(dh_address_port(FromJString(env, addrStr).c_str()));
 }
 
-JNIEXPORT jboolean JNICALL
-Java_com_deskhub_app_NativeClient_nativeSameDeviceAddr(JNIEnv* env, jobject, jstring leftStr,
-    jstring rightStr) {
-    const std::string left = FromJString(env, leftStr);
-    const std::string right = FromJString(env, rightStr);
-    return dh_same_device_addr(left.c_str(), right.c_str()) ? JNI_TRUE : JNI_FALSE;
-}
-
 JNIEXPORT jobjectArray JNICALL
 Java_com_deskhub_app_NativeClient_nativeDeviceRows(JNIEnv* env, jobject) {
     jclass cls = env->FindClass(kDeviceRowClass);
     if (!cls) return nullptr;
-    jmethodID ctor = env->GetMethodID(cls, "<init>",
-        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
-        "Ljava/lang/String;Ljava/lang/String;ZZ)V");
+    jmethodID ctor =
+        env->GetMethodID(cls, "<init>", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
     if (!ctor) return nullptr;
 
     DHDeviceRow rows[64];
@@ -525,49 +529,16 @@ Java_com_deskhub_app_NativeClient_nativeDeviceRows(JNIEnv* env, jobject) {
     jobjectArray arr = env->NewObjectArray(jsize(count), cls, nullptr);
     for (int i = 0; i < count && arr; ++i) {
         jstring addr = env->NewStringUTF(rows[i].addr);
-        jstring passcode = env->NewStringUTF(rows[i].passcode);
-        jstring origin = env->NewStringUTF(rows[i].origin);
-        jstring status = env->NewStringUTF(rows[i].status);
-        jstring ping = env->NewStringUTF(rows[i].ping);
+        jstring name = env->NewStringUTF(rows[i].name);
         jstring last = env->NewStringUTF(rows[i].lastConnected);
-        jobject item = env->NewObject(cls, ctor, addr, passcode, origin, status, ping, last,
-            rows[i].known ? JNI_TRUE : JNI_FALSE, rows[i].online ? JNI_TRUE : JNI_FALSE);
+        jobject item = env->NewObject(cls, ctor, addr, name, last);
         env->SetObjectArrayElement(arr, jsize(i), item);
         env->DeleteLocalRef(item);
         env->DeleteLocalRef(last);
-        env->DeleteLocalRef(ping);
-        env->DeleteLocalRef(status);
-        env->DeleteLocalRef(origin);
-        env->DeleteLocalRef(passcode);
+        env->DeleteLocalRef(name);
         env->DeleteLocalRef(addr);
     }
     return arr;
-}
-
-JNIEXPORT void JNICALL
-Java_com_deskhub_app_NativeClient_nativeRecentTouch(JNIEnv* env, jobject, jstring addrStr,
-    jstring passcodeStr) {
-    const std::string addr = FromJString(env, addrStr);
-    const std::string passcode = FromJString(env, passcodeStr);
-    dh_recent_touch(addr.c_str(), passcode.c_str());
-}
-
-JNIEXPORT void JNICALL
-Java_com_deskhub_app_NativeClient_nativeWatchRecent(JNIEnv*, jobject) {
-    dh_status_watch_recent();
-}
-
-JNIEXPORT void JNICALL
-Java_com_deskhub_app_NativeClient_nativeStatusRefreshNow(JNIEnv*, jobject) {
-    dh_status_refresh_now();
-}
-
-JNIEXPORT jstring JNICALL
-Java_com_deskhub_app_NativeClient_nativeRecentPasscode(JNIEnv* env, jobject, jstring addrStr) {
-    const std::string addr = FromJString(env, addrStr);
-    char buf[16];
-    dh_recent_passcode(addr.c_str(), buf, int(sizeof(buf)));
-    return env->NewStringUTF(buf);
 }
 
 JNIEXPORT jobjectArray JNICALL
@@ -575,7 +546,7 @@ Java_com_deskhub_app_NativeClient_nativePairedDevices(JNIEnv* env, jobject) {
     jclass cls = env->FindClass(kPairedDeviceClass);
     if (!cls) return nullptr;
     jmethodID ctor = env->GetMethodID(cls, "<init>",
-        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JJ)V");
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
     if (!ctor) return nullptr;
 
     DHPairedDevice rows[128];
@@ -586,8 +557,7 @@ Java_com_deskhub_app_NativeClient_nativePairedDevices(JNIEnv* env, jobject) {
         jstring name = env->NewStringUTF(rows[i].name);
         jstring shortKey = env->NewStringUTF(rows[i].shortKey);
         jstring fingerprint = env->NewStringUTF(rows[i].fingerprint);
-        jobject item = env->NewObject(cls, ctor, name, shortKey, fingerprint,
-            jlong(rows[i].pairedUnix), jlong(rows[i].lastSeenUnix));
+        jobject item = env->NewObject(cls, ctor, name, shortKey, fingerprint);
         env->SetObjectArrayElement(arr, jsize(i), item);
         env->DeleteLocalRef(item);
         env->DeleteLocalRef(fingerprint);
@@ -609,32 +579,23 @@ Java_com_deskhub_app_NativeClient_nativePairedForgetAll(JNIEnv*, jobject) {
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_deskhub_app_NativeClient_nativeAllowPairing(JNIEnv*, jobject) {
-    return dh_allow_pairing() ? JNI_TRUE : JNI_FALSE;
-}
-
-JNIEXPORT void JNICALL
-Java_com_deskhub_app_NativeClient_nativeSetAllowPairing(JNIEnv*, jobject, jboolean allow) {
-    dh_set_allow_pairing(allow == JNI_TRUE);
+Java_com_deskhub_app_NativeClient_nativePairedAddPublicKey(JNIEnv* env, jobject,
+    jstring publicKeyStr) {
+    return dh_paired_add_public_key(FromJString(env, publicKeyStr).c_str()) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_deskhub_app_NativeClient_nativeOwnFingerprint(JNIEnv* env, jobject) {
+Java_com_deskhub_app_NativeClient_nativeHostFingerprint(JNIEnv* env, jobject) {
     char buf[128];
-    dh_own_fingerprint(buf, int(sizeof(buf)));
+    dh_host_fingerprint(buf, int(sizeof(buf)));
     return env->NewStringUTF(buf);
 }
 
-JNIEXPORT jboolean JNICALL
-Java_com_deskhub_app_NativeClient_nativeIsValidPasscode(JNIEnv* env, jobject,
-    jstring passcodeStr) {
-    const std::string passcode = FromJString(env, passcodeStr);
-    return dh_is_valid_passcode(passcode.c_str()) ? JNI_TRUE : JNI_FALSE;
-}
-
-JNIEXPORT jint JNICALL
-Java_com_deskhub_app_NativeClient_nativePasscodeDigits(JNIEnv*, jobject) {
-    return jint(dh_passcode_digits());
+JNIEXPORT jstring JNICALL
+Java_com_deskhub_app_NativeClient_nativeHostPublicKey(JNIEnv* env, jobject) {
+    char buf[kHostPublicKeyCapacity] = {};
+    dh_host_public_key(buf, int(sizeof(buf)));
+    return env->NewStringUTF(buf);
 }
 
 JNIEXPORT jobjectArray JNICALL
@@ -662,9 +623,8 @@ Java_com_deskhub_app_NativeClient_nativeHotkeys(JNIEnv* env, jobject) {
 
 JNIEXPORT jlong JNICALL
 Java_com_deskhub_app_NativeClient_nativeStart(JNIEnv* env, jobject, jstring addrStr,
-    jint sourceId, jint screenW, jint screenH, jstring passcodeStr) {
+    jint sourceId, jint screenW, jint screenH) {
     const std::string addr = FromJString(env, addrStr);
-    const std::string passcode = FromJString(env, passcodeStr);
 
     dh_screen_set_screen_hint(screenW > 0 ? uint32_t(screenW) : 0,
         screenH > 0 ? uint32_t(screenH) : 0);
@@ -679,8 +639,8 @@ Java_com_deskhub_app_NativeClient_nativeStart(JNIEnv* env, jobject, jstring addr
     callbacks.onClosed = NotifySessionClosed;
     callbacks.onTrustAsked = NotifySessionTrustAsked;
 
-    g_session = dh_screen_start(addr.c_str(), uint8_t(sourceId), g_window, &callbacks,
-        passcode.c_str());
+    g_session = dh_screen_start(addr.c_str(), uint8_t(sourceId), g_window, &callbacks);
+    dh_screen_set_audio_muted(g_session, g_soundMuted);
     g_callbackSession.store(g_session, std::memory_order_release);
     return jlong(reinterpret_cast<uintptr_t>(g_session));
 }
@@ -702,6 +662,17 @@ Java_com_deskhub_app_NativeClient_nativeStop(JNIEnv*, jobject, jlong handle) {
     dh_screen_stop(g_session);
     g_callbackSession.store(nullptr, std::memory_order_release);
     g_session = nullptr;
+}
+
+JNIEXPORT void JNICALL
+Java_com_deskhub_app_NativeClient_nativeSetAudioMuted(JNIEnv*, jobject, jboolean muted) {
+    g_soundMuted = muted == JNI_TRUE;
+    dh_screen_set_audio_muted(g_session, g_soundMuted);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_deskhub_app_NativeClient_nativeSoundButtonLabel(JNIEnv* env, jobject, jboolean muted) {
+    return env->NewStringUTF(dh_sound_button_label(muted == JNI_TRUE));
 }
 
 JNIEXPORT void JNICALL

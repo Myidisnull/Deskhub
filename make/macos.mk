@@ -9,6 +9,9 @@ MACOS_ZIP     := $(MACOS_DIST)/Deskhub.zip
 MACOS_DMG     := $(MACOS_DIST)/Deskhub.dmg
 MACOS_DMG_SRC := $(MACOS_DIST)/dmg
 
+MACOS_DEV_IDENTITIES := $(shell security find-identity -v -p codesigning 2>/dev/null | grep -E 'Apple Development|Mac Developer')
+MACOS_SIGN ?= $(if $(MACOS_DEV_IDENTITIES),,adhoc)
+
 ifeq ($(MACOS_SIGN),adhoc)
 MACOS_SIGN_FLAGS := CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM=
 endif
@@ -34,10 +37,10 @@ define notarize
 endef
 
 quiche-macos:
-	-@$(QUICHE_FOR) $(MACOS_QUICHE_TARGETS)
+	@$(QUICHE_FOR) $(MACOS_QUICHE_TARGETS)
 
 opus-macos:
-	-@$(OPUS_FOR) $(MACOS_OPUS_TARGETS)
+	@$(OPUS_FOR) $(MACOS_OPUS_TARGETS)
 
 build-macos: quiche-macos opus-macos
 	xcodebuild -project $(MACOS_PROJ) -target app -configuration Debug SYMROOT=$(MACOS_OUT) $(MACOS_SIGN_FLAGS) $(MACOS_XCARGS) build
@@ -70,6 +73,10 @@ dist-macos:
 verify-macos:
 	xcrun stapler validate $(MACOS_APP)
 	spctl -a -vvv -t install $(MACOS_APP)
+	test -f $(MACOS_APP)/Contents/Library/LaunchDaemons/com.deskhub.macos.daemon.plist
+	codesign --verify --strict --verbose=2 $(MACOS_APP)/Contents/MacOS/DeskhubDaemon
+	codesign --verify --strict --verbose=2 $(MACOS_APP)/Contents/MacOS/deskhub-cli
+	$(MACOS_APP)/Contents/MacOS/deskhub-cli version
 
 reset-macos-permissions:
 	@scripts/reset-macos-permissions.sh $(ARGS)

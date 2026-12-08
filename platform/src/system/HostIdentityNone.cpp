@@ -24,24 +24,19 @@ std::optional<deskhub::Fingerprint> FingerprintOfCertDer(std::span<const uint8_t
     return std::nullopt;
 }
 
-std::optional<deskhub::Fingerprint> FingerprintOfCertPem(std::string_view) {
-    WarnOnce();
-    return std::nullopt;
-}
-
 HostIdentity LoadHostIdentity() {
     WarnOnce();
     return {};
 }
 
-HostIdentity LoadOrCreateHostIdentity(std::string_view) {
+HostIdentity LoadOrCreateHostIdentity() {
     WarnOnce();
     return {};
 }
 
-bool ForgetHostIdentity() {
+std::string TransportCertificatePem(const HostIdentity&) {
     WarnOnce();
-    return false;
+    return {};
 }
 
 }

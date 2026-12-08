@@ -30,10 +30,7 @@ public:
     std::optional<std::string> TakeCompleted();
 
     void Reset();
-
-    uint32_t revision() const {
-        return revision_;
-    }
+    void ForgetReceived();
 
 private:
     size_t SendAllChunks(const SendFn& send);

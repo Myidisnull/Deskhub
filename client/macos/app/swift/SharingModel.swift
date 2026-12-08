@@ -11,17 +11,9 @@ final class SharingModel {
     var maxDim = Int(SharingModel.stored.maxDim)
     var port = Int(SharingModel.stored.port)
     var allowInput = SharingModel.stored.allowInput
-    var passcode = DeskhubClient.cString(SharingModel.stored.passcode) {
-        didSet {
-            if passcode.isEmpty || DeskhubClient.isValidPasscode(passcode) {
-                lastValidPasscode = passcode
-            }
-        }
-    }
-
-    private var lastValidPasscode = DeskhubClient.cString(SharingModel.stored.passcode)
-
     var addresses: [LocalAddress] = []
+    let qr = PairingQrModel()
+    let accessRequests = AccessRequestsModel()
 
     var isSharing = false
     var isStarting = false
@@ -30,19 +22,17 @@ final class SharingModel {
     var rows: [HostRow] = []
     var shareSources: [ShareSource] = []
     var tickedSources: Set<UInt32> = []
-    var shareTerminal = true
-    var shareFiles = true
-    var filesFolder = DeskhubShare.filesFolder
-    let pairing = PairingAskModel()
+    var shareTerminal = dh_share_terminal()
+    var shareFiles = dh_share_files()
 
     var hasScreenRecording = false
     var hasAccessibility = false
     var screenRecordingNeedsRelaunch = false
-
-    var acceptedPasscode: String {
-        passcode.isEmpty || DeskhubClient.isValidPasscode(passcode)
-            ? passcode : lastValidPasscode
-    }
+    var unattended = DeskhubShare.unattendedEnabled
+    var unattendedAvailable = DeskhubShare.unattendedAvailable
+    var unattendedDaemonStatus = DeskhubShare.unattendedDaemonStatus
+    var unattendedPushFailed = false
+    var unattendedPermissions = DHUnattendedPermissions()
 
     var clientControl = SharingModel.stored.clientControl
     var bindIp = DeskhubClient.buffered(64) { dh_bind_ip($0, $1) }
@@ -53,28 +43,69 @@ final class SharingModel {
     var shareAudio = dh_share_audio()
     var playAudio = dh_play_audio()
     var keepAwake = dh_keep_awake()
-    var didAutoShare = false
+    var transferFolder = DeskhubShare.filesFolder
+    private var didAutoShare = false
     var autoShareWaitNote = ""
+    private(set) var activePort: UInt16 = 0
+    private var rememberedDisplayTicks: [String: Bool] = [:]
     private var sharingScreen = false
     private var sharingTerminal = false
     private var sharingFiles = false
     private var lastPasteboardChange = NSPasteboard.general.changeCount
+
+    init() {
+        accessRequests.afterDecision = { [weak self] in self?.syncUnattended() }
+    }
 
     func applyAutostart() {
         dh_set_autostart(autostart)
         autostart = dh_autostart_enabled()
     }
 
+    var unattendedNeedsApproval: Bool {
+        unattended && unattendedDaemonStatus == DHUnattendedDaemonRequiresApproval
+    }
+
+    var unattendedNote: String {
+        if !unattendedAvailable { return DeskhubClient.string(DHStrUnattendedServiceMissingNote) }
+        if unattendedPushFailed { return DeskhubClient.string(DHStrUnattendedPushFailedNote) }
+        if unattendedNeedsApproval { return DeskhubClient.string(DHStrUnattendedApprovalNote) }
+        return DeskhubClient.string(DHStrUnattendedHintMac)
+    }
+
+    func setUnattended(_ on: Bool) {
+        unattendedPushFailed = !DeskhubShare.setUnattended(on)
+        refreshUnattended()
+    }
+
+    func refreshUnattended() {
+        unattended = DeskhubShare.unattendedEnabled
+        unattendedAvailable = DeskhubShare.unattendedAvailable
+        unattendedDaemonStatus = DeskhubShare.unattendedDaemonStatus
+        unattendedPermissions = DeskhubShare.unattendedPermissions
+    }
+
+    func syncUnattended() {
+        guard unattended else { return }
+        DeskhubShare.syncUnattended()
+        refreshUnattended()
+    }
+
+    var sharingPort: UInt16 { UInt16(max(1, min(65535, port))) }
+
+    var shownPort: Int {
+        isSharing && activePort != 0 ? Int(activePort) : Int(sharingPort)
+    }
+
     var statusLine: String {
-        let portNum = UInt16(max(1, min(65535, port)))
+        let portNum = sharingPort
         guard isSharing else {
             if !autoShareWaitNote.isEmpty { return autoShareWaitNote }
             return DeskhubClient.buffered(128) { dh_idle_host_status(portNum, $0, $1) }
         }
         var line = DeskhubClient.buffered(320) {
             dh_sharing_status(
-                portNum, acceptedPasscode, allowInput, sharingScreen, sharingTerminal,
-                sharingFiles, $0, $1
+                portNum, allowInput, sharingScreen, sharingTerminal, sharingFiles, $0, $1
             )
         }
         let bindWarning = DeskhubClient.buffered(256) { dh_share_bind_warning($0, $1) }
@@ -89,16 +120,17 @@ final class SharingModel {
             maxDim <= 0 ? 0 : UInt32(maxDim),
             UInt32(max(1, port)),
             allowInput,
-            clientControl,
-            acceptedPasscode
+            clientControl
         )
         dh_set_bind_ip(bindIp)
         dh_set_auto_share(autoShare)
         dh_set_start_hidden(startHidden)
         dh_set_clipboard_sync(clipboardSync)
+        dh_share_set_clipboard_sync(clipboardSync)
         dh_set_share_audio(shareAudio)
         dh_set_play_audio(playAudio)
         dh_set_keep_awake(keepAwake)
+        syncUnattended()
     }
 
     private var pollTimer: Timer?
@@ -109,6 +141,7 @@ final class SharingModel {
         if hasScreenRecording {
             screenRecordingNeedsRelaunch = false
         }
+        refreshUnattended()
     }
 
     func requestScreenRecording() {
@@ -164,10 +197,6 @@ final class SharingModel {
     func startSharing() async -> Bool {
         guard !isStarting, !isSharing else { return false }
         autoShareWaitNote = ""
-        guard passcode.isEmpty || DeskhubClient.isValidPasscode(passcode) else {
-            startError = DeskhubClient.string(DHStrPasscodeInvalid)
-            return false
-        }
         let terminal = shareTerminal
         let files = shareFiles
         if shareSources.isEmpty { await refreshShareSources() }
@@ -192,9 +221,8 @@ final class SharingModel {
             fps: UInt32(max(1, fps)),
             bitrateMbps: UInt32(max(1, bitrateMbps)),
             maxDim: maxDim <= 0 ? UInt32(0) : UInt32(maxDim),
-            port: UInt16(max(1, min(65535, port))),
+            port: sharingPort,
             allowInput: allowInput,
-            passcode: acceptedPasscode,
             terminal: terminal,
             files: files
         )
@@ -206,6 +234,7 @@ final class SharingModel {
         isStarting = false
         isSharing = ok
         if ok {
+            activePort = options.port
             noteSharingBegan(screen: !picked.isEmpty, terminal: terminal, files: files)
         } else {
             clampWarning = ""
@@ -216,51 +245,25 @@ final class SharingModel {
         return ok
     }
 
-    var isScreenSharing: Bool { isSharing && sharingScreen }
-
-    func startTenantsIfIdle() async {
-        guard !isSharing, !isStarting, shareTerminal || shareFiles else { return }
-        let options = ShareOptions(
-            fps: UInt32(max(1, fps)),
-            bitrateMbps: UInt32(max(1, bitrateMbps)),
-            maxDim: maxDim <= 0 ? UInt32(0) : UInt32(maxDim),
-            port: UInt16(max(1, min(65535, port))),
-            allowInput: allowInput,
-            passcode: acceptedPasscode,
-            terminal: shareTerminal,
-            files: shareFiles
-        )
-        isStarting = true
-        let ok = await Task.detached {
-            DeskhubShare.start(sources: [], options: options)
-        }.value
-        isStarting = false
-        isSharing = ok
-        if ok { noteSharingBegan(screen: false, terminal: shareTerminal, files: shareFiles) }
-    }
-
-    func stopScreenSharing() async {
-        stopSharing()
-        await startTenantsIfIdle()
-    }
-
     private func noteSharingBegan(screen: Bool, terminal: Bool, files: Bool) {
         sharingScreen = screen
         sharingTerminal = terminal
         sharingFiles = files
-        filesFolder = DeskhubShare.filesFolder
         startPolling()
     }
 
     func stopSharing() {
         stopPolling()
+        qr.hide()
+        accessRequests.clear()
         DeskhubShare.stop()
-        pairing.clear()
         isSharing = false
+        activePort = 0
         sharingScreen = false
         sharingTerminal = false
         sharingFiles = false
         rows = []
+        syncUnattended()
         Task { await refreshShareSources() }
     }
 
@@ -283,12 +286,26 @@ final class SharingModel {
             stopSharing()
             return
         }
-        pairing.drain()
+        accessRequests.refresh()
         if clipboardSync { pumpClipboard() }
     }
 }
 
 extension SharingModel {
+    func launch() async {
+        syncUnattended()
+        await autoShareAtLaunch()
+    }
+
+    private func autoShareAtLaunch() async {
+        guard autoShare, !didAutoShare, !isSharing, !isStarting else { return }
+        didAutoShare = true
+        refreshPermissions()
+        guard hasScreenRecording else { return }
+        guard await waitForShareSources() else { return }
+        _ = await startSharing()
+    }
+
     func runRowAction(_ row: HostRow) {
         guard isSharing else { return }
         if row.terminal {
@@ -322,17 +339,43 @@ extension SharingModel {
         return true
     }
 
+    func chooseTransferFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = URL(fileURLWithPath: transferFolder, isDirectory: true)
+        panel.prompt = DeskhubClient.string(DHStrTransferChooseButton)
+        guard panel.runModal() == .OK, let picked = panel.url else { return }
+        DeskhubShare.setFilesFolder(picked.path)
+        transferFolder = DeskhubShare.filesFolder
+    }
+
+    func openFilesFolder(_ row: HostRow) {
+        guard isSharing, row.files, !row.viewer else { return }
+        DeskhubShare.openFilesFolder()
+    }
+
     private func loadShareSources() async {
         guard !isSharing, !isStarting else { return }
         refreshPermissions()
+        rememberDisplayTicks()
         guard hasScreenRecording else {
             shareSources = []
             tickedSources = []
             return
         }
         let found = await Task.detached { DeskhubShare.listShareSources() }.value
+        rememberDisplayTicks()
         shareSources = found
-        tickedSources = Set(found.map(\.id))
+        tickedSources = Set(found.filter { rememberedDisplayTicks[$0.name] ?? true }.map(\.id))
+    }
+
+    private func rememberDisplayTicks() {
+        for source in shareSources {
+            rememberedDisplayTicks[source.name] = tickedSources.contains(source.id)
+        }
     }
 
     private func pumpClipboard() {

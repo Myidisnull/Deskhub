@@ -17,7 +17,8 @@
 #include "deskhubp/diag/Log.h"
 #include "deskhubp/diag/LogFile.h"
 #include "deskhubp/ffi/ShareFfi.h"
-#include "deskhubp/ffi/DiscoveryFfi.h"
+#include "deskhubp/ffi/DevicesFfi.h"
+#include "deskhubp/ffi/SettingsFfi.h"
 #include "deskhubp/ffi/FfiText.h"
 #include "deskhubp/media/DisplayEnum.h"
 #include "deskhubp/system/Clock.h"
@@ -71,7 +72,7 @@ std::string StartSharing(uint32_t width, uint32_t height) {
         ok = dh_share_start(&source, 1, settings.fps ? settings.fps : defaults.fps,
             settings.bitrateMbps ? settings.bitrateMbps : defaults.bitrateMbps,
             settings.maxDim ? settings.maxDim : defaults.maxDim, uint16_t(settings.port), false,
-            settings.passcode, false, !transferDir.empty());
+            false, !transferDir.empty());
         if (ok || attempt + 1 == kPortHandoffTries) break;
         std::this_thread::sleep_for(kPortHandoffPause);
     }
@@ -233,7 +234,7 @@ CVPixelBufferRef RotatedCopy(CVPixelBufferRef src, uint32_t cgOrientation) {
 }
 
 void dhb_start_broadcast(const char* containerPath, const char* screenName) {
-    deskhubp::SetAppDataDir(containerPath ? std::string(containerPath) : std::string());
+    deskhubp::SetAppDataDirInside(containerPath ? std::string(containerPath) : std::string());
     ScreenCapture::BeginBroadcast();
 
     std::lock_guard<std::mutex> lk(g_startMutex);

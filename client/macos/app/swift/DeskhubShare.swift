@@ -15,7 +15,6 @@ struct ShareOptions: Sendable {
     let maxDim: UInt32
     let port: UInt16
     let allowInput: Bool
-    let passcode: String
     var terminal: Bool = false
     var files: Bool = false
 }
@@ -73,6 +72,14 @@ nonisolated enum DeskhubShare {
     static func openScreenRecordingSettings() { dh_open_screen_recording_settings() }
     static func openAccessibilitySettings() { dh_open_accessibility_settings() }
 
+    static var unattendedAvailable: Bool { dh_unattended_available() }
+    static var unattendedEnabled: Bool { dh_unattended_enabled() }
+    static var unattendedDaemonStatus: DHUnattendedDaemonStatus { dh_unattended_daemon_status() }
+    static func setUnattended(_ on: Bool) -> Bool { dh_unattended_set(on) }
+    static func syncUnattended() { _ = dh_unattended_sync() }
+    static func openLoginItemsSettings() { dh_unattended_open_login_items() }
+    static var unattendedPermissions: DHUnattendedPermissions { dh_unattended_permissions() }
+
     static func listShareSources() -> [ShareSource] {
         DeskhubClient.ffiList(
             128, DHShareSource(),
@@ -94,8 +101,7 @@ nonisolated enum DeskhubShare {
         return raw.withUnsafeMutableBufferPointer { ptr in
             dh_share_start(
                 ptr.baseAddress, Int32(ptr.count), options.fps, options.bitrateMbps,
-                options.maxDim, options.port, options.allowInput, options.passcode,
-                options.terminal, options.files
+                options.maxDim, options.port, options.allowInput, options.terminal, options.files
             )
         }
     }
@@ -111,13 +117,15 @@ nonisolated enum DeskhubShare {
 
     static func attachShell(_ termId: UInt32) -> Bool { dh_share_attach_shell(termId) }
 
-    static var filesActive: Bool { dh_share_files_active() }
-
     static func stopFiles() { dh_share_stop_files() }
 
+    static func openFilesFolder() { dh_share_open_files_folder() }
+
     static var filesFolder: String {
-        DeskhubClient.buffered(1024) { dh_share_files_dir($0, $1) }
+        DeskhubClient.buffered(1024) { dh_share_files_folder($0, $1) }
     }
+
+    static func setFilesFolder(_ path: String) { dh_set_transfer_dir(path) }
 
     static var maxSources: Int { Int(dh_max_sources()) }
 

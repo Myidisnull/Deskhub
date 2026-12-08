@@ -11,7 +11,8 @@
 #include <memory>
 #include <mutex>
 
-#include "deskhub/input/PointerLockState.h"
+#include "deskhub/input/LocalCursor.h"
+#include "deskhub/media/AudioMute.h"
 #include "deskhub/net/TrustStore.h"
 #include "deskhub/media/ViewFit.h"
 #include "deskhub/media/ViewerTitle.h"
@@ -20,6 +21,7 @@
 #include "deskhubp/ffi/ScreenFfi.h"
 #include "deskhubp/system/UiSettingsStore.h"
 #include "AppIcon.h"
+#include "FlatButton.h"
 #include "ViewerInput.h"
 #include "WinControls.h"
 #include "WinText.h"
@@ -32,9 +34,32 @@ constexpr wchar_t kVideoClass[] = L"DeskhubViewerVideo";
 constexpr UINT WM_APP_STATS = WM_APP + 1;
 constexpr UINT WM_APP_SIZE = WM_APP + 2;
 constexpr UINT WM_APP_CLOSED = WM_APP + 3;
-constexpr UINT WM_APP_TRUST = WM_APP + 4;
 constexpr UINT kTimerHint = 1;
 constexpr UINT kTimerClipboard = 2;
+
+constexpr int kCursorButtonId = 101;
+constexpr int kFullScreenButtonId = 102;
+constexpr int kSoundButtonId = 103;
+constexpr int kBarHeightDip = 36;
+constexpr int kBarPaddingDip = 6;
+constexpr int kDefaultDpi = 96;
+constexpr DWORD kWindowedStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+constexpr DWORD kFullScreenStyle = WS_POPUP | WS_CLIPCHILDREN;
+
+int ScreenDpi() {
+    HDC screen = GetDC(nullptr);
+    const int dpi = screen ? GetDeviceCaps(screen, LOGPIXELSY) : kDefaultDpi;
+    if (screen) ReleaseDC(nullptr, screen);
+    return dpi > 0 ? dpi : kDefaultDpi;
+}
+
+int Dip(int value) {
+    return MulDiv(value, ScreenDpi(), kDefaultDpi);
+}
+
+bool IsKeyRepeat(LPARAM lp) {
+    return (lp & (LPARAM(1) << 30)) != 0;
+}
 
 std::string ReadClipboardText(HWND owner) {
     if (!OpenClipboard(owner)) return {};
@@ -69,6 +94,9 @@ void WriteClipboardText(HWND owner, const std::string& utf8) {
 struct ViewerFrame {
     HWND hwnd = nullptr;
     HWND video = nullptr;
+    HWND cursorButton = nullptr;
+    HWND fullScreenButton = nullptr;
+    HWND soundButton = nullptr;
     DHScreen* session = nullptr;
     deskhub::OpenViewerCount* openCount = nullptr;
     bool viewOnly = false;
@@ -76,12 +104,14 @@ struct ViewerFrame {
     std::string baseTitle;
     std::wstring shownTitle;
     uint32_t fittedW = 0, fittedH = 0;
+    deskhub::LocalCursorState cursor;
+    deskhub::media::AudioMuteState sound;
+    bool fullScreen = false;
+    WINDOWPLACEMENT windowed{sizeof(WINDOWPLACEMENT)};
 
     std::mutex mu;
     std::string statsLine;
     std::string closedReason;
-    std::string fingerprint;
-    int32_t trustVerdict = 0;
     uint32_t videoW = 0, videoH = 0;
 
     void Relayout() {
@@ -93,14 +123,99 @@ struct ViewerFrame {
         }
         RECT rc{};
         GetClientRect(hwnd, &rc);
-        const int aw = rc.right, ah = rc.bottom;
+        const int bar = fullScreen ? 0 : Dip(kBarHeightDip);
+        LayoutBar(rc.right);
+        const int aw = rc.right, ah = rc.bottom - bar;
         if (!w || !h || aw <= 0 || ah <= 0) {
-            MoveWindow(video, 0, 0, std::max(1, aw), std::max(1, ah), TRUE);
+            MoveWindow(video, 0, bar, std::max(1, aw), std::max(1, ah), TRUE);
             return;
         }
         const deskhub::ViewRect r = deskhub::FitVideoRect(aw, ah, double(w) / double(h));
-        MoveWindow(video, int(r.x), int(r.y), std::max(1, int(r.width)),
+        MoveWindow(video, int(r.x), bar + int(r.y), std::max(1, int(r.width)),
             std::max(1, int(r.height)), TRUE);
+    }
+
+    void LayoutBar(int clientWidth) {
+        const int show = fullScreen ? SW_HIDE : SW_SHOW;
+        const int pad = Dip(kBarPaddingDip);
+        const int bh = Dip(kBarHeightDip) - 2 * pad;
+        int right = clientWidth - pad;
+        for (HWND button : {fullScreenButton, cursorButton, soundButton}) {
+            if (!button) continue;
+            const int bw = FlatButtonWidth(button);
+            ShowWindow(button, show);
+            MoveWindow(button, std::max(pad, right - bw), pad, bw, bh, TRUE);
+            right -= bw + pad;
+        }
+    }
+
+    void PaintBackground(HDC dc) {
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        const int bar = fullScreen ? 0 : Dip(kBarHeightDip);
+        const RECT barRect{rc.left, rc.top, rc.right, rc.top + bar};
+        const RECT videoArea{rc.left, rc.top + bar, rc.right, rc.bottom};
+        if (bar > 0) PaintButtonBar(dc, barRect);
+        FillRect(dc, &videoArea, (HBRUSH)GetStockObject(BLACK_BRUSH));
+    }
+
+    void ToggleFullScreen() {
+        if (!fullScreen) {
+            GetWindowPlacement(hwnd, &windowed);
+            MONITORINFO mi{sizeof(MONITORINFO)};
+            GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+            fullScreen = true;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, LONG_PTR(kFullScreenStyle | WS_VISIBLE));
+            SetWindowPos(hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+                mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+                SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        } else {
+            fullScreen = false;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, LONG_PTR(kWindowedStyle | WS_VISIBLE));
+            SetWindowPlacement(hwnd, &windowed);
+            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        }
+        Relayout();
+        InvalidateRect(hwnd, nullptr, TRUE);
+        SetFocus(video);
+    }
+
+    bool HidesCursorOverVideo() const {
+        return !viewOnly && cursor.HidesOverVideo(true);
+    }
+
+    void ToggleLocalCursor() {
+        if (viewOnly) return;
+        cursor.Toggle();
+        if (cursorButton) {
+            SetWindowTextW(cursorButton, FromUtf8(cursor.ButtonLabel()).c_str());
+            Relayout();
+            InvalidateRect(hwnd, nullptr, TRUE);
+        }
+        POINT p{};
+        if (GetCursorPos(&p) && WindowFromPoint(p) == video)
+            SetCursor(HidesCursorOverVideo() ? nullptr : LoadCursorW(nullptr, IDC_ARROW));
+        SetFocus(video);
+    }
+
+    void ToggleSound() {
+        sound.Toggle();
+        dh_screen_set_audio_muted(session, sound.muted());
+        if (soundButton) {
+            SetWindowTextW(soundButton, FromUtf8(sound.ButtonLabel()).c_str());
+            Relayout();
+            InvalidateRect(hwnd, nullptr, TRUE);
+        }
+        SetFocus(video);
+    }
+
+    bool HandleShortcut(WPARAM vk, bool down, LPARAM lp) {
+        if (!deskhub::IsViewerShortcutVk(int32_t(vk))) return false;
+        if (!down || IsKeyRepeat(lp)) return true;
+        if (deskhub::TogglesViewerFullScreen(int32_t(vk))) ToggleFullScreen();
+        if (int32_t(vk) == deskhub::kViewerCursorToggleVk) ToggleLocalCursor();
+        return true;
     }
 
     void UpdateTitle() {
@@ -110,9 +225,8 @@ struct ViewerFrame {
             line = statsLine;
         }
         const std::string title =
-            viewOnly
-                ? deskhub::ComposeViewerTitle(baseTitle, line, deskhub::kViewerViewOnlyHint)
-                : deskhub::PointerLockState(input.relativeMode()).TitleFor(baseTitle, line);
+            viewOnly ? deskhub::ComposeViewerTitle(baseTitle, line, deskhub::kViewerViewOnlyHint)
+                     : deskhub::ComposeViewerTitle(baseTitle, line);
         std::wstring t = FromUtf8(title);
         if (t == shownTitle) return;
         shownTitle = std::move(t);
@@ -126,12 +240,12 @@ struct ViewerFrame {
             w = videoW;
             h = videoH;
         }
-        if (!deskhub::ShouldRefitViewer(fittedW, fittedH, w, h)) return;
+        if (fullScreen || !deskhub::ShouldRefitViewer(fittedW, fittedH, w, h)) return;
         fittedW = w;
         fittedH = h;
         RECT wa{};
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-        RECT wr{0, 0, LONG(w), LONG(h)};
+        RECT wr{0, 0, LONG(w), LONG(h) + Dip(kBarHeightDip)};
         AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, TRUE);
         const deskhub::ViewSize fitted = deskhub::ScaleToFit(uint32_t(wr.right - wr.left),
             uint32_t(wr.bottom - wr.top),
@@ -145,6 +259,12 @@ struct ViewerFrame {
 LRESULT CALLBACK VideoProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     auto* f = (ViewerFrame*)GetWindowLongPtrW(h, GWLP_USERDATA);
     if (msg == WM_LBUTTONDOWN) SetFocus(h);
+    if (f && (msg == WM_KEYDOWN || msg == WM_KEYUP) && f->HandleShortcut(wp, msg == WM_KEYDOWN, lp))
+        return 0;
+    if (f && msg == WM_SETCURSOR && LOWORD(lp) == HTCLIENT && f->HidesCursorOverVideo()) {
+        SetCursor(nullptr);
+        return TRUE;
+    }
     if (f && f->input.OnMessage(h, msg, wp, lp)) return 0;
     return DefWindowProcW(h, msg, wp, lp);
 }
@@ -154,6 +274,18 @@ LRESULT CALLBACK FrameProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_SIZE:
             if (f) f->Relayout();
+            return 0;
+        case WM_ERASEBKGND:
+            if (!f) break;
+            f->PaintBackground(HDC(wp));
+            return 1;
+        case WM_DRAWITEM:
+            if (lp && DrawFlatButton(*reinterpret_cast<const DRAWITEMSTRUCT*>(lp))) return TRUE;
+            break;
+        case WM_COMMAND:
+            if (f && LOWORD(wp) == kFullScreenButtonId) f->ToggleFullScreen();
+            if (f && LOWORD(wp) == kCursorButtonId) f->ToggleLocalCursor();
+            if (f && LOWORD(wp) == kSoundButtonId) f->ToggleSound();
             return 0;
         case WM_TIMER:
             if (f && wp == kTimerHint) f->UpdateTitle();
@@ -176,49 +308,6 @@ LRESULT CALLBACK FrameProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 f->Relayout();
             }
             return 0;
-        case WM_APP_TRUST: {
-            if (!f) return 0;
-            std::string fingerprint;
-            bool changed = false;
-            {
-                std::lock_guard<std::mutex> lk(f->mu);
-                fingerprint = f->fingerprint;
-                changed = f->trustVerdict == int32_t(deskhub::TrustVerdict::Changed);
-            }
-            std::wstring body =
-                FromUtf8(changed ? deskhub::ui::kTrustChangedBody : deskhub::ui::kTrustNewHostBody);
-            body += L"\n\n";
-            body += FromUtf8(deskhub::ui::kTrustFingerprintLabel);
-            body += L" ";
-            body += FromUtf8(fingerprint);
-
-            const std::wstring title = FromUtf8(
-                changed ? deskhub::ui::kTrustChangedTitle : deskhub::ui::kTrustNewHostTitle);
-            const std::wstring accept = FromUtf8(deskhub::ui::kTrustAccept);
-            const std::wstring reject = FromUtf8(deskhub::ui::kTrustReject);
-            const TASKDIALOG_BUTTON choices[] = {{IDYES, accept.c_str()},
-                {IDNO, reject.c_str()}};
-            TASKDIALOGCONFIG dialog{};
-            dialog.cbSize = sizeof(dialog);
-            dialog.hwndParent = h;
-            dialog.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
-            dialog.pszWindowTitle = L"Deskhub";
-            dialog.pszMainIcon = changed ? TD_WARNING_ICON : TD_INFORMATION_ICON;
-            dialog.pszMainInstruction = title.c_str();
-            dialog.pszContent = body.c_str();
-            dialog.pButtons = choices;
-            dialog.cButtons = 2;
-            dialog.nDefaultButton = IDNO;
-            int answer = IDNO;
-            if (FAILED(TaskDialogIndirect(&dialog, &answer, nullptr, nullptr)))
-                answer = MessageBoxW(h, body.c_str(), title.c_str(),
-                    MB_YESNO | MB_DEFBUTTON2 | (changed ? MB_ICONWARNING : MB_ICONQUESTION));
-            if (answer == IDYES)
-                dh_screen_accept_key(f->session);
-            else
-                dh_screen_reject_key(f->session);
-            return 0;
-        }
         case WM_APP_CLOSED: {
             if (!f) return 0;
             std::string reason;
@@ -265,8 +354,7 @@ void RegisterClasses() {
 }
 
 std::unique_ptr<ViewerFrame> OpenFrame(const std::string& addr, uint8_t sourceId,
-    const std::string& nameUtf8, deskhub::OpenViewerCount& openCount, bool control,
-    const std::string& passcode) {
+    const std::string& nameUtf8, deskhub::OpenViewerCount& openCount, bool control) {
     auto f = std::make_unique<ViewerFrame>();
 
     f->openCount = &openCount;
@@ -274,7 +362,7 @@ std::unique_ptr<ViewerFrame> OpenFrame(const std::string& addr, uint8_t sourceId
     f->baseTitle = deskhub::ViewerBaseTitle(nameUtf8);
 
     const std::wstring initialTitle = FromUtf8(f->baseTitle);
-    f->hwnd = CreateWindowExW(0, kFrameClass, initialTitle.c_str(), WS_OVERLAPPEDWINDOW,
+    f->hwnd = CreateWindowExW(0, kFrameClass, initialTitle.c_str(), kWindowedStyle,
         CW_USEDEFAULT, CW_USEDEFAULT, 1024, 600, nullptr, nullptr,
         GetModuleHandleW(nullptr), nullptr);
     if (!f->hwnd) return nullptr;
@@ -285,6 +373,15 @@ std::unique_ptr<ViewerFrame> OpenFrame(const std::string& addr, uint8_t sourceId
     f->video = CreateWindowExW(0, kVideoClass, L"", WS_CHILD | WS_VISIBLE, 0, 0, 16, 16,
         f->hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
     SetWindowLongPtrW(f->video, GWLP_USERDATA, (LONG_PTR)f.get());
+
+    f->fullScreenButton = CreateFlatButton(
+        f->hwnd, FromUtf8(deskhub::ui::kFullScreenButton).c_str(), kFullScreenButtonId);
+    if (control)
+        f->cursorButton = CreateFlatButton(
+            f->hwnd, FromUtf8(f->cursor.ButtonLabel()).c_str(), kCursorButtonId);
+    if (deskhubp::LoadUiSettings().playAudio)
+        f->soundButton = CreateFlatButton(
+            f->hwnd, FromUtf8(f->sound.ButtonLabel()).c_str(), kSoundButtonId);
 
     DHScreenCallbacks callbacks{};
     callbacks.user = f.get();
@@ -305,15 +402,6 @@ std::unique_ptr<ViewerFrame> OpenFrame(const std::string& addr, uint8_t sourceId
         }
         PostMessageW(fr->hwnd, WM_APP_SIZE, 0, 0);
     };
-    callbacks.onTrustAsked = [](int32_t verdict, const char* fingerprint, void* user) {
-        auto* fr = (ViewerFrame*)user;
-        {
-            std::lock_guard<std::mutex> lk(fr->mu);
-            fr->trustVerdict = verdict;
-            fr->fingerprint = fingerprint ? fingerprint : "";
-        }
-        PostMessageW(fr->hwnd, WM_APP_TRUST, 0, 0);
-    };
     callbacks.onClosed = [](const char* reason, void* user) {
         auto* fr = (ViewerFrame*)user;
         {
@@ -323,8 +411,7 @@ std::unique_ptr<ViewerFrame> OpenFrame(const std::string& addr, uint8_t sourceId
         PostMessageW(fr->hwnd, WM_APP_CLOSED, 0, 0);
     };
 
-    f->session = dh_screen_start(addr.c_str(), sourceId, f->video, &callbacks,
-        passcode.c_str());
+    f->session = dh_screen_start(addr.c_str(), sourceId, f->video, &callbacks);
     if (!f->session) {
         DestroyWindow(f->hwnd);
         return nullptr;
@@ -346,13 +433,13 @@ std::unique_ptr<ViewerFrame> OpenFrame(const std::string& addr, uint8_t sourceId
 }
 
 void RunViewer(const std::string& addrUtf8, const std::vector<deskhub::SourceInfo>& sources,
-    bool control, const std::string& passcode) {
+    bool control) {
     RegisterClasses();
     deskhub::OpenViewerCount openFrames;
 
     std::vector<std::unique_ptr<ViewerFrame>> frames;
     for (const auto& s : sources)
-        if (auto f = OpenFrame(addrUtf8, s.sourceId, s.name, openFrames, control, passcode))
+        if (auto f = OpenFrame(addrUtf8, s.sourceId, s.name, openFrames, control))
             frames.push_back(std::move(f));
     if (frames.empty()) {
         MessageBoxW(nullptr, FromUtf8(deskhub::ui::kViewerOpenFailed).c_str(), L"Deskhub",

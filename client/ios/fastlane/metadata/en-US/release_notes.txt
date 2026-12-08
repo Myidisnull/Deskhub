@@ -1,8 +1,7 @@
-• Sound — hear what the computer you are watching is playing, in step with the picture
-• Files both ways: send them to the computer, and take what it sends back. Photos and videos go to your photo library, everything else to the Files app, and a banner names what arrived
-• Your iPhone or iPad takes files from the moment the app is open, even while it is sharing its screen
-• Connect once, then choose what to open: its screen, a shell, or file transfer
-• A live connection line with the host's ping and a Disconnect button
-• A session that loses the network now reattaches by itself instead of ending
-• Sharing this device's screen now carries the sound your apps play
-• Stability and streaming fixes
+Deskhub's first release on the App Store.
+
+• Stream the screen of your Windows, macOS or Linux computer to your iPhone or iPad with low latency, and hear its sound in step with the picture
+• Control it with a virtual trackpad and a full keyboard, open a shell on it, and send files both ways
+• Connect in seconds: scan the QR code the computer shows, or type its address and have its owner press Approve
+• Everything travels encrypted end to end between your own devices — no accounts, no servers
+• The computer needs Deskhub 9 or newer, free from the project page

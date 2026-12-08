@@ -26,18 +26,14 @@ void GiveSession(SourcePipelineState& st) {
     cb.send = [](std::span<const uint8_t>) {};
     cb.randomBytes = TestRandomBytes;
     st.session = std::make_unique<ScreenHostSession>(cb, StreamParams{1920, 1080, 60, kStartBps});
-    st.session->SetPasscode(kTestPasscode);
 }
 
 Datagram BuildHelloFor(uint8_t sourceId) {
     uint8_t buf[kMaxDatagram];
     Hello h{};
-    h.passcode = kTestPasscode;
     h.clientId = 0x1234;
-    h.codecMask = kCodecMaskH264;
     h.maxWidth = 1920;
     h.maxHeight = 1080;
-    h.desiredFps = 60;
     h.sourceId = sourceId;
     const size_t n = BuildHello(buf, h);
     return Datagram(buf, buf + n);
@@ -87,7 +83,6 @@ void TestSessionTrafficRoutesBySessionId() {
     cb.send = [&out](std::span<const uint8_t> d) { out.emplace_back(d.begin(), d.end()); };
     cb.randomBytes = TestRandomBytes;
     b->session = std::make_unique<ScreenHostSession>(cb, StreamParams{1920, 1080, 60, kStartBps});
-    b->session->SetPasscode(kTestPasscode);
     b->session->HandlePacket(hello, kT0, kTestViewer);
 
     const uint32_t sid = b->session->sessionId();
@@ -158,7 +153,6 @@ void TestReplyAddressIsStampedBeforeTheSessionReplies() {
     };
     cb.randomBytes = TestRandomBytes;
     p->session = std::make_unique<ScreenHostSession>(cb, StreamParams{1920, 1080, 60, kStartBps});
-    p->session->SetPasscode(kTestPasscode);
     SourcePipelineState* live[] = {p.get()};
 
     const Datagram hello = BuildHelloFor(0);
@@ -250,6 +244,18 @@ void TestReconfigReachesAStreamingPeer() {
         "the RECONFIG carries the new size");
     Check(u.reconfig.fps == 30 && u.reconfig.bitrateBps == 9'000'000,
         "and the ladder's rate");
+
+    const uint64_t t0 = 5'000'000;
+    const auto first = TakeReconfigToSend(*p, t0);
+    Check(first && first->width == 1600 && first->height == 900, "it goes out at once");
+    Check(!TakeReconfigToSend(*p, t0 + kReconfigResendIntervalUs - 1),
+        "and is not repeated straight away");
+    size_t copies = 1;
+    for (uint64_t at = t0 + kReconfigResendIntervalUs; at < t0 + 10 * kReconfigResendIntervalUs;
+        at += kReconfigResendIntervalUs)
+        if (TakeReconfigToSend(*p, at)) ++copies;
+    Check(copies == kReconfigSends,
+        "but is sent a fixed number of times, since one lost datagram must not strand the viewer");
 }
 
 void TestZeroSizedCaptureIsDropped() {
@@ -346,7 +352,6 @@ void TestBeginNegotiation() {
     p->curBitrateBps.store(15'000'000);
 
     Hello hello{};
-    hello.passcode = kTestPasscode;
     hello.maxWidth = 2560;
     hello.maxHeight = 1440;
 
@@ -380,7 +385,6 @@ void TestNegotiationRejectsAnUnusableSize() {
     p->step.scalePct = 50;
 
     Hello hello{};
-    hello.passcode = kTestPasscode;
     hello.maxWidth = 1920;
     hello.maxHeight = 1080;
 
@@ -399,7 +403,7 @@ void TestNegotiationRejectsAnUnusableSize() {
 }
 
 void TestStatusProjection() {
-    std::printf("[router] a pipeline projects into the UI row and the beacon entry...\n");
+    std::printf("[router] a pipeline projects into the UI row and the source-list entry...\n");
     auto p = MakePipe(3);
     p->name = "Display 1";
     p->srcW.store(1920);
@@ -445,7 +449,7 @@ void TestStatusProjection() {
     Check(live.zeroCopy, "the zero-copy flag is passed through");
 
     const SourceInfo info = MakeSourceInfo(*p);
-    Check(info.sourceId == 3 && info.name == "Display 1", "the beacon entry keeps the identity");
+    Check(info.sourceId == 3 && info.name == "Display 1", "the sourceList entry keeps the identity");
     Check(info.width == 1920 && info.height == 1080, "and the advertised size");
 }
 

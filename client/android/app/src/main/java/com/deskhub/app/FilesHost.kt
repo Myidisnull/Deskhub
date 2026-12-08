@@ -70,7 +70,7 @@ object FilesHost {
             scope.launch {
                 while (true) {
                     sync(application)
-                    PairingAsks.drain()
+                    AccessRequestNotifier.poll(application)
                     val delivered =
                         withContext(Dispatchers.IO) {
                             ReceivedFiles.exportCompleted(

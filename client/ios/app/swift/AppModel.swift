@@ -4,7 +4,7 @@ import Observation
 @MainActor @Observable
 final class AppModel {
     var connect = ConnectModel()
-    var discovery = DiscoveryModel()
+    var recent = RecentDevicesModel()
     var settings = SettingsModel()
     var sharing = SharingModel()
 
@@ -14,22 +14,57 @@ final class AppModel {
     private(set) var terminal: TerminalModel?
     var fileSend: FileSendModel?
 
-    func beginConnect(to address: String, passcode: String) {
-        connect.address = address
-        connect.passcode = passcode
+    func beginConnect(to address: String) {
+        guard !DeskhubClient.isPairingInvite(address) else {
+            beginConnect(invite: address)
+            return
+        }
+        connect.target(address)
         beginConnect()
     }
 
     func beginConnect() {
         guard !connect.isConnecting else { return }
-        connect.saveDeviceName()
+        let typed = connect.address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.isEmpty else { return }
+        if DeskhubClient.isPairingInvite(typed) {
+            beginConnect(invite: typed)
+            return
+        }
+        let composed = DeskhubClient.composeAddress(typed, portText: connect.port)
+        guard DeskhubClient.normalizedAddress(composed) != nil else {
+            connect.connectError = DeskhubClient.string(DHStrInvalidAddressHint)
+            return
+        }
+        finishConnect { await $0.connectAuth() }
+    }
+
+    func closeSourcePicker() {
+        screen = .connect
+    }
+
+    func beginConnect(invite: String) {
+        finishConnect { await $0.connectAuth(invite: invite) }
+    }
+
+    func cancelConnect() {
+        connect.cancelConnect()
+        sources = []
+    }
+
+    private func finishConnect(
+        _ query: @escaping @MainActor (ConnectModel) async -> HostQuery?
+    ) {
+        guard !connect.isConnecting else { return }
         Task {
-            guard let found = await connect.connectAuth() else { return }
-            await discovery.remember(
-                address: connect.acceptedAddress, passcode: connect.acceptedPasscode
-            )
+            guard let found = await query(connect) else { return }
+            await recent.reload()
             sources = found.sources
         }
+    }
+
+    var hasLiveSession: Bool {
+        stream != nil || terminal != nil || fileSend != nil
     }
 
     func dropHost() {
@@ -52,20 +87,12 @@ final class AppModel {
         connect.connectError = ""
         let address = connect.acceptedAddress
         let model = StreamModel(
-            address: address, passcode: connect.acceptedPasscode, sourceId: sourceId,
-            sourceName: sourceName(of: sourceId)
+            address: address, sourceId: sourceId, sourceName: sourceName(of: sourceId)
         )
         stream = model
         screen = .stream
 
-        Task {
-            await model.start()
-            guard model.failedToStart, stream === model else { return }
-            stream = nil
-            screen = .connect
-            connect.connectError = DeskhubClient.couldNotConnect(address) + " "
-                + DeskhubClient.string(DHStrInvalidAddressHint)
-        }
+        Task { await model.start() }
     }
 
     func switchSource(to sourceId: UInt8) {
@@ -82,11 +109,8 @@ final class AppModel {
 
     func openFileSend() {
         guard connect.canOpenFiles else { return }
-        connect.saveDeviceName()
         let sender = FileSendModel()
         sender.address = connect.acceptedAddress
-        sender.passcode = connect.acceptedPasscode
-        sender.deviceName = connect.deviceName
         fileSend = sender
     }
 
@@ -98,13 +122,9 @@ final class AppModel {
 
     func openShell() {
         guard connect.canOpenShell else { return }
-        connect.saveDeviceName()
         let address = connect.acceptedAddress
         let model = TerminalModel()
-        guard model.open(address: address, passcode: connect.acceptedPasscode) else {
-            connect.connectError = DeskhubClient.couldNotConnect(address)
-            return
-        }
+        model.openReportingFailure(address: address)
         terminal = model
         screen = .terminal
     }

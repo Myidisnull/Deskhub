@@ -1,5 +1,6 @@
 #include "Commands.h"
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <string>
@@ -7,8 +8,8 @@
 #include <vector>
 
 #include "Output.h"
-#include "Passcode.h"
 #include "Signals.h"
+#include "Unattended.h"
 
 #include "deskhub/cli/Json.h"
 #include "deskhub/media/SourceLabel.h"
@@ -18,15 +19,17 @@
 #include "deskhubp/host/SharingHost.h"
 #include "deskhubp/host/FileHost.h"
 #include "deskhubp/host/TerminalHost.h"
+#include "deskhub/qr/QrCode.h"
+#include "deskhubp/host/PairingInvite.h"
+#include "deskhubp/system/AccessRequestsFile.h"
 #include "deskhubp/system/FileStore.h"
 #include "deskhubp/system/DeviceName.h"
+#include "deskhubp/system/PairingTokenFile.h"
 #include "deskhubp/system/UiSettingsStore.h"
 
 namespace deskhubcli {
 
 namespace {
-
-using deskhub::cli::PairingPolicy;
 
 constexpr uint32_t kPollMs = 200;
 
@@ -83,16 +86,30 @@ void PrintStatusJson(const std::vector<deskhub::media::ShareSourceStatus>& sourc
     PrintLine(json.Text());
 }
 
-void AnswerPairing(SharingHost& host, PairingPolicy policy, bool quiet) {
-    for (const PairingRequest& request : host.TakePairingRequests()) {
-        const NetAddr peer = NetAddr::Unpack(request.addrPacked);
-        const bool allowed = policy == PairingPolicy::Allow;
-        if (!quiet) {
-            PrintError(deskhub::ui::PairingRequestBody(request.name, peer.ToString(),
-                request.shortKey));
-            PrintError(allowed ? "Letting it in." : "Turning it away.");
-        }
-        host.AnswerPairing(request.addrPacked, allowed);
+void PrintPairingQr(const deskhub::ui::UiSettings& settings, const ShareOptions& options) {
+    const std::string invite = deskhubp::BuildPairingInvite(options.port, settings.bindIp,
+        deskhub::ui::TruncateDeviceName(settings.deviceName));
+    if (invite.empty()) {
+        PrintError(deskhub::ui::kQrUnavailable);
+        return;
+    }
+    const auto code = deskhub::EncodeQr(invite);
+    if (code) std::fputs(deskhub::RenderQrText(*code).c_str(), stderr);
+    PrintError(invite);
+    PrintError(deskhub::ui::kQrHint);
+}
+
+void PrintNewAccessRequests(uint64_t& generationSeen, std::vector<std::string>& announced) {
+    const uint64_t generation = deskhubp::AccessRequestsGeneration();
+    if (generation == generationSeen) return;
+    generationSeen = generation;
+    const auto requests = deskhubp::ListAccessRequests();
+    if (!requests) return;
+    for (const deskhubp::PendingClient& client : *requests) {
+        const std::string fingerprint = deskhub::FormatFingerprint(client.fingerprint);
+        if (std::find(announced.begin(), announced.end(), fingerprint) != announced.end()) continue;
+        announced.push_back(fingerprint);
+        PrintError(deskhub::ui::AccessRequestCliLine(client.label, fingerprint, client.address));
     }
 }
 
@@ -129,19 +146,8 @@ bool CollectSources(const Command& command, std::vector<ShareSource>& out) {
 }
 
 ExitCode RunShare(const Command& command) {
-    const Passcode passcode = ResolvePasscode(command);
-    if (!passcode.ok) {
-        PrintError(passcode.error);
-        return ExitCode::Usage;
-    }
-    if (command.share.pairing == PairingPolicy::Ask) {
-        PrintError("--pairing ask is not built yet - use allow or deny.");
-        return ExitCode::Usage;
-    }
-
     deskhub::ui::UiSettings settings =
         deskhub::cli::ApplyShareOptions(command, deskhubp::LoadUiSettings());
-    if (!passcode.value.empty()) settings.passcode = passcode.value;
     if (settings.deviceName.empty()) settings.deviceName = deskhubp::LocalDeviceName();
 
     ShareOptions options =
@@ -191,19 +197,21 @@ ExitCode RunShare(const Command& command) {
     const bool screenSharing = !host.Status().empty();
     if (!command.quiet) {
         PrintError(deskhub::ui::ShareSummaryLine(screenSharing, terminal.Running(), options.port));
-        PrintError(deskhub::ui::PasscodeNote(options.passcode));
         if (!options.allowInput) PrintError(deskhub::ui::kViewOnlyNote);
         if (files.Running())
             PrintError(deskhub::ui::TransferFolderNote(deskhubp::PathText(files.Directory())));
         const std::string bindWarning = host.BindWarning();
         if (!bindWarning.empty()) PrintError(bindWarning);
+        if (command.share.qr) PrintPairingQr(settings, options);
         PrintError("Press Ctrl-C to stop sharing.");
     }
 
     uint32_t sinceStatusMs = 0;
+    uint64_t requestsSeen = deskhubp::AccessRequestsGeneration() - 1;
+    std::vector<std::string> requestsAnnounced;
     while (!Interrupted() && host.running()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(kPollMs));
-        AnswerPairing(host, command.share.pairing, command.quiet);
+        if (!command.quiet) PrintNewAccessRequests(requestsSeen, requestsAnnounced);
 
         if (!command.share.status || command.quiet) continue;
         sinceStatusMs += kPollMs;
@@ -222,6 +230,8 @@ ExitCode RunShare(const Command& command) {
     if (files.Running()) files.Stop();
     if (terminal.Running()) terminal.Stop();
     host.Stop();
+    SyncUnattended(deskhubp::LoadUiSettings());
+    if (command.share.qr) deskhubp::RevokePairingTokens();
     if (!command.quiet) PrintError("Stopped sharing.");
     return ExitCode::Ok;
 }

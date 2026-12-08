@@ -9,8 +9,6 @@ struct StreamView: View {
     @State private var layer: AVSampleBufferDisplayLayer?
     @State private var keyboardOn = false
 
-    @State private var controlsOpen = false
-
     @State private var controlsRect: CGRect = .zero
 
     @State private var closeRect: CGRect = .zero
@@ -18,6 +16,8 @@ struct StreamView: View {
     @State private var transform = ViewTransform()
 
     @State private var panMode = false
+
+    @State private var displayPickerOpen = false
 
     private var streaming: Bool { model.phase == .streaming }
 
@@ -45,6 +45,15 @@ struct StreamView: View {
                     .padding(12)
                 controlsLayer
                     .padding(safeArea)
+                if displayPickerOpen {
+                    DisplayPickerDialog(
+                        sources: session.sources,
+                        currentSourceId: model.sourceId,
+                        onPick: { session.switchSource(to: $0) },
+                        onDismiss: { displayPickerOpen = false }
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
             .background(Color.black)
             .ignoresSafeArea()
@@ -74,11 +83,6 @@ struct StreamView: View {
             UIApplication.shared.isIdleTimerDisabled = dh_keep_awake()
             model.refresh()
         }
-        .trustPrompt(
-            isPresented: $model.askingTrust,
-            changed: model.trustChanged,
-            fingerprint: model.trustFingerprint
-        ) { model.answerTrust($0) }
         .task {
             guard dh_clipboard_sync() else { return }
             var lastChange = UIPasteboard.general.changeCount
@@ -167,8 +171,8 @@ struct StreamView: View {
                 session: session,
                 model: model,
                 streaming: streaming,
-                isOpen: $controlsOpen,
-                keyboardOn: $keyboardOn
+                keyboardOn: $keyboardOn,
+                displayPickerOpen: $displayPickerOpen
             )
         }
         .padding(12)

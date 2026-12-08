@@ -4,7 +4,7 @@
 #include "deskhub/media/ShareTypes.h"
 #include "deskhub/media/VideoTypes.h"
 #include "deskhub/protocol/Wire.h"
-#include "deskhub/session/host/Beacon.h"
+#include "deskhub/session/host/SourceListResponder.h"
 #include "deskhub/session/host/SourcePipelineState.h"
 #include "deskhubp/audio/AudioBroadcaster.h"
 #include "deskhubp/diag/Log.h"
@@ -59,8 +59,7 @@ struct HostEnginePolicy {
     std::function<void()> onSharing;
     std::function<std::string(const SessionTransport&)> portError;
     std::function<void()> onPaired;
-    std::function<void(uint64_t addrPacked, std::string shortKey, std::string name)>
-        onApprovalNeeded;
+    std::function<void()> onAccessRequested;
 
     std::function<bool(const deskhub::media::AudioFormat&,
         std::function<void(std::span<const int16_t>)>)>
@@ -89,7 +88,6 @@ public:
 
     void RequestStopSource(uint8_t sourceId);
     void RequestKickViewer(uint8_t sourceId, uint64_t addrPacked);
-    void AnswerPairingRequest(uint64_t addrPacked, bool allowed);
 
     void SetTerminal(TerminalHost* terminal) {
         terminal_.store(terminal, std::memory_order_release);
@@ -128,12 +126,12 @@ public:
         return audio_.running();
     }
 
-    const deskhub::media::AudioFormat& audioFormat() const {
-        return audio_.format();
-    }
-
     void OfferLocalClipboard(std::string text);
     std::optional<std::string> TakeRemoteClipboard();
+    void SetClipboardSync(bool on);
+    bool clipboardSync() const {
+        return clipboardSync_.load(std::memory_order_acquire);
+    }
 
     deskhub::media::PacketHandler MakePacketSink(HostSource& st) {
         return [this, p = &st](const uint8_t* data, size_t size, uint64_t tsUs, bool keyframe) {
@@ -157,6 +155,7 @@ public:
 private:
     bool Fail(std::string message);
     void RefuseFiles(const NetAddr& from, std::span<const uint8_t> message);
+    void RefuseTerminal(const NetAddr& from, std::span<const uint8_t> message);
     void StartAudio();
     void AttachSession(HostSource& st);
     void ShutdownSource(HostSource& st);
@@ -188,8 +187,8 @@ private:
     std::mutex controlMutex_;
     std::vector<uint8_t> pendingSourceStops_;
     std::vector<std::pair<uint8_t, uint64_t>> pendingViewerKicks_;
-    std::vector<std::pair<uint64_t, bool>> pendingPairAnswers_;
 
+    std::atomic<bool> clipboardSync_{false};
     std::mutex clipMutex_;
     std::optional<std::string> pendingLocalClip_;
     std::deque<std::string> remoteClips_;
@@ -200,7 +199,7 @@ private:
 
     LocalInputMonitor localInputMon_;
     AudioBroadcaster audio_;
-    deskhub::Beacon beacon_;
+    deskhub::SourceListResponder sourceList_;
 
     uint32_t startBitrateBps_ = 0;
     bool keepAwakeHeld_ = false;

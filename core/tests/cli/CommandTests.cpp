@@ -34,9 +34,9 @@ void TestHelpAndVersionFlags() {
     Check(Ok(Parse({"--version"}), cli::Verb::Version), "--version");
     Check(Ok(Parse({"-V"}), cli::Verb::Version), "-V");
 
-    const cli::Command scoped = Parse({"scan", "--help"});
+    const cli::Command scoped = Parse({"sources", "--help"});
     Check(Ok(scoped, cli::Verb::Help), "a flag after a command still asks for help");
-    Check(scoped.helpFor == cli::Verb::Scan, "help is scoped to that command");
+    Check(scoped.helpFor == cli::Verb::Sources, "help is scoped to that command");
 
     const cli::Command topic = Parse({"help", "sources"});
     Check(Ok(topic, cli::Verb::Help), "help takes a topic");
@@ -48,38 +48,27 @@ void TestUnknownInput() {
     std::printf("[cli] unknown commands and options are refused, not ignored...\n");
     Check(!Parse({"shrare"}).error.empty(), "an unknown command is an error");
     Check(!Parse({"--nope"}).error.empty(), "an unknown global option is an error");
-    Check(!Parse({"scan", "--nope"}).error.empty(), "an unknown command option is an error");
+    Check(!Parse({"sources", "1.2.3.4", "--nope"}).error.empty(),
+        "an unknown command option is an error");
     Check(!Parse({"displays", "extra"}).error.empty(), "a stray argument is an error");
 }
 
 void TestGlobalFlags() {
     std::printf("[cli] --json, --quiet and --verbose are accepted on either side...\n");
-    Check(Parse({"--json", "scan"}).json, "before the command");
-    Check(Parse({"scan", "--json"}).json, "after the command");
-    Check(Parse({"scan", "--quiet"}).quiet, "--quiet");
-    Check(Parse({"scan", "-q"}).quiet, "-q");
-    Check(Parse({"scan", "--verbose"}).verbose, "--verbose");
-    Check(Parse({"scan", "-v"}).verbose, "-v");
-    Check(!Parse({"scan", "--json=1"}).error.empty(), "a switch takes no value");
+    Check(Parse({"--json", "displays"}).json, "before the command");
+    Check(Parse({"displays", "--json"}).json, "after the command");
+    Check(Parse({"displays", "--quiet"}).quiet, "--quiet");
+    Check(Parse({"displays", "-q"}).quiet, "-q");
+    Check(Parse({"displays", "--verbose"}).verbose, "--verbose");
+    Check(Parse({"displays", "-v"}).verbose, "-v");
+    Check(!Parse({"displays", "--json=1"}).error.empty(), "a switch takes no value");
 }
 
-void TestScanFlags() {
-    std::printf("[cli] scan takes the port to look on, and nothing else...\n");
-    const cli::Command defaults = Parse({"scan"});
-    Check(Ok(defaults, cli::Verb::Scan), "scan parses");
-    Check(defaults.port == kDeskhubPort, "the default port is the Deskhub port");
-
-    Check(Parse({"scan", "--port", "50000"}).port == 50000, "a separate value");
-    Check(Parse({"scan", "--port=50000"}).port == 50000, "an inline value");
-
-    Check(!Parse({"scan", "--port"}).error.empty(), "a missing value is an error");
-    Check(!Parse({"scan", "--port="}).error.empty(), "an empty inline value is an error");
-    Check(!Parse({"scan", "--port", "0"}).error.empty(), "port 0 is refused");
-    Check(!Parse({"scan", "--port", "65536"}).error.empty(), "a port past the range is refused");
-    Check(!Parse({"scan", "--port", "http"}).error.empty(), "a non-numeric port is refused");
-    Check(!Parse({"scan", "127.0.0.1"}).error.empty(), "scan takes no address");
-    Check(!Parse({"scan", "--timeout", "900"}).error.empty(),
-        "scan paces itself, so it takes no timeout");
+void TestScanIsUnavailable() {
+    std::printf("[cli] LAN scan is no longer a command...\n");
+    Check(!Parse({"scan"}).error.empty(), "LAN scan is rejected");
+    Check(cli::UsageText().find("  scan ") == std::string::npos,
+        "the help page does not advertise LAN scanning");
 }
 
 void TestAddressParsing() {
@@ -88,6 +77,8 @@ void TestAddressParsing() {
     Check(Ok(bare, cli::Verb::Sources), "sources parses");
     Check(bare.port == kDeskhubPort, "the default port fills in");
     Check(bare.address == "192.168.1.10:" + std::to_string(kDeskhubPort), "the address carries the port");
+    Check(!Parse({"sources", "192.168.1.10", "--identity", "phone"}).error.empty(),
+        "a client no longer picks between keys: the machine has one");
 
     const cli::Command explicitPort = Parse({"sources", "192.168.1.10:50000"});
     Check(explicitPort.port == 50000, "a port in the address wins");
@@ -100,50 +91,31 @@ void TestAddressParsing() {
     Check(!Parse({"sources", "1.2.3.4:nope"}).error.empty(), "a non-numeric port is an error");
 }
 
-void TestPasscodeSources() {
-    std::printf("[cli] a passcode can come from the flag, stdin or a file...\n");
-    const cli::Command literal = Parse({"sources", "1.2.3.4", "--passcode", "0417"});
-    Check(literal.passcodeSource == cli::PasscodeSource::Literal, "a literal passcode");
-    Check(literal.passcode == "0417", "kept as given");
-
-    const cli::Command stdinPasscode = Parse({"sources", "1.2.3.4", "--passcode", "-"});
-    Check(stdinPasscode.passcodeSource == cli::PasscodeSource::Stdin, "'-' means stdin");
-    Check(stdinPasscode.passcode.empty(), "nothing is read at parse time");
-
-    const cli::Command filePasscode = Parse({"sources", "1.2.3.4", "--passcode", "@/run/secret"});
-    Check(filePasscode.passcodeSource == cli::PasscodeSource::File, "'@' means a file");
-    Check(filePasscode.passcode == "/run/secret", "the path is kept, not the passcode");
-
-    Check(Parse({"sources", "1.2.3.4"}).passcodeSource == cli::PasscodeSource::Absent,
-        "no flag means no passcode yet");
-    Check(!Parse({"sources", "1.2.3.4", "--passcode", "12"}).error.empty(),
-        "a short passcode is refused");
-    Check(!Parse({"sources", "1.2.3.4", "--passcode", "abcd"}).error.empty(),
-        "a non-numeric passcode is refused");
-    Check(!Parse({"sources", "1.2.3.4", "--passcode", "@"}).error.empty(),
-        "'@' with no path is refused");
-    Check(!Parse({"sources", "1.2.3.4", "--passcode"}).error.empty(),
-        "a missing passcode value is refused");
-    Check(!Parse({"probe", "1.2.3.4", "--passcode", "0417"}).error.empty(),
-        "probe asks nothing that needs a passcode");
+void TestLegacyAuthFlagsRejected() {
+    std::printf("[cli] obsolete passcode and pairing options are rejected...\n");
+    Check(!Parse({"sources", "1.2.3.4", "--passcode", "0417"}).error.empty(),
+        "sources rejects a passcode");
+    Check(!Parse({"connect", "1.2.3.4", "--passcode", "0417"}).error.empty(),
+        "connect rejects a passcode");
+    Check(!Parse({"shell", "1.2.3.4", "--passcode", "0417"}).error.empty(),
+        "shell rejects a passcode");
+    Check(!Parse({"send", "1.2.3.4", "a.txt", "--passcode", "0417"}).error.empty(),
+        "send rejects a passcode");
+    Check(!Parse({"share", "--passcode", "0417"}).error.empty(),
+        "share rejects a passcode");
+    Check(!Parse({"share", "--pairing", "allow"}).error.empty(),
+        "share rejects pairing approval");
+    Check(!Parse({"share", "--no-new-pairings"}).error.empty(),
+        "share rejects the retired pairing switch");
+    Check(cli::UsageText().find("--passcode") == std::string::npos,
+        "general help has no passcode option");
+    Check(cli::UsageText(cli::Verb::Share).find("--pairing") == std::string::npos,
+        "share help has no pairing option");
 }
 
-void TestProbe() {
-    std::printf("[cli] probe wants one address, and is the only one that waits...\n");
-    const cli::Command command = Parse({"probe", "10.0.0.5:47000", "--timeout", "900"});
-    Check(Ok(command, cli::Verb::Probe), "probe parses");
-    Check(command.port == 47000, "the port comes from the address");
-    Check(command.timeoutMs == 900, "the timeout is taken");
-    Check(Parse({"probe", "1.2.3.4"}).timeoutMs == cli::kDefaultTimeoutMs, "the default timeout");
-    Check(!Parse({"probe"}).error.empty(), "probe needs an address");
-    Check(!Parse({"probe", "1.2.3.4", "--timeout", "0"}).error.empty(), "a zero timeout is refused");
-    Check(!Parse({"probe", "1.2.3.4", "--timeout", "600000"}).error.empty(),
-        "an absurd timeout is refused");
-    Check(!Parse({"probe", "1.2.3.4", "--timeout"}).error.empty(), "a missing timeout is refused");
-    Check(!Parse({"probe", "1.2.3.4", "--timeout", "soon"}).error.empty(),
-        "a non-numeric timeout is refused");
-    Check(!Parse({"sources", "1.2.3.4", "--timeout", "900"}).error.empty(),
-        "sources waits on the host's own reply, so it takes no timeout");
+void TestProbeIsUnavailable() {
+    std::printf("[cli] probe is no longer a command...\n");
+    Check(!Parse({"probe", "10.0.0.5"}).error.empty(), "probe is rejected");
 }
 
 void TestDevicesAndTrust() {
@@ -151,6 +123,19 @@ void TestDevicesAndTrust() {
     Check(Parse({"devices"}).devices == cli::DevicesAction::List, "devices lists by default");
     Check(Parse({"devices", "list"}).devices == cli::DevicesAction::List, "devices list");
     Check(Parse({"devices", "--json"}).json, "devices takes global flags with no action");
+    Check(Parse({"devices", "public"}).devices == cli::DevicesAction::Public,
+        "devices public requests this machine's shareable key");
+    Check(!Parse({"devices", "public", "laptop"}).error.empty(),
+        "devices public takes no key name: the machine has one key");
+    Check(!Parse({"devices", "identities"}).error.empty(),
+        "there is no separate list of client identities any more");
+    Check(!Parse({"devices", "generate", "laptop"}).error.empty(),
+        "nor can extra client keys be generated");
+    const cli::Command add = Parse({"devices", "add", "-"});
+    Check(add.devices == cli::DevicesAction::Add && add.target == "-",
+        "devices add reads public key text from stdin");
+    Check(!Parse({"devices", "import", "client.pem"}).error.empty(),
+        "private keys are no longer imported");
 
     const cli::Command forget = Parse({"devices", "forget", "SHA256:abc"});
     Check(forget.devices == cli::DevicesAction::Forget, "devices forget");
@@ -159,12 +144,98 @@ void TestDevicesAndTrust() {
         "devices forget all");
 
     Check(Parse({"trust"}).trust == cli::TrustAction::List, "trust lists by default");
+    Check(Parse({"trust", "public"}).trust == cli::TrustAction::Public,
+        "a host can display its key for manual pinning");
+    const cli::Command trustAdd = Parse({"trust", "add", "1.2.3.4:47777", "SHA256:abc"});
+    Check(trustAdd.trust == cli::TrustAction::Add && trustAdd.target == "1.2.3.4:47777" &&
+              trustAdd.value == "SHA256:abc",
+        "trust add takes the address and host fingerprint");
+    const cli::Command profile = Parse({"trust", "add", "1.2.3.4:47777", "SHA256:abc",
+        "--name", "Office"});
+    Check(profile.error.empty() && profile.deviceName == "Office",
+        "trust add can save a separate alias");
+    Check(!Parse({"trust", "add", "1.2.3.4:47777", "SHA256:abc", "--identity", "phone"})
+              .error.empty(),
+        "and no longer picks a client key per host");
     Check(Parse({"trust", "forget", "1.2.3.4"}).trust == cli::TrustAction::Forget, "trust forget");
     Check(Parse({"trust", "forget", "all"}).trust == cli::TrustAction::ForgetAll, "trust forget all");
 
     Check(!Parse({"devices", "wipe"}).error.empty(), "an unknown action is refused");
     Check(!Parse({"devices", "forget"}).error.empty(), "forget needs a target");
+    Check(!Parse({"devices", "add"}).error.empty(), "add needs a public key");
+    Check(!Parse({"trust", "add", "1.2.3.4"}).error.empty(),
+        "trust add needs a fingerprint");
     Check(!Parse({"trust", "forget", "--json"}).error.empty(), "a flag is not a target");
+}
+
+void TestProfileCommands() {
+    const cli::Command publicKey = Parse({"key", "public"});
+    Check(Ok(publicKey, cli::Verb::Devices) && publicKey.devices == cli::DevicesAction::Public,
+        "key public prints this machine's one key");
+    Check(!Parse({"key", "generate", "--name", "laptop-a"}).error.empty(),
+        "key generate is gone with named identities");
+    Check(!Parse({"key", "import", "--name", "k", "--file", "private.pem"}).error.empty(),
+        "so is key import");
+    Check(!Parse({"key", "public", "--name", "laptop-a"}).error.empty(),
+        "and key public takes no name");
+    Check(Parse({"access", "add", "--stdin"}).target == "-", "access add reads stdin");
+    Check(Parse({"access", "list", "--json"}).json, "access list supports JSON");
+    Check(Parse({"access", "remove", "--fingerprint", "SHA256:abc"}).target ==
+              "SHA256:abc",
+        "access remove selects a fingerprint");
+    Check(!Parse({"access", "remove"}).error.empty(), "access remove needs a fingerprint");
+    const cli::Command requests = Parse({"access", "requests", "--json"});
+    Check(Ok(requests, cli::Verb::Devices) && requests.devices == cli::DevicesAction::Requests &&
+              requests.json,
+        "access requests lists the devices waiting for approval");
+    const cli::Command approve = Parse({"access", "approve", "--fingerprint", "SHA256:abc"});
+    Check(Ok(approve, cli::Verb::Devices) && approve.devices == cli::DevicesAction::Approve &&
+              approve.target == "SHA256:abc",
+        "access approve names the device to let in");
+    const cli::Command deny = Parse({"access", "deny", "--fingerprint", "SHA256:abc"});
+    Check(Ok(deny, cli::Verb::Devices) && deny.devices == cli::DevicesAction::Deny &&
+              deny.target == "SHA256:abc",
+        "access deny names the device to turn away");
+    Check(!Parse({"access", "approve"}).error.empty(), "access approve needs a fingerprint");
+    Check(!Parse({"access", "deny"}).error.empty(), "so does access deny");
+    const cli::Command added = Parse({"host", "add", "office", "--address",
+        "192.168.1.10:47777", "--host-key-stdin"});
+    Check(added.error.empty() && added.verb == cli::Verb::Host &&
+              added.trust == cli::TrustAction::Add && added.profileAlias == "office" &&
+              added.target == "192.168.1.10:47777" && added.value == "-",
+        "host add stores an alias, endpoint and key source");
+    Check(!Parse({"host", "add", "office", "--address", "192.168.1.10", "--identity", "k",
+                     "--host-key-stdin"})
+              .error.empty(),
+        "host add no longer takes a client key");
+    Check(Parse({"host", "list", "--json"}).json, "host list supports JSON");
+    Check(Parse({"host", "update", "office", "--address", "10.0.0.9"}).trust ==
+              cli::TrustAction::Update,
+        "host update can change the address");
+    Check(Parse({"host", "remove", "office"}).trust == cli::TrustAction::Forget,
+        "host remove selects an alias");
+    Check(Parse({"host-key", "public"}).trust == cli::TrustAction::Public,
+        "host-key public exports the TLS host key");
+    Check(!Parse({"host", "add", "office"}).error.empty(), "host add needs required fields");
+    Check(Ok(Parse({"host", "--help"}), cli::Verb::Help), "host help works without an action");
+    Check(Ok(Parse({"host", "add", "--help"}), cli::Verb::Help),
+        "host add can request help without an alias");
+    Check(Ok(Parse({"access", "list", "--help"}), cli::Verb::Help),
+        "access list can request help");
+    const cli::Command connected = Parse({"--config-dir", "/tmp/deskhub-test",
+        "connect", "office"});
+    Check(connected.error.empty() && connected.profileAlias == "office" &&
+              connected.configDir == "/tmp/deskhub-test",
+        "connect accepts an alias and config dir");
+    Check(Parse({"sources", "office"}).profileAlias == "office",
+        "sources accepts a saved host alias");
+    Check(Parse({"shell", "office"}).profileAlias == "office",
+        "shell accepts a saved host alias");
+    Check(Parse({"send", "office", "file.txt"}).profileAlias == "office",
+        "send accepts a saved host alias");
+    Check(Parse({"host", "list", "--config-dir", "/tmp/deskhub-test"}).configDir ==
+              "/tmp/deskhub-test",
+        "config dir also works after a command");
 }
 
 void TestSettings() {
@@ -202,7 +273,6 @@ void TestShareFlags() {
     Check(Ok(bare, cli::Verb::Share), "share parses with nothing else");
     Check(bare.share.screen && !bare.share.terminal, "the screen goes out, the shell does not");
     Check(bare.share.displays.empty(), "no --display means every display");
-    Check(bare.share.pairing == cli::PairingPolicy::Deny, "a new machine is turned away by default");
     Check(bare.share.statusIntervalMs == cli::kDefaultStatusIntervalMs, "the default status pace");
     Check(!bare.share.fps && !bare.share.bitrateMbps && !bare.share.audio,
         "what is not named is left to the settings file");
@@ -220,10 +290,6 @@ void TestShareFlags() {
     Check(Parse({"share", "--fps", "30"}).share.fps.value_or(0) == 30, "--fps");
     Check(Parse({"share", "--bitrate=8"}).share.bitrateMbps.value_or(0) == 8, "--bitrate");
     Check(Parse({"share", "--max-dim", "1280"}).share.maxDim.value_or(0) == 1280, "--max-dim");
-    Check(Parse({"share", "--pairing", "allow"}).share.pairing == cli::PairingPolicy::Allow,
-        "--pairing allow");
-    Check(Parse({"share", "--pairing", "ask"}).share.pairing == cli::PairingPolicy::Ask,
-        "--pairing ask");
     Check(!Parse({"share", "--no-status"}).share.status, "--no-status");
     Check(Parse({"share", "--bind", "192.168.1.10"}).share.bindIp.value_or("") == "192.168.1.10",
         "--bind takes an address");
@@ -233,7 +299,6 @@ void TestShareFlags() {
 
     Check(!Parse({"share", "--fps", "0"}).error.empty(), "zero frames a second is refused");
     Check(!Parse({"share", "--fps", "1000"}).error.empty(), "an impossible frame rate is refused");
-    Check(!Parse({"share", "--pairing", "maybe"}).error.empty(), "an unknown pairing answer");
     Check(!Parse({"share", "--bind", "not-an-ip"}).error.empty(), "--bind wants a real address");
     Check(!Parse({"share", "--no-screen"}).error.empty(), "--no-screen alone shares nothing");
     Check(Ok(Parse({"share", "--no-screen", "--terminal"}), cli::Verb::Share),
@@ -245,15 +310,24 @@ void TestShareFlags() {
 }
 
 void TestShell() {
-    std::printf("[cli] shell wants a host, a passcode and a name...\n");
-    const cli::Command command =
-        Parse({"shell", "10.0.0.5", "--passcode", "0417", "--name", "laptop"});
+    std::printf("[cli] shell wants a host and optional name...\n");
+    const cli::Command command = Parse({"shell", "10.0.0.5", "--name", "laptop"});
     Check(Ok(command, cli::Verb::Shell), "shell parses");
     Check(command.address == "10.0.0.5:" + std::to_string(kDeskhubPort), "the address");
-    Check(command.passcodeSource == cli::PasscodeSource::Literal, "the passcode");
     Check(command.deviceName.value_or("") == "laptop", "the name");
+    Check(!Parse({"shell", "10.0.0.5", "--identity", "phone"}).error.empty(),
+        "shell no longer chooses between client keys");
     Check(!Parse({"shell"}).error.empty(), "shell needs an address");
     Check(!Parse({"shell", "1.2.3.4", "--fps", "30"}).error.empty(), "a shell has no frame rate");
+    const cli::Command resumed = Parse({"shell", "10.0.0.5", "--resume", "3"});
+    Check(Ok(resumed, cli::Verb::Shell) && resumed.shell.resumeId == 3, "--resume names the shell to pick back up");
+    Check(!resumed.shell.list, "without asking for the list");
+    const cli::Command listed = Parse({"shell", "10.0.0.5", "--list"});
+    Check(Ok(listed, cli::Verb::Shell) && listed.shell.list, "--list asks what the host is keeping");
+    Check(listed.shell.resumeId == 0, "without naming one");
+    Check(!Parse({"shell", "1.2.3.4", "--resume", "0"}).error.empty(), "zero is no session id");
+    Check(!Parse({"shell", "1.2.3.4", "--resume", "abc"}).error.empty(), "nor is text");
+    Check(!Parse({"shell", "1.2.3.4", "--resume"}).error.empty(), "a missing id is usage");
 }
 
 void TestConnect() {
@@ -271,6 +345,8 @@ void TestConnect() {
     Check(!picked.connect.control, "--view-only");
     Check(picked.connect.audio.has_value() && !*picked.connect.audio, "--no-audio");
     Check(picked.deviceName.value_or("") == "couch", "--name");
+    Check(!Parse({"connect", "1.2.3.4", "--identity", "laptop-a"}).error.empty(),
+        "connect no longer chooses between client keys");
     Check(Parse({"connect", "1.2.3.4", "--audio"}).connect.audio.value_or(false), "--audio");
 
     Check(!Parse({"connect"}).error.empty(), "connect needs an address");
@@ -344,6 +420,8 @@ void TestSend() {
         "the address is the first word, with the default port filled in");
     Check(one.send.files.size() == 1 && one.send.files[0] == "report.pdf",
         "and the rest are files");
+    Check(!Parse({"send", "10.0.0.4", "report.pdf", "--identity", "phone"}).error.empty(),
+        "send no longer chooses between client keys");
 
     const cli::Command many = Parse({"send", "host:47800", "a.txt", "b/c.txt", "../d.bin"});
     Check(Ok(many, cli::Verb::Send), "several files parse");
@@ -356,11 +434,9 @@ void TestSend() {
     Check(!Parse({"send", "10.0.0.4", "a.txt", "--nope"}).error.empty(),
         "an unknown flag is refused");
 
-    const cli::Command named = Parse({"send", "10.0.0.4", "a.txt", "--passcode", "0417",
-        "--name", "laptop"});
-    Check(Ok(named, cli::Verb::Send), "a passcode and a name are accepted");
-    Check(named.passcode == "0417" && named.deviceName && *named.deviceName == "laptop",
-        "and are carried through");
+    const cli::Command named = Parse({"send", "10.0.0.4", "a.txt", "--name", "laptop"});
+    Check(Ok(named, cli::Verb::Send), "a name is accepted");
+    Check(named.deviceName && *named.deviceName == "laptop", "and carried through");
 
     std::vector<const char*> flood{"send", "10.0.0.4"};
     for (size_t i = 0; i <= kMaxTransferFiles; ++i) flood.push_back("f.bin");
@@ -403,13 +479,61 @@ void TestShareFileFlags() {
         "while the tick itself is not saved: it is a source, like the terminal");
 }
 
+void TestAcceptNewHostKey() {
+    std::printf("[cli] a new host key is only saved when the flag asks for it...\n");
+    Check(!Parse({"sources", "192.168.1.10"}).acceptNewHostKey, "the default refuses unknown hosts");
+    Check(Parse({"sources", "192.168.1.10", "--accept-new-host-key"}).acceptNewHostKey,
+        "sources can accept a host seen for the first time");
+    Check(Parse({"connect", "192.168.1.10", "--accept-new-host-key"}).acceptNewHostKey,
+        "so can connect");
+    Check(Parse({"shell", "192.168.1.10", "--accept-new-host-key"}).acceptNewHostKey,
+        "and shell");
+    Check(Parse({"send", "192.168.1.10", "a.txt", "--accept-new-host-key"}).acceptNewHostKey,
+        "and send");
+    Check(!Parse({"sources", "192.168.1.10", "--accept-new-host-key=yes"}).error.empty(),
+        "the flag takes no value");
+    Check(Parse({"sources", "192.168.1.10", "--approval-wait", "5"}).approvalWaitSeconds.value_or(0) == 5,
+        "the approval wait can be shortened");
+    Check(!Parse({"connect", "192.168.1.10", "--approval-wait", "0"}).error.empty(),
+        "but not to nothing");
+    Check(!Parse({"connect", "192.168.1.10", "--approval-wait", "601"}).error.empty(),
+        "nor past ten minutes");
+}
+
+void TestKeyDeleteAndAccessClear() {
+    std::printf("[cli] every client can be removed from the command line, keys cannot...\n");
+    Check(!Parse({"key", "delete", "--name", "work"}).error.empty(),
+        "the machine's one key cannot be deleted");
+    const cli::Command cleared = Parse({"access", "clear"});
+    Check(cleared.error.empty() && cleared.devices == cli::DevicesAction::ForgetAll,
+        "access clear removes every allowed client");
+}
+
+void TestInvitesAndQr() {
+    std::printf("[cli] a QR invite stands in for an address, and share can print one...\n");
+    Check(Parse({"share", "--qr"}).share.qr, "share --qr asks for the QR code");
+    Check(!Parse({"share"}).share.qr, "and it is off by default");
+    const std::string invite =
+        "deskhub://pair/AQHAqAEKuqEAAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eH6ChoqOkpaanqKmqq6ytrq-w"
+        "sbKztLW2t7i5uru8vb6_AA";
+    const cli::Command connect = Parse({"connect", invite.c_str()});
+    Check(Ok(connect, cli::Verb::Connect) && connect.pairingInvite == invite &&
+              connect.address.empty(),
+        "connect takes the invite instead of an address");
+    Check(Ok(Parse({"sources", invite.c_str()}), cli::Verb::Sources), "so does sources");
+    Check(!Parse({"connect", "deskhub://pair/notreal"}).error.empty(),
+        "a damaged invite is refused with an explanation");
+    Check(!Parse({"connect", invite.c_str(), "1.2.3.4"}).error.empty(),
+        "an invite and an address together is one address too many");
+}
+
 void TestUsageText() {
     std::printf("[cli] every command can explain itself...\n");
     Check(cli::UsageText().find("deskhub-cli") != std::string::npos, "the summary names the program");
     Check(cli::UsageText().find("sources") != std::string::npos, "the summary lists the commands");
 
-    const cli::Verb verbs[] = {cli::Verb::Displays, cli::Verb::Scan, cli::Verb::Sources,
-        cli::Verb::Probe, cli::Verb::Devices, cli::Verb::Trust, cli::Verb::Settings,
+    const cli::Verb verbs[] = {cli::Verb::Displays, cli::Verb::Sources,
+        cli::Verb::Devices, cli::Verb::Trust, cli::Verb::Settings,
         cli::Verb::Version, cli::Verb::Share, cli::Verb::Shell, cli::Verb::Connect,
         cli::Verb::Send};
     for (cli::Verb verb : verbs) {
@@ -430,11 +554,12 @@ void RunCliCommandTests() {
     TestHelpAndVersionFlags();
     TestUnknownInput();
     TestGlobalFlags();
-    TestScanFlags();
+    TestScanIsUnavailable();
     TestAddressParsing();
-    TestPasscodeSources();
-    TestProbe();
+    TestLegacyAuthFlagsRejected();
+    TestProbeIsUnavailable();
     TestDevicesAndTrust();
+    TestProfileCommands();
     TestSettings();
     TestShareFlags();
     TestShareFileFlags();
@@ -444,5 +569,8 @@ void RunCliCommandTests() {
     TestDisplaysForget();
     TestApplyShareOptions();
     TestPickDisplays();
+    TestAcceptNewHostKey();
+    TestKeyDeleteAndAccessClear();
+    TestInvitesAndQr();
     TestUsageText();
 }

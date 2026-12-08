@@ -1,16 +1,20 @@
 #include "gtk/MainWindow.h"
 
 #include <algorithm>
+#include <cstring>
 #include <ctime>
 #include <map>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include <unistd.h>
+
+#include "AccessRequestListener.h"
 #include "deskhubp/media/DisplayEnum.h"
 #include "gtk/FileSendDialog.h"
 #include "gtk/GtkUtil.h"
-#include "gtk/PasscodeDialog.h"
 #include "gtk/TerminalWindow.h"
 #include "gtk/ViewerWindow.h"
 #include "deskhubp/net/NetInfo.h"
@@ -18,15 +22,28 @@
 #include "deskhubp/system/AppDataFile.h"
 #include "deskhubp/system/Clock.h"
 #include "deskhubp/system/FileStore.h"
+#include "deskhubp/system/FolderOpen.h"
 #include "deskhubp/system/Autostart.h"
 #include "deskhubp/system/DeviceName.h"
 #include "deskhubp/system/HostIdentity.h"
-#include "deskhubp/system/PairedDevicesFile.h"
+#include "deskhubp/system/TrustStoreFile.h"
+#include "deskhubp/client/HostProfiles.h"
+#include "deskhubp/system/RecentDevicesFile.h"
+#include "deskhubp/system/AccessRequestsFile.h"
+#include "deskhubp/system/AuthProof.h"
+#include "deskhubp/system/AuthorizedKeysFile.h"
+#include "deskhubp/system/PairingTokenFile.h"
 #include "deskhubp/system/UiSettingsStore.h"
+#include "deskhubp/host/PairingInvite.h"
+#include "secure/AdminGroup.h"
+#include "secure/ControlSocket.h"
 
 #include "deskhub/media/QualityPreset.h"
 #include "deskhub/media/SourceLabel.h"
+#include "deskhub/net/PairingInvite.h"
 #include "deskhub/net/TrustStore.h"
+#include "deskhub/auth/PairingTokens.h"
+#include "deskhub/qr/QrCode.h"
 #include "deskhub/protocol/Wire.h"
 #include "deskhub/session/client/ConnectFlow.h"
 #include "deskhub/session/host/ShareFlow.h"
@@ -36,38 +53,34 @@ namespace {
 
 namespace ui = deskhub::ui;
 
-constexpr const char* kRecentDevicesFile = "recent-devices.txt";
-
-constexpr int kWindowW = 1040;
-constexpr int kWindowH = 700;
+constexpr int kWindowW = 1240;
+constexpr int kWindowH = 780;
+constexpr int kWindowMinW = 1000;
+constexpr int kWindowMinH = 640;
 constexpr int kSidebarW = 180;
 constexpr int kNavH = 42;
 constexpr int kListH = 130;
 constexpr int kPad = 16;
 constexpr int kHintWrapChars = 64;
 constexpr int kConnectionWindowWidth = 460;
-constexpr int kPrimaryButtonH = 46;
 
-constexpr guint kRescanDelayMs = deskhubp::kLanRescanSecs * 1000;
+constexpr guint kCopiedRevertMs = 1500;
+constexpr guint kDevicesRequestsPollMs = 1000;
+constexpr int kSectionGapPx = 8;
+constexpr const char* kAccessRequestNotificationPrefix = "access-request-";
+constexpr int kQrQuietZoneModules = 4;
+constexpr int kQrAreaPx = 240;
+constexpr int kInviteLabelChars = 26;
+constexpr int kQrHintChars = 34;
+constexpr guint kQrTickMs = 1000;
 
-constexpr int kHostActionWidth = 104;
-constexpr int kHostActionHeight = 26;
-constexpr int kHostCellGap = 8;
-constexpr int kHostRowGap = 6;
-
-struct HostColumn {
-    const char* title;
-    int width;
-    float align;
-};
-
-const HostColumn kHostColumns[] = {{"Source", 140, 0.f}, {"Size", 80, 0.f},
-    {"Viewers", 58, 1.f}, {"Client", 120, 0.f}, {"Capture", 58, 1.f}, {"Send", 50, 1.f},
-    {"Mbps", 55, 1.f}, {"RTT", 55, 1.f}};
+float ColumnXAlign(ui::ColumnAlign align) {
+    return align == ui::ColumnAlign::Trailing ? 1.f : 0.f;
+}
 
 constexpr const char* kOnlineColour = "#00913c";
 constexpr const char* kOfflineColour = "#c82828";
-constexpr const char* kUnknownColour = "#787878";
+constexpr const char* kRowTextColour = "#111827";
 
 const char* const kPageLabels[] = {ui::kSidebarHost, ui::kSidebarClient, ui::kSidebarDevices,
     ui::kSidebarSettings};
@@ -77,9 +90,11 @@ const char* const kStyleSheet =
     ".deskhub-sidebar-title { color: #ffffff; font-weight: bold; font-size: 1.6em; }"
     ".deskhub-nav { background-image: none; background-color: transparent; border: none;"
     " box-shadow: none; color: #d1d5db; font-size: 1.1em; padding: 0 16px; border-radius: 8px; }"
+    ".deskhub-nav label { color: #d1d5db; }"
     ".deskhub-nav:hover { background-color: #374151; }"
     ".deskhub-nav:active { background-color: #374151; }"
     ".deskhub-nav-selected { background-color: #2563eb; color: #ffffff; font-weight: bold; }"
+    ".deskhub-nav-selected label { color: #ffffff; }"
     ".deskhub-nav-selected:hover { background-color: #2563eb; }"
     ".deskhub-nav-selected:active { background-color: #2563eb; }"
     ".deskhub-page { background-color: #ffffff; }"
@@ -87,12 +102,18 @@ const char* const kStyleSheet =
     ".deskhub-heading { font-weight: bold; font-size: 1.35em; color: #111827; }"
     ".deskhub-section { font-weight: bold; font-size: 1.1em; color: #111827; }"
     ".deskhub-hint { color: #6b7280; }"
-    ".deskhub-status-error { color: #c82828; }"
-    ".deskhub-status-online { color: #00913c; font-weight: bold; }"
-    ".deskhub-status-offline { color: #c82828; font-weight: bold; }"
+    ".deskhub-settings-area { padding: 16px; border: 1px solid #e5e7eb;"
+    " border-left: 4px solid #2563eb; }"
+    ".deskhub-settings-area-title { font-weight: bold; font-size: 1.25em; color: #111827; }"
+    "label.deskhub-status-error { color: #a51f1f; }"
+    "label.deskhub-status-online { color: #075e2b; background-color: #e8faef;"
+    " font-weight: bold; border-radius: 4px; padding: 2px 6px; }"
+    "label.deskhub-status-offline { color: #a51f1f; background-color: #fff0f0;"
+    " font-weight: bold; border-radius: 4px; padding: 2px 6px; }"
     ".deskhub-picker { padding: 8px; }"
     ".deskhub-footnote { color: #94a3b8; }"
     ".deskhub-link { color: #d1d5db; background-color: transparent; border: none; }"
+    ".deskhub-link label { color: #d1d5db; }"
     ".deskhub-link:hover { background-color: transparent; }"
     ".deskhub-link:active { background-color: transparent; }"
     ".deskhub-banner { padding: 10px; border-left: 4px solid #6b7280;"
@@ -100,10 +121,16 @@ const char* const kStyleSheet =
     ".deskhub-banner-busy { border-left-color: #2563eb; background-color: #ebf3ff; }"
     ".deskhub-banner-live { border-left-color: #00913c; background-color: #e8faef; }"
     ".deskhub-banner-state { font-weight: bold; font-size: 1.1em; color: #6b7280; }"
-    ".deskhub-banner-state-busy { color: #2563eb; }"
-    ".deskhub-banner-state-live { color: #00913c; }"
+    "label.deskhub-banner-state-busy { color: #1d4ed8; }"
+    "label.deskhub-banner-state-live { color: #075e2b; }"
+    ".deskhub-info-card { padding: 10px; border-radius: 8px;"
+    " background-color: #eff4ff; }"
+    ".deskhub-info-code-small { font-family: monospace; color: #111827; }"
+    ".deskhub-info-code { font-family: monospace; font-weight: bold; font-size: 2.2em;"
+    " letter-spacing: 4px; color: #111827; }"
     ".deskhub-primary { font-weight: bold; color: #ffffff; background-image: none;"
     " background-color: #2563eb; border: none; }"
+    ".deskhub-primary label, .deskhub-row-action label { color: #ffffff; }"
     ".deskhub-primary:hover { background-color: #2563eb; }"
     ".deskhub-primary:active { background-color: #1d4ed8; }"
     ".deskhub-primary:disabled { background-color: #93c5fd; color: #ffffff; }"
@@ -115,12 +142,24 @@ const char* const kStyleSheet =
     ".deskhub-row-action-stop { background-color: #c82828; }"
     ".deskhub-row-action-stop:hover { background-color: #c82828; }"
     ".deskhub-row-action-stop:active { background-color: #a51f1f; }"
+    ".deskhub-row-action-open { background-color: #2563eb; }"
+    ".deskhub-row-action-open:hover { background-color: #2563eb; }"
+    ".deskhub-row-action-open:active { background-color: #1d4ed8; }"
     ".deskhub-row-action-kick { background-color: #ca6c08; }"
     ".deskhub-row-action-kick:hover { background-color: #ca6c08; }"
     ".deskhub-row-action-kick:active { background-color: #a85a06; }"
     ".deskhub-row-header { color: #6b7280; font-weight: bold; font-size: 0.85em; }"
     ".deskhub-row-cell { color: #111827; }"
-    ".deskhub-row-cell-online { color: #00913c; }"
+    ".deskhub-host-header { background-color: #f3f4f6; }"
+    ".deskhub-host-row { background-color: #ffffff; }"
+    ".deskhub-host-row-viewer { background-color: #f9fafb; }"
+    ".deskhub-host-row-bar { background-color: #e5e7eb; }"
+    ".deskhub-host-row-bar-online { background-color: #00913c; }"
+    ".deskhub-host-rule { background-color: #e5e7eb; min-height: 1px; }"
+    ".deskhub-host-cell { color: #6b7280; }"
+    ".deskhub-host-cell-online { color: #111827; }"
+    ".deskhub-host-cell-mono { font-family: monospace; }"
+    ".deskhub-host-cell-source { font-weight: bold; }"
     "window { background-color: #ffffff; color: #111827; }"
     "viewport { background-color: #ffffff; }"
     "entry { background-color: #ffffff; color: #111827; caret-color: #111827;"
@@ -135,12 +174,19 @@ const char* const kStyleSheet =
     " border: none; }"
     "button { background-color: #f9fafb; color: #111827; background-image: none;"
     " border: 1px solid #d1d5db; border-radius: 6px; box-shadow: none; text-shadow: none; }"
+    "button label { color: #111827; }"
     "button:hover { background-color: #f3f4f6; }"
     "button:active { background-color: #e5e7eb; }"
     "button:disabled { color: #9ca3af; }"
     "button.combo { background-color: #ffffff; }"
     "button.titlebutton { background-color: transparent; border: none; }"
     "button.titlebutton:hover { background-color: transparent; }"
+    "headerbar { background-image: none; background-color: #f3f4f6; color: #111827;"
+    " border-bottom: 1px solid #d1d5db; }"
+    "headerbar label { color: #111827; }"
+    "headerbar button.titlebutton { background-image: none; background-color: #ffffff;"
+    " border: 1px solid #d1d5db; color: #111827; }"
+    "headerbar button.titlebutton:hover { background-color: #e5e7eb; }"
     "menu { background-color: #ffffff; }"
     "menuitem { color: #111827; }"
     "menuitem:hover { background-color: #2563eb; color: #ffffff; }"
@@ -158,14 +204,6 @@ const char* const kStyleSheet =
     "scrollbar slider { background-color: #9ca3af; border: none; border-radius: 8px;"
     " min-width: 8px; min-height: 8px; }"
     "scrollbar slider:hover { background-color: #6b7280; }";
-
-void AddClass(GtkWidget* widget, const char* name) {
-    gtk_style_context_add_class(gtk_widget_get_style_context(widget), name);
-}
-
-void RemoveClass(GtkWidget* widget, const char* name) {
-    gtk_style_context_remove_class(gtk_widget_get_style_context(widget), name);
-}
 
 void InstallStyles() {
     GtkCssProvider* provider = gtk_css_provider_new();
@@ -195,15 +233,30 @@ GtkWidget* Section(const char* text) {
     return StyledLabel(text, "deskhub-section");
 }
 
-GtkWidget* HeadingRow(const char* heading, GCallback onRefresh, gpointer user) {
-    GtkWidget* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-    gtk_box_pack_start(GTK_BOX(row), Heading(heading), FALSE, FALSE, 0);
+GtkWidget* SectionBox(GtkWidget* page) {
+    GtkWidget* section = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_widget_set_margin_top(section, kSectionGapPx);
+    gtk_box_pack_start(GTK_BOX(page), section, FALSE, FALSE, 0);
+    return section;
+}
 
-    GtkWidget* refresh = gtk_button_new_with_label(ui::kRefreshNow);
-    gtk_widget_set_size_request(refresh, 110, 30);
-    g_signal_connect(refresh, "clicked", onRefresh, user);
-    gtk_box_pack_end(GTK_BOX(row), refresh, FALSE, FALSE, 0);
-    return row;
+std::string AccessRequestNotificationId(const deskhub::Fingerprint& fingerprint) {
+    return kAccessRequestNotificationPrefix + deskhub::FormatFingerprint(fingerprint);
+}
+
+GtkWidget* SettingsArea(const char* title) {
+    GtkWidget* area = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    AddClass(area, "deskhub-settings-area");
+    gtk_box_pack_start(GTK_BOX(area), StyledLabel(title, "deskhub-settings-area-title"), FALSE,
+        FALSE, 0);
+    return area;
+}
+
+GtkWidget* ErrorLabel() {
+    GtkWidget* label = StyledLabel(std::string(), "deskhub-status-error");
+    gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
+    gtk_widget_set_no_show_all(label, TRUE);
+    return label;
 }
 
 GtkWidget* Hint(const std::string& text) {
@@ -212,21 +265,6 @@ GtkWidget* Hint(const std::string& text) {
     gtk_label_set_line_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
     gtk_label_set_max_width_chars(GTK_LABEL(label), kHintWrapChars);
     return label;
-}
-
-GtkWidget* PasscodeEntry(const std::string& value) {
-    GtkWidget* entry = gtk_entry_new();
-    gtk_entry_set_text(GTK_ENTRY(entry), value.c_str());
-    gtk_entry_set_width_chars(GTK_ENTRY(entry), gint(deskhub::kPasscodeDigits));
-    gtk_entry_set_max_length(GTK_ENTRY(entry), gint(deskhub::kPasscodeDigits));
-    gtk_entry_set_input_purpose(GTK_ENTRY(entry), GTK_INPUT_PURPOSE_DIGITS);
-    return entry;
-}
-
-GtkWidget* Spin(uint32_t value, uint32_t maxValue) {
-    GtkWidget* spin = gtk_spin_button_new_with_range(1, double(maxValue), 1);
-    gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), double(value));
-    return spin;
 }
 
 GtkWidget* WrapPage(GtkWidget* content) {
@@ -254,24 +292,35 @@ void AddColumn(GtkWidget* view, const char* title, int textColumn, int colourCol
     gtk_tree_view_append_column(GTK_TREE_VIEW(view), column);
 }
 
-void AddPlainColumn(GtkWidget* view, const char* title, int textColumn, int width, float align) {
-    GtkCellRenderer* renderer = gtk_cell_renderer_text_new();
-    g_object_set(renderer, "xalign", align, nullptr);
-    GtkTreeViewColumn* column = gtk_tree_view_column_new_with_attributes(title, renderer, "text",
-        textColumn, nullptr);
-    gtk_tree_view_column_set_sizing(column, GTK_TREE_VIEW_COLUMN_FIXED);
-    gtk_tree_view_column_set_fixed_width(column, width);
-    gtk_tree_view_column_set_resizable(column, TRUE);
-    gtk_tree_view_column_set_alignment(column, align);
-    gtk_tree_view_append_column(GTK_TREE_VIEW(view), column);
-}
-
 GtkWidget* HostCell(const char* cssClass, int width, float align) {
     GtkWidget* label = StyledLabel(std::string(), cssClass);
     gtk_label_set_xalign(GTK_LABEL(label), align);
     gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
     gtk_widget_set_size_request(label, width, -1);
     return label;
+}
+
+GtkWidget* HostRowBox(const char* cssClass, int height) {
+    GtkWidget* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, ui::kHostCellGap);
+    AddClass(row, cssClass);
+    gtk_widget_set_size_request(row, -1, height);
+    return row;
+}
+
+GtkWidget* HostRowBar(GtkWidget* row) {
+    GtkWidget* bar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    AddClass(bar, "deskhub-host-row-bar");
+    gtk_widget_set_size_request(bar, ui::kHostRowBarWidth, -1);
+    gtk_box_pack_start(GTK_BOX(row), bar, FALSE, FALSE, 0);
+    return bar;
+}
+
+GtkWidget* HostRule(int margin) {
+    GtkWidget* rule = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    AddClass(rule, "deskhub-host-rule");
+    gtk_widget_set_margin_top(rule, margin);
+    gtk_widget_set_margin_bottom(rule, margin);
+    return rule;
 }
 
 GtkWidget* ListFrame(GtkWidget* view, int height) {
@@ -357,9 +406,9 @@ bool PickSources(GtkWindow* parent, const std::vector<deskhub::SourceInfo>& sour
 
 class ConnectionWindow {
 public:
-    ConnectionWindow(MainWindow* owner, std::string address, std::string passcode, NetAddr server,
+    ConnectionWindow(MainWindow* owner, std::string address, NetAddr server,
         deskhub::HostCaps caps, std::vector<deskhub::SourceInfo> sources, bool control)
-        : owner_(owner), address_(std::move(address)), passcode_(std::move(passcode)), server_(server), caps_(caps), sources_(std::move(sources)), control_(control) {
+        : owner_(owner), address_(std::move(address)), server_(server), caps_(caps), sources_(std::move(sources)), control_(control) {
         Build();
     }
 
@@ -376,18 +425,6 @@ public:
         gtk_widget_destroy(window_);
     }
 
-    void ApplyProbe(const deskhubp::DeviceStatus* probe) {
-        const bool offline = probe && !probe->online;
-        const char* stateClass = offline ? "deskhub-status-offline" : "deskhub-status-online";
-        for (GtkWidget* label : {stateLabel_, pingLabel_}) {
-            RemoveClass(label, "deskhub-status-online");
-            RemoveClass(label, "deskhub-status-offline");
-            AddClass(label, stateClass);
-        }
-        gtk_label_set_text(GTK_LABEL(pingLabel_),
-            probe && probe->online ? ui::PingMs(probe->rttMs).c_str() : "");
-    }
-
 private:
     void Build() {
         window_ = gtk_window_new(GTK_WINDOW_TOPLEVEL);
@@ -402,7 +439,9 @@ private:
         GtkWidget* addressRow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
         gtk_box_pack_start(GTK_BOX(addressRow), StyledLabel(address_, "deskhub-section"), TRUE,
             TRUE, 0);
-        GtkWidget* disconnect = gtk_button_new_with_label(ui::kDisconnectButton);
+        GtkWidget* disconnect = StandardButton(ui::kDisconnectButton);
+        AddClass(disconnect, "deskhub-primary");
+        AddClass(disconnect, "deskhub-primary-stop");
         g_signal_connect(disconnect, "clicked", G_CALLBACK(OnDisconnect), this);
         gtk_box_pack_end(GTK_BOX(addressRow), disconnect, FALSE, FALSE, 0);
         gtk_box_pack_start(GTK_BOX(box), addressRow, FALSE, FALSE, 0);
@@ -414,7 +453,7 @@ private:
         gtk_box_pack_end(GTK_BOX(stateRow), pingLabel_, FALSE, FALSE, 0);
         gtk_box_pack_start(GTK_BOX(box), stateRow, FALSE, FALSE, 0);
 
-        GtkWidget* desktop = gtk_button_new_with_label(ui::kOpenDesktopLabel);
+        GtkWidget* desktop = StandardButton(ui::kOpenDesktopLabel);
         gtk_widget_set_sensitive(desktop, !sources_.empty());
         g_signal_connect(desktop, "clicked", G_CALLBACK(OnOpenDesktop), this);
         gtk_box_pack_start(GTK_BOX(box), desktop, FALSE, FALSE, 0);
@@ -426,15 +465,17 @@ private:
         g_signal_connect(controlCheck_, "toggled", G_CALLBACK(OnControlToggled), this);
         gtk_box_pack_start(GTK_BOX(box), controlCheck_, FALSE, FALSE, 0);
 
-        GtkWidget* shell = gtk_button_new_with_label(ui::kOpenShellLabel);
-        gtk_widget_set_sensitive(shell, caps_.terminal);
-        g_signal_connect(shell, "clicked", G_CALLBACK(OnOpenShell), this);
-        gtk_box_pack_start(GTK_BOX(box), shell, FALSE, FALSE, 0);
+        if (caps_.terminal) {
+            GtkWidget* shell = StandardButton(ui::kOpenShellLabel);
+            g_signal_connect(shell, "clicked", G_CALLBACK(OnOpenShell), this);
+            gtk_box_pack_start(GTK_BOX(box), shell, FALSE, FALSE, 0);
+        }
 
-        GtkWidget* files = gtk_button_new_with_label(ui::kOpenFilesLabel);
-        gtk_widget_set_sensitive(files, caps_.files);
-        g_signal_connect(files, "clicked", G_CALLBACK(OnOpenFiles), this);
-        gtk_box_pack_start(GTK_BOX(box), files, FALSE, FALSE, 0);
+        if (caps_.files) {
+            GtkWidget* files = StandardButton(ui::kOpenFilesLabel);
+            g_signal_connect(files, "clicked", G_CALLBACK(OnOpenFiles), this);
+            gtk_box_pack_start(GTK_BOX(box), files, FALSE, FALSE, 0);
+        }
 
         gtk_box_pack_start(GTK_BOX(box), Hint(ui::kMobileHostNote), FALSE, FALSE, 0);
         gtk_widget_show_all(window_);
@@ -461,22 +502,21 @@ private:
         if (!self->owner_ || self->sources_.empty()) return;
         std::vector<deskhub::SourceInfo> picked;
         if (!PickSources(GTK_WINDOW(self->window_), self->sources_, picked)) return;
-        self->owner_->OpenViewers(self->server_, self->passcode_, picked, self->control_);
+        self->owner_->OpenViewers(self->server_, picked, self->control_);
     }
 
     static void OnOpenShell(GtkButton*, gpointer user) {
         auto* self = static_cast<ConnectionWindow*>(user);
-        if (self->owner_) self->owner_->OpenShell(self->server_, self->passcode_);
+        if (self->owner_) self->owner_->OpenShell(self->server_);
     }
 
     static void OnOpenFiles(GtkButton*, gpointer user) {
         auto* self = static_cast<ConnectionWindow*>(user);
-        if (self->owner_) self->owner_->OpenFileSend(self->server_, self->passcode_);
+        if (self->owner_) self->owner_->OpenFileSend(self->server_);
     }
 
     MainWindow* owner_ = nullptr;
     std::string address_;
-    std::string passcode_;
     NetAddr server_{};
     deskhub::HostCaps caps_{};
     std::vector<deskhub::SourceInfo> sources_;
@@ -494,7 +534,7 @@ void MainWindow::Open(GtkApplication* app) {
 
 void MainWindow::LoadSettings() {
     settings_ = deskhubp::LoadUiSettings();
-    recent_ = ui::ParseRecentDevices(deskhubp::ReadAppDataFile(kRecentDevicesFile));
+    recent_ = deskhubp::LoadRecentDevices();
 }
 
 uint16_t MainWindow::Port() const {
@@ -512,8 +552,15 @@ void MainWindow::Build(GtkApplication* app) {
     LoadSettings();
     InstallStyles();
 
+    app_ = G_APPLICATION(app);
     window_ = gtk_application_window_new(app);
     gtk_window_set_title(GTK_WINDOW(window_), ui::kAppTitle);
+    GtkWidget* titlebar = gtk_header_bar_new();
+    gtk_header_bar_set_title(GTK_HEADER_BAR(titlebar), ui::kAppTitle);
+    gtk_header_bar_set_has_subtitle(GTK_HEADER_BAR(titlebar), FALSE);
+    gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(titlebar), TRUE);
+    gtk_window_set_titlebar(GTK_WINDOW(window_), titlebar);
+    gtk_widget_set_size_request(window_, kWindowMinW, kWindowMinH);
     gtk_window_set_default_size(GTK_WINDOW(window_), kWindowW, kWindowH);
     gtk_window_set_position(GTK_WINDOW(window_), GTK_WIN_POS_CENTER);
     g_signal_connect(window_, "delete-event", G_CALLBACK(OnDeleteEvent), this);
@@ -543,16 +590,19 @@ void MainWindow::Build(GtkApplication* app) {
         return OpenHostTerminalWindow(GTK_WINDOW(window_), share_.terminalHost(), termId);
     };
     hooks.onRowsChanged = [this] { UpdateHostRows(hostStatus_); };
-    hooks.askPairing = [this](const PairingRequest& request) { return AskPairing(request); };
     hooks.onBannerChanged = [this] { ApplySharingBanner(); };
     hooks.onNothingLeftShared = [this] { StopHosting(); };
     share_.SetHooks(std::move(hooks));
+    SetAccessRequestListener([this, alive = alive_] {
+        RunOnMain([this, alive] {
+            if (alive->load()) RefreshAccessRequests(false);
+        });
+    });
 
     loadingSettings_ = false;
+    SyncUnattended();
 
     RefreshDeviceList();
-    StartPoller();
-    StartScan();
 
     ApplyTrayMode();
     gtk_widget_show_all(window_);
@@ -566,13 +616,6 @@ void MainWindow::Build(GtkApplication* app) {
         g_idle_add(
             [](gpointer user) -> gboolean {
                 static_cast<MainWindow*>(user)->BeginAutoShare();
-                return G_SOURCE_REMOVE;
-            },
-            this);
-    } else {
-        g_idle_add(
-            [](gpointer user) -> gboolean {
-                static_cast<MainWindow*>(user)->StartTenants();
                 return G_SOURCE_REMOVE;
             },
             this);
@@ -639,8 +682,14 @@ GtkWidget* MainWindow::BuildHostPage() {
     gtk_box_pack_start(GTK_BOX(netRow), bindCombo_, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), netRow, FALSE, FALSE, 0);
 
+    GtkWidget* addrRow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 14);
     hostAddrBox_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
-    gtk_box_pack_start(GTK_BOX(box), hostAddrBox_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(addrRow), hostAddrBox_, TRUE, TRUE, 0);
+    qrToggle_ = StandardButton(ui::kShowQrAction);
+    gtk_widget_set_valign(qrToggle_, GTK_ALIGN_START);
+    g_signal_connect(qrToggle_, "clicked", G_CALLBACK(OnQrToggleClicked), this);
+    gtk_box_pack_end(GTK_BOX(addrRow), qrToggle_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), addrRow, FALSE, FALSE, 0);
     RebuildHostAddressRows();
 
     hostBanner_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
@@ -652,46 +701,382 @@ GtkWidget* MainWindow::BuildHostPage() {
     gtk_box_pack_start(GTK_BOX(hostBanner_), hostStatusLabel_, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), hostBanner_, FALSE, FALSE, 0);
 
+    hostPortCard_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    GtkWidget* portSection = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    AddClass(portSection, "deskhub-info-card");
+    GtkWidget* portText = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    gtk_box_pack_start(GTK_BOX(portText), Hint(ui::kUdpPortLabel), FALSE, FALSE, 0);
+    hostPortLabel_ = StyledLabel(std::string(), "deskhub-info-code");
+    gtk_label_set_selectable(GTK_LABEL(hostPortLabel_), TRUE);
+    gtk_box_pack_start(GTK_BOX(portText), hostPortLabel_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(portSection), portText, TRUE, TRUE, 0);
+    hostPortCopy_ = StandardButton(ui::kCopyButton);
+    gtk_widget_set_valign(hostPortCopy_, GTK_ALIGN_CENTER);
+    g_signal_connect(hostPortCopy_, "clicked", G_CALLBACK(OnCopyPortClicked), this);
+    gtk_box_pack_start(GTK_BOX(portSection), hostPortCopy_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(hostPortCard_), portSection, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(box), hostPortCard_, FALSE, FALSE, 0);
+
     GtkWidget* pickerBox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     AddClass(pickerBox, "deskhub-picker");
     displayChecksBox_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_box_pack_start(GTK_BOX(pickerBox), displayChecksBox_, FALSE, FALSE, 0);
     hostTerminalCheck_ = gtk_check_button_new_with_label(ui::kTerminalPickerLabel);
-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(hostTerminalCheck_), TRUE);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(hostTerminalCheck_), settings_.shareTerminal);
+    g_signal_connect(hostTerminalCheck_, "toggled", G_CALLBACK(OnTerminalTickToggled), this);
     gtk_box_pack_start(GTK_BOX(pickerBox), hostTerminalCheck_, FALSE, FALSE, 0);
     hostFilesCheck_ = gtk_check_button_new_with_label(ui::kFilesPickerLabel);
-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(hostFilesCheck_), TRUE);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(hostFilesCheck_), settings_.shareFiles);
     g_signal_connect(hostFilesCheck_, "toggled", G_CALLBACK(OnFilesTickToggled), this);
     gtk_box_pack_start(GTK_BOX(pickerBox), hostFilesCheck_, FALSE, FALSE, 0);
     hostPickerFrame_ = ListFrame(pickerBox, kListH + 40);
     gtk_box_pack_start(GTK_BOX(box), hostPickerFrame_, TRUE, TRUE, 0);
 
-    hostGrid_ = gtk_grid_new();
-    gtk_grid_set_column_spacing(GTK_GRID(hostGrid_), kHostCellGap);
-    gtk_grid_set_row_spacing(GTK_GRID(hostGrid_), kHostRowGap);
-    gtk_widget_set_valign(hostGrid_, GTK_ALIGN_START);
-    hostGridFrame_ = ListFrame(hostGrid_, kListH + 40);
-    gtk_box_pack_start(GTK_BOX(box), hostGridFrame_, TRUE, TRUE, 0);
+    requestsSection_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    hostRequests_ = BuildAccessRequestsSection(requestsSection_);
+    gtk_box_pack_start(GTK_BOX(box), requestsSection_, FALSE, FALSE, 0);
+
+    hostTable_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_valign(hostTable_, GTK_ALIGN_START);
+    hostTableFrame_ = ListFrame(hostTable_, kListH + 40);
+    gtk_box_pack_start(GTK_BOX(box), hostTableFrame_, TRUE, TRUE, 0);
     RebuildHostRowWidgets();
 
     hostHintLabel_ = Hint(ui::kPickSourcesHint);
     gtk_box_pack_start(GTK_BOX(box), hostHintLabel_, FALSE, FALSE, 0);
 
-    hostFilesHint_ = Hint(std::string());
-    gtk_box_pack_start(GTK_BOX(box), hostFilesHint_, FALSE, FALSE, 0);
-
     hostPortalNote_ = Hint(ui::kPortalConfirmNote);
     gtk_box_pack_start(GTK_BOX(box), hostPortalNote_, FALSE, FALSE, 0);
 
-    shareButton_ = gtk_button_new_with_label(ui::kStartSharing);
+    shareButton_ = PrimaryButton(ui::kStartSharing);
     AddClass(shareButton_, "deskhub-primary");
-    gtk_widget_set_size_request(shareButton_, -1, kPrimaryButtonH);
     g_signal_connect(shareButton_, "clicked", G_CALLBACK(OnShareClicked), this);
     gtk_box_pack_start(GTK_BOX(box), shareButton_, FALSE, FALSE, 0);
 
     RefreshDisplayChoices();
     ShowIdleHostState();
     return WrapPage(box);
+}
+
+void MainWindow::BuildQrWindow() {
+    qrWindow_ = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_title(GTK_WINDOW(qrWindow_), ui::kQrWindowTitle);
+    gtk_window_set_transient_for(GTK_WINDOW(qrWindow_), GTK_WINDOW(window_));
+    gtk_window_set_resizable(GTK_WINDOW(qrWindow_), FALSE);
+    gtk_window_set_position(GTK_WINDOW(qrWindow_), GTK_WIN_POS_CENTER_ON_PARENT);
+    g_signal_connect(qrWindow_, "delete-event", G_CALLBACK(OnQrWindowDelete), this);
+
+    GtkWidget* panel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    AddClass(panel, "deskhub-page");
+    AddClass(panel, "deskhub-page-body");
+    gtk_container_add(GTK_CONTAINER(qrWindow_), panel);
+
+    qrArea_ = gtk_drawing_area_new();
+    gtk_widget_set_size_request(qrArea_, kQrAreaPx, kQrAreaPx);
+    gtk_widget_set_halign(qrArea_, GTK_ALIGN_CENTER);
+    g_signal_connect(qrArea_, "draw", G_CALLBACK(OnQrDraw), this);
+    gtk_box_pack_start(GTK_BOX(panel), qrArea_, FALSE, FALSE, 0);
+
+    GtkWidget* inviteRow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    qrInviteLabel_ = StyledLabel(std::string(), "deskhub-info-code-small");
+    gtk_label_set_selectable(GTK_LABEL(qrInviteLabel_), TRUE);
+    gtk_label_set_ellipsize(GTK_LABEL(qrInviteLabel_), PANGO_ELLIPSIZE_MIDDLE);
+    gtk_label_set_max_width_chars(GTK_LABEL(qrInviteLabel_), kInviteLabelChars);
+    gtk_box_pack_start(GTK_BOX(inviteRow), qrInviteLabel_, TRUE, TRUE, 0);
+    qrCopy_ = StandardButton(ui::kCopyButton);
+    gtk_widget_set_valign(qrCopy_, GTK_ALIGN_CENTER);
+    g_signal_connect(qrCopy_, "clicked", G_CALLBACK(OnCopyTextClicked), this);
+    gtk_box_pack_end(GTK_BOX(inviteRow), qrCopy_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(panel), inviteRow, FALSE, FALSE, 0);
+
+    qrExpiryLabel_ = Hint(std::string());
+    gtk_label_set_max_width_chars(GTK_LABEL(qrExpiryLabel_), kQrHintChars);
+    gtk_box_pack_start(GTK_BOX(panel), qrExpiryLabel_, FALSE, FALSE, 0);
+
+    qrRenewButton_ = StandardButton(ui::kNewQrAction);
+    AddClass(qrRenewButton_, "deskhub-primary");
+    gtk_widget_set_no_show_all(qrRenewButton_, TRUE);
+    g_signal_connect(qrRenewButton_, "clicked", G_CALLBACK(OnQrRenewClicked), this);
+    gtk_box_pack_start(GTK_BOX(panel), qrRenewButton_, FALSE, FALSE, 0);
+
+    GtkWidget* hint = Hint(ui::kQrHint);
+    gtk_label_set_max_width_chars(GTK_LABEL(hint), kQrHintChars);
+    gtk_box_pack_start(GTK_BOX(panel), hint, FALSE, FALSE, 0);
+    gtk_widget_show_all(panel);
+}
+
+void MainWindow::ShowQrWindow() {
+    if (!hosting_) return;
+    if (qrWindow_ == nullptr) {
+        BuildQrWindow();
+        if (!FillQrWindow()) return;
+    }
+    gtk_window_present(GTK_WINDOW(qrWindow_));
+}
+
+bool MainWindow::FillQrWindow() {
+    RevokeInviteIfShown();
+    const std::string invite =
+        deskhubp::BuildPairingInvite(sharePort_, settings_.bindIp, ClientDeviceName());
+    qrCode_ = invite.empty() ? std::nullopt : deskhub::EncodeQr(invite);
+    if (!qrCode_) {
+        CloseQrWindow();
+        deskhubp::RevokePairingTokens();
+        ShowWarning(GTK_WINDOW(window_), "Deskhub", ui::kQrUnavailable);
+        return false;
+    }
+    pairingInvite_ = invite;
+    gtk_label_set_text(GTK_LABEL(qrInviteLabel_), pairingInvite_.c_str());
+    gtk_widget_set_tooltip_text(qrInviteLabel_, pairingInvite_.c_str());
+    g_object_set_data_full(G_OBJECT(qrCopy_), "deskhub-copy-text",
+        g_strdup(pairingInvite_.c_str()), g_free);
+    gtk_button_set_label(GTK_BUTTON(qrCopy_), ui::kCopyButton);
+    gtk_widget_set_sensitive(qrCopy_, TRUE);
+    gtk_widget_hide(qrRenewButton_);
+    qrExpiresAtMs_ = g_get_monotonic_time() / 1000 + deskhub::kPairingTokenTtlSeconds * 1000;
+    if (qrTickId_) g_source_remove(qrTickId_);
+    qrTickId_ = g_timeout_add(kQrTickMs, OnQrTick, this);
+    OnQrTick(this);
+    gtk_widget_queue_draw(qrArea_);
+    return true;
+}
+
+gboolean MainWindow::OnQrTick(gpointer user) {
+    auto* self = static_cast<MainWindow*>(user);
+    const gint64 leftMs = self->qrExpiresAtMs_ - g_get_monotonic_time() / 1000;
+    if (leftMs > 0) {
+        gtk_label_set_text(GTK_LABEL(self->qrExpiryLabel_),
+            ui::QrExpiryLine((leftMs + 999) / 1000).c_str());
+        return G_SOURCE_CONTINUE;
+    }
+    self->qrTickId_ = 0;
+    self->ExpireQr();
+    return G_SOURCE_REMOVE;
+}
+
+void MainWindow::ExpireQr() {
+    pairingInvite_.clear();
+    qrCode_.reset();
+    gtk_widget_queue_draw(qrArea_);
+    gtk_label_set_text(GTK_LABEL(qrInviteLabel_), "");
+    gtk_widget_set_tooltip_text(qrInviteLabel_, nullptr);
+    gtk_widget_set_sensitive(qrCopy_, FALSE);
+    gtk_label_set_text(GTK_LABEL(qrExpiryLabel_), ui::kQrExpiredNote);
+    gtk_widget_show(qrRenewButton_);
+}
+
+void MainWindow::CloseQrWindow() {
+    if (qrTickId_) {
+        g_source_remove(qrTickId_);
+        qrTickId_ = 0;
+    }
+    RevokeInviteIfShown();
+    qrCode_.reset();
+    if (qrWindow_ == nullptr) return;
+    GtkWidget* window = qrWindow_;
+    qrWindow_ = nullptr;
+    qrArea_ = nullptr;
+    qrInviteLabel_ = nullptr;
+    qrCopy_ = nullptr;
+    qrExpiryLabel_ = nullptr;
+    qrRenewButton_ = nullptr;
+    gtk_widget_destroy(window);
+}
+
+gboolean MainWindow::OnQrWindowDelete(GtkWidget*, GdkEvent*, gpointer user) {
+    static_cast<MainWindow*>(user)->CloseQrWindow();
+    return TRUE;
+}
+
+void MainWindow::OnQrRenewClicked(GtkButton*, gpointer user) {
+    static_cast<MainWindow*>(user)->FillQrWindow();
+}
+
+gboolean MainWindow::OnQrDraw(GtkWidget* area, cairo_t* cr, gpointer user) {
+    auto* self = static_cast<MainWindow*>(user);
+    const int width = gtk_widget_get_allocated_width(area);
+    const int height = gtk_widget_get_allocated_height(area);
+    cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+    cairo_paint(cr);
+    if (!self->qrCode_) return TRUE;
+
+    const deskhub::QrCode& code = *self->qrCode_;
+    const int modulesAcross = code.size + 2 * kQrQuietZoneModules;
+    const int modulePx = std::max(1, std::min(width, height) / modulesAcross);
+    const int originX = (width - modulePx * modulesAcross) / 2 + modulePx * kQrQuietZoneModules;
+    const int originY = (height - modulePx * modulesAcross) / 2 + modulePx * kQrQuietZoneModules;
+    cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
+    for (int y = 0; y < code.size; ++y) {
+        for (int x = 0; x < code.size; ++x) {
+            if (!code.Dark(x, y)) continue;
+            cairo_rectangle(cr, originX + x * modulePx, originY + y * modulePx, modulePx,
+                modulePx);
+        }
+    }
+    cairo_fill(cr);
+    return TRUE;
+}
+
+void MainWindow::OnQrToggleClicked(GtkButton*, gpointer user) {
+    static_cast<MainWindow*>(user)->ShowQrWindow();
+}
+
+void MainWindow::RevokeInviteIfShown() {
+    if (pairingInvite_.empty()) return;
+    pairingInvite_.clear();
+    deskhubp::RevokePairingTokens();
+}
+
+void MainWindow::ShowSharingOnlyWidgets(bool live) {
+    for (GtkWidget* widget : {qrToggle_, requestsSection_}) {
+        gtk_widget_set_no_show_all(widget, !live);
+        if (live)
+            gtk_widget_show_all(widget);
+        else
+            gtk_widget_hide(widget);
+    }
+    if (!live) {
+        CloseQrWindow();
+        return;
+    }
+    gtk_widget_set_visible(hostRequests_.hint, accessRequests_.empty());
+}
+
+MainWindow::AccessRequestsView MainWindow::BuildAccessRequestsSection(GtkWidget* box) {
+    AccessRequestsView view;
+    gtk_box_pack_start(GTK_BOX(box), Section(ui::kAccessRequestsHeading), FALSE, FALSE, 0);
+    view.grid = gtk_grid_new();
+    gtk_grid_set_column_spacing(GTK_GRID(view.grid), 12);
+    gtk_grid_set_row_spacing(GTK_GRID(view.grid), 4);
+    gtk_box_pack_start(GTK_BOX(box), view.grid, FALSE, FALSE, 0);
+    view.hint = Hint(ui::kAccessRequestsEmpty);
+    gtk_box_pack_start(GTK_BOX(box), view.hint, FALSE, FALSE, 0);
+    return view;
+}
+
+void MainWindow::RefreshAccessRequests(bool force) {
+    const uint64_t generation = deskhubp::AccessRequestsGeneration();
+    if (!force && generation == accessRequestsSeen_) return;
+    accessRequestsSeen_ = generation;
+    const auto pending = deskhubp::ListAccessRequests();
+    accessRequests_ = pending ? *pending : std::vector<deskhubp::PendingClient>{};
+    FillAccessRequestsView(hostRequests_);
+    FillAccessRequestsView(devicesRequests_);
+    AnnounceNewAccessRequests();
+}
+
+void MainWindow::FillAccessRequestsView(const AccessRequestsView& view) {
+    if (view.grid == nullptr) return;
+    GList* children = gtk_container_get_children(GTK_CONTAINER(view.grid));
+    for (GList* child = children; child != nullptr; child = child->next)
+        gtk_widget_destroy(GTK_WIDGET(child->data));
+    g_list_free(children);
+    const auto addCell = [&view](const std::string& value, int width, int column, int row) {
+        GtkWidget* label = StyledLabel(value, "deskhub-row-cell");
+        gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
+        gtk_widget_set_size_request(label, width, -1);
+        gtk_grid_attach(GTK_GRID(view.grid), label, column, row, 1, 1);
+        return label;
+    };
+    for (size_t i = 0; i < accessRequests_.size(); ++i) {
+        const deskhubp::PendingClient& client = accessRequests_[i];
+        const int row = int(i);
+        addCell(client.label.empty() ? ui::kUnnamedClient : client.label, 180, 0, row);
+        GtkWidget* key = addCell(deskhub::ShortFingerprint(client.fingerprint), 130, 1, row);
+        gtk_widget_set_tooltip_text(key, deskhub::FormatFingerprint(client.fingerprint).c_str());
+        addCell(client.address, 170, 2, row);
+        gtk_grid_attach(GTK_GRID(view.grid),
+            AccessRequestAction(ui::kApproveAction, i, G_CALLBACK(OnApproveRequestClicked), false),
+            3, row, 1, 1);
+        gtk_grid_attach(GTK_GRID(view.grid),
+            AccessRequestAction(ui::kDenyAction, i, G_CALLBACK(OnDenyRequestClicked), true), 4,
+            row, 1, 1);
+    }
+    gtk_widget_show_all(view.grid);
+    gtk_widget_set_visible(view.hint, accessRequests_.empty());
+}
+
+void MainWindow::AnnounceNewAccessRequests() {
+    std::set<std::string> pending;
+    for (const deskhubp::PendingClient& client : accessRequests_) {
+        const std::string notificationId = AccessRequestNotificationId(client.fingerprint);
+        pending.insert(notificationId);
+        if (announced_.contains(notificationId)) continue;
+        PostAccessRequestNotification(client, notificationId);
+    }
+    announced_ = std::move(pending);
+}
+
+void MainWindow::PostAccessRequestNotification(const deskhubp::PendingClient& client,
+    const std::string& notificationId) {
+    if (app_ == nullptr) return;
+    GNotification* notification = g_notification_new(ui::kAccessRequestNotificationTitle);
+    const std::string body = ui::AccessRequestNotificationBody(client.label, client.address);
+    g_notification_set_body(notification, body.c_str());
+    GIcon* icon = g_themed_icon_new("deskhub");
+    g_notification_set_icon(notification, icon);
+    g_object_unref(icon);
+    g_application_send_notification(app_, notificationId.c_str(), notification);
+    g_object_unref(notification);
+}
+
+void MainWindow::WithdrawAccessRequestNotification(const deskhub::Fingerprint& fingerprint) {
+    if (app_ == nullptr) return;
+    g_application_withdraw_notification(app_, AccessRequestNotificationId(fingerprint).c_str());
+}
+
+void MainWindow::StartDevicesPolling() {
+    if (devicesTimerId_) return;
+    devicesTimerId_ = g_timeout_add(kDevicesRequestsPollMs, OnDevicesTimer, this);
+}
+
+void MainWindow::StopDevicesPolling() {
+    if (!devicesTimerId_) return;
+    g_source_remove(devicesTimerId_);
+    devicesTimerId_ = 0;
+}
+
+gboolean MainWindow::OnDevicesTimer(gpointer user) {
+    static_cast<MainWindow*>(user)->RefreshAccessRequests(false);
+    return G_SOURCE_CONTINUE;
+}
+
+GtkWidget* MainWindow::AccessRequestAction(const char* label, size_t index, GCallback onClick,
+    bool destructive) {
+    GtkWidget* button =
+        RowButton(label, destructive ? "deskhub-row-action-stop" : "deskhub-row-action-open");
+    g_object_set_data(G_OBJECT(button), "deskhub-request-row", GINT_TO_POINTER(gint(index) + 1));
+    g_signal_connect(button, "clicked", onClick, this);
+    return button;
+}
+
+const deskhubp::PendingClient* MainWindow::AccessRequestOf(GtkButton* button) const {
+    const int row =
+        GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "deskhub-request-row")) - 1;
+    if (row < 0 || size_t(row) >= accessRequests_.size()) return nullptr;
+    return &accessRequests_[size_t(row)];
+}
+
+void MainWindow::OnApproveRequestClicked(GtkButton* button, gpointer user) {
+    auto* self = static_cast<MainWindow*>(user);
+    const deskhubp::PendingClient* client = self->AccessRequestOf(button);
+    if (client == nullptr) return;
+    const deskhub::Fingerprint fingerprint = client->fingerprint;
+    deskhubp::ApproveAccessRequest(fingerprint);
+    self->SyncUnattended();
+    self->WithdrawAccessRequestNotification(fingerprint);
+    self->RefreshAccessRequests(true);
+    self->RefreshPairedDevices();
+}
+
+void MainWindow::OnDenyRequestClicked(GtkButton* button, gpointer user) {
+    auto* self = static_cast<MainWindow*>(user);
+    const deskhubp::PendingClient* client = self->AccessRequestOf(button);
+    if (client == nullptr) return;
+    const deskhub::Fingerprint fingerprint = client->fingerprint;
+    deskhubp::DenyAccessRequest(fingerprint);
+    self->WithdrawAccessRequestNotification(fingerprint);
+    self->RefreshAccessRequests(true);
 }
 
 void MainWindow::RefreshDisplayChoices() {
@@ -720,8 +1105,8 @@ void MainWindow::RefreshDisplayChoices() {
 }
 
 void MainWindow::ShowHostTable(bool sharing) {
-    GtkWidget* shown = sharing ? hostGridFrame_ : hostPickerFrame_;
-    GtkWidget* hidden = sharing ? hostPickerFrame_ : hostGridFrame_;
+    GtkWidget* shown = sharing ? hostTableFrame_ : hostPickerFrame_;
+    GtkWidget* hidden = sharing ? hostPickerFrame_ : hostTableFrame_;
     gtk_widget_set_no_show_all(hidden, TRUE);
     gtk_widget_set_no_show_all(shown, FALSE);
     gtk_widget_hide(hidden);
@@ -730,12 +1115,6 @@ void MainWindow::ShowHostTable(bool sharing) {
     gtk_widget_set_no_show_all(hostPortalNote_, sharing);
     gtk_widget_set_visible(hostHintLabel_, !sharing);
     gtk_widget_set_visible(hostPortalNote_, !sharing);
-
-    const bool showFolder = !sharing && FilesTicked();
-    gtk_label_set_text(GTK_LABEL(hostFilesHint_),
-        (std::string(ui::kTransferFolderLabel) + " " + deskhubp::PathText(TransferFolder())).c_str());
-    gtk_widget_set_no_show_all(hostFilesHint_, !showFolder);
-    gtk_widget_set_visible(hostFilesHint_, showFolder);
 }
 
 bool MainWindow::TerminalTicked() const {
@@ -847,11 +1226,9 @@ void MainWindow::RebuildHostAddressRows() {
             GtkWidget* ip = Label(a.ip);
             AddClass(ip, "deskhub-section");
             gtk_label_set_selectable(GTK_LABEL(ip), TRUE);
-            gtk_widget_set_hexpand(ip, TRUE);
             gtk_grid_attach(GTK_GRID(grid), ip, 1, row, 1, 1);
 
-            GtkWidget* copy = gtk_button_new_with_label(ui::kCopyButton);
-            gtk_widget_set_size_request(copy, 84, 32);
+            GtkWidget* copy = StandardButton(ui::kCopyButton);
             g_object_set_data_full(G_OBJECT(copy), "deskhub-ip", g_strdup(a.ip.c_str()), g_free);
             g_signal_connect(copy, "clicked", G_CALLBACK(OnCopyClicked), this);
             gtk_grid_attach(GTK_GRID(grid), copy, 2, row, 1, 1);
@@ -879,63 +1256,47 @@ GtkWidget* MainWindow::BuildClientPage() {
     gtk_grid_set_column_spacing(GTK_GRID(grid), 12);
 
     gtk_grid_attach(GTK_GRID(grid), Label(ui::kClientIpPrompt), 0, 0, 1, 1);
-    addressEntry_ = gtk_entry_new();
+    addressEntry_ = TextField(ui::kAddressFieldChars);
     gtk_entry_set_placeholder_text(GTK_ENTRY(addressEntry_), ui::kClientIpPlaceholder);
-    gtk_entry_set_width_chars(GTK_ENTRY(addressEntry_), 26);
     g_signal_connect(addressEntry_, "activate", G_CALLBACK(OnAddressActivate), this);
     gtk_grid_attach(GTK_GRID(grid), addressEntry_, 1, 0, 1, 1);
 
     gtk_grid_attach(GTK_GRID(grid), Label(ui::kUdpPortLabel), 0, 1, 1, 1);
-    portEntry_ = gtk_entry_new();
+    portEntry_ = TextField(ui::kPortFieldChars);
     gtk_entry_set_text(GTK_ENTRY(portEntry_), std::to_string(deskhub::kDeskhubPort).c_str());
-    gtk_entry_set_width_chars(GTK_ENTRY(portEntry_), 6);
     gtk_widget_set_halign(portEntry_, GTK_ALIGN_START);
     g_signal_connect(portEntry_, "activate", G_CALLBACK(OnAddressActivate), this);
     gtk_grid_attach(GTK_GRID(grid), portEntry_, 1, 1, 1, 1);
 
-    gtk_grid_attach(GTK_GRID(grid), Label(ui::kClientPasscodePrompt), 0, 2, 1, 1);
-    passcodeEntry_ = PasscodeEntry(std::string());
-    gtk_widget_set_tooltip_text(passcodeEntry_, ui::kClientPasscodeHint);
-    gtk_widget_set_halign(passcodeEntry_, GTK_ALIGN_START);
-    g_signal_connect(passcodeEntry_, "activate", G_CALLBACK(OnAddressActivate), this);
-    gtk_grid_attach(GTK_GRID(grid), passcodeEntry_, 1, 2, 1, 1);
-
-    gtk_grid_attach(GTK_GRID(grid), Label(ui::kDeviceNameLabel), 0, 3, 1, 1);
-    deviceNameEntry_ = gtk_entry_new();
-    const std::string initialName =
-        settings_.deviceName.empty() ? deskhubp::LocalDeviceName() : settings_.deviceName;
-    gtk_entry_set_text(GTK_ENTRY(deviceNameEntry_), initialName.c_str());
-    gtk_entry_set_width_chars(GTK_ENTRY(deviceNameEntry_), 26);
-    g_signal_connect(deviceNameEntry_, "activate", G_CALLBACK(OnAddressActivate), this);
-    gtk_grid_attach(GTK_GRID(grid), deviceNameEntry_, 1, 3, 1, 1);
-
     addressFormBox_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_box_pack_start(GTK_BOX(addressFormBox_), grid, FALSE, FALSE, 0);
 
-    connectButton_ = gtk_button_new_with_label(ui::kConnectButton);
+    connectButton_ = PrimaryButton(ui::kConnectButton);
     AddClass(connectButton_, "deskhub-primary");
-    gtk_widget_set_size_request(connectButton_, -1, kPrimaryButtonH);
     g_signal_connect(connectButton_, "clicked", G_CALLBACK(OnConnectClicked), this);
     gtk_box_pack_start(GTK_BOX(addressFormBox_), connectButton_, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), addressFormBox_, FALSE, FALSE, 0);
 
+    GtkWidget* statusRow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
     clientStatusLabel_ = Hint(std::string());
-    gtk_box_pack_start(GTK_BOX(box), clientStatusLabel_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(statusRow), clientStatusLabel_, TRUE, TRUE, 0);
+    cancelConnectButton_ = StandardButton(ui::kCancelAction);
+    gtk_widget_set_valign(cancelConnectButton_, GTK_ALIGN_START);
+    gtk_widget_set_no_show_all(cancelConnectButton_, TRUE);
+    g_signal_connect(cancelConnectButton_, "clicked", G_CALLBACK(OnCancelConnectClicked), this);
+    gtk_box_pack_end(GTK_BOX(statusRow), cancelConnectButton_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), statusRow, FALSE, FALSE, 0);
 
     devicesBox_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
-    gtk_box_pack_start(GTK_BOX(devicesBox_),
-        HeadingRow(ui::kDevicesHeading, G_CALLBACK(OnRefreshDevicesClicked), this), FALSE, FALSE,
-        0);
+    gtk_box_pack_start(GTK_BOX(devicesBox_), Heading(ui::kDevicesHeading), FALSE, FALSE, 0);
 
-    deviceStore_ = gtk_list_store_new(6, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
-        G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING);
+    deviceStore_ =
+        gtk_list_store_new(4, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING);
     GtkWidget* deviceView = gtk_tree_view_new_with_model(GTK_TREE_MODEL(deviceStore_));
     g_object_unref(deviceStore_);
-    AddColumn(deviceView, "Device", 0, 5, 170, 0.f);
-    AddColumn(deviceView, ui::kDeviceColumnWhere, 1, 5, 120, 0.f);
-    AddColumn(deviceView, "Status", 2, 5, 100, 0.f);
-    AddColumn(deviceView, "Ping", 3, 5, 70, 1.f);
-    AddColumn(deviceView, "Last connected", 4, 5, 150, 0.f);
+    AddColumn(deviceView, ui::kDeviceNameLabel, 0, 3, 180, 0.f);
+    AddColumn(deviceView, ui::kHostAddressLabel, 1, 3, 170, 0.f);
+    AddColumn(deviceView, "Last connected", 2, 3, 150, 0.f);
     g_signal_connect(deviceView, "row-activated", G_CALLBACK(OnDeviceRowActivated), this);
     gtk_box_pack_start(GTK_BOX(devicesBox_), ListFrame(deviceView, kListH), TRUE, TRUE, 0);
 
@@ -948,85 +1309,254 @@ GtkWidget* MainWindow::BuildClientPage() {
 
 GtkWidget* MainWindow::BuildDevicesPage() {
     GtkWidget* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_box_pack_start(GTK_BOX(box), Heading(ui::kDevicesHeading), FALSE, FALSE, 0);
 
-    gtk_box_pack_start(GTK_BOX(box), Heading(ui::kPairedHeading), FALSE, FALSE, 0);
+    BuildThisMachineSection(SectionBox(box));
+    devicesRequests_ = BuildAccessRequestsSection(SectionBox(box));
+    BuildAllowedClientsSection(SectionBox(box));
+    BuildSavedHostsSection(SectionBox(box));
+
+    RefreshAccessRequests(true);
+    RefreshPairedDevices();
+    RefreshSavedHosts();
+    return WrapPage(box);
+}
+
+void MainWindow::BuildThisMachineSection(GtkWidget* box) {
+    gtk_box_pack_start(GTK_BOX(box), Section(ui::kThisMachineHeading), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), Hint(ui::kThisMachineHint), FALSE, FALSE, 0);
+    GtkWidget* nameRow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_box_pack_start(GTK_BOX(nameRow), Hint(ui::kDeviceNameLabel), FALSE, FALSE, 0);
+    deviceNameValue_ = StyledLabel(ClientDeviceName(), "deskhub-row-cell");
+    gtk_label_set_selectable(GTK_LABEL(deviceNameValue_), TRUE);
+    gtk_box_pack_start(GTK_BOX(nameRow), deviceNameValue_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), nameRow, FALSE, FALSE, 0);
+    const deskhubp::HostIdentity hostIdentity = deskhubp::LoadOrCreateHostIdentity();
+    const std::string fingerprint = hostIdentity.Valid()
+                                        ? deskhub::FormatFingerprint(hostIdentity.fingerprint)
+                                        : std::string(ui::kShareNoHostIdentity);
+    GtkWidget* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    GtkWidget* text = StyledLabel(fingerprint, "deskhub-info-code-small");
+    gtk_label_set_selectable(GTK_LABEL(text), TRUE);
+    gtk_box_pack_start(GTK_BOX(row), text, FALSE, FALSE, 0);
+    GtkWidget* copy = StandardButton(ui::kCopyButton);
+    gtk_widget_set_sensitive(copy, hostIdentity.Valid());
+    g_object_set_data_full(G_OBJECT(copy), "deskhub-copy-text", g_strdup(fingerprint.c_str()),
+        g_free);
+    g_signal_connect(copy, "clicked", G_CALLBACK(OnCopyTextClicked), this);
+    gtk_box_pack_start(GTK_BOX(row), copy, FALSE, FALSE, 0);
+    GtkWidget* copyPublicKey = StandardButton(ui::kCopyPublicKeyAction);
+    gtk_widget_set_sensitive(copyPublicKey, hostIdentity.Valid());
+    g_signal_connect(copyPublicKey, "clicked", G_CALLBACK(OnCopyPublicKeyClicked), this);
+    gtk_box_pack_start(GTK_BOX(row), copyPublicKey, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+}
+
+void MainWindow::RefreshDeviceNameRow() {
+    if (deviceNameValue_ == nullptr) return;
+    gtk_label_set_text(GTK_LABEL(deviceNameValue_), ClientDeviceName().c_str());
+}
+
+void MainWindow::OnCopyPublicKeyClicked(GtkButton* button, gpointer user) {
+    auto* self = static_cast<MainWindow*>(user);
+    const deskhubp::HostIdentity identity = deskhubp::LoadHostIdentity();
+    if (!identity.Valid()) return;
+    const std::string line = deskhubp::IdentityPublicKeyLine(identity, self->ClientDeviceName());
+    gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD), line.c_str(), -1);
+    gtk_button_set_label(button, ui::kCopiedButton);
+}
+
+void MainWindow::BuildAllowedClientsSection(GtkWidget* box) {
+    gtk_box_pack_start(GTK_BOX(box), Section(ui::kPairedHeading), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), Hint(ui::kPairedHint), FALSE, FALSE, 0);
 
-    pairedStore_ = gtk_list_store_new(4, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
-        G_TYPE_STRING);
-    pairedView_ = gtk_tree_view_new_with_model(GTK_TREE_MODEL(pairedStore_));
-    g_object_unref(pairedStore_);
-    AddPlainColumn(pairedView_, ui::kPairedColumnName, 0, 200, 0.f);
-    AddPlainColumn(pairedView_, ui::kPairedColumnKey, 1, 130, 0.f);
-    AddPlainColumn(pairedView_, ui::kPairedColumnPaired, 2, 150, 0.f);
-    AddPlainColumn(pairedView_, ui::kPairedColumnLastSeen, 3, 150, 0.f);
+    GtkWidget* addRow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    allowClientEntry_ = TextField(0);
+    gtk_entry_set_placeholder_text(GTK_ENTRY(allowClientEntry_), ui::kAllowClientPlaceholder);
+    g_signal_connect(allowClientEntry_, "activate", G_CALLBACK(OnAllowClientActivate), this);
+    gtk_box_pack_start(GTK_BOX(addRow), allowClientEntry_, TRUE, TRUE, 0);
+    GtkWidget* allow = StandardButton(ui::kAllowClientAction);
+    g_signal_connect(allow, "clicked", G_CALLBACK(OnAllowClientClicked), this);
+    gtk_box_pack_start(GTK_BOX(addRow), allow, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), addRow, FALSE, FALSE, 0);
+    allowClientError_ = ErrorLabel();
+    gtk_box_pack_start(GTK_BOX(box), allowClientError_, FALSE, FALSE, 0);
+
+    pairedView_ = gtk_grid_new();
+    gtk_container_set_border_width(GTK_CONTAINER(pairedView_), 12);
+    gtk_grid_set_column_spacing(GTK_GRID(pairedView_), 8);
+    gtk_grid_set_row_spacing(GTK_GRID(pairedView_), 4);
     gtk_box_pack_start(GTK_BOX(box), ListFrame(pairedView_, kListH), TRUE, TRUE, 0);
 
     pairedHintLabel_ = Hint(ui::kPairedEmpty);
     gtk_box_pack_start(GTK_BOX(box), pairedHintLabel_, FALSE, FALSE, 0);
 
-    GtkWidget* buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    forgetDeviceButton_ = gtk_button_new_with_label(ui::kPairedForget);
-    g_signal_connect(forgetDeviceButton_, "clicked", G_CALLBACK(OnForgetDeviceClicked), this);
-    gtk_box_pack_start(GTK_BOX(buttons), forgetDeviceButton_, FALSE, FALSE, 0);
-    GtkWidget* forgetAll = gtk_button_new_with_label(ui::kPairedForgetAll);
+    GtkWidget* forgetAll = PrimaryButton(ui::kPairedForgetAll);
+    gtk_widget_set_halign(forgetAll, GTK_ALIGN_START);
     g_signal_connect(forgetAll, "clicked", G_CALLBACK(OnForgetAllClicked), this);
-    gtk_box_pack_start(GTK_BOX(buttons), forgetAll, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(box), buttons, FALSE, FALSE, 0);
-
+    gtk_box_pack_start(GTK_BOX(box), forgetAll, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), Hint(ui::kPairedForgetNote), FALSE, FALSE, 0);
+}
 
-    allowPairingCheck_ = gtk_check_button_new_with_label(ui::kAllowPairingLabel);
-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(allowPairingCheck_),
-        settings_.allowNewPairings);
-    g_signal_connect(allowPairingCheck_, "toggled", G_CALLBACK(OnSettingChanged), this);
-    gtk_box_pack_start(GTK_BOX(box), allowPairingCheck_, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(box), Hint(ui::kAllowPairingHint), FALSE, FALSE, 0);
+void MainWindow::ShowInlineError(GtkWidget* label, const char* text) {
+    gtk_label_set_text(GTK_LABEL(label), text);
+    gtk_widget_set_visible(label, *text != '\0');
+}
 
-    gtk_box_pack_start(GTK_BOX(box), Section(ui::kThisMachineHeading), FALSE, FALSE, 0);
-    const std::string name =
-        settings_.deviceName.empty() ? deskhubp::LocalDeviceName() : settings_.deviceName;
-    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity(name);
-    GtkWidget* keyText = Label(identity.Valid()
-                                   ? deskhub::FormatFingerprint(identity.fingerprint)
-                                   : std::string(ui::kShareNoHostIdentity));
-    gtk_label_set_selectable(GTK_LABEL(keyText), TRUE);
-    gtk_box_pack_start(GTK_BOX(box), keyText, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(box), Hint(ui::kThisMachineHint), FALSE, FALSE, 0);
-
+void MainWindow::AllowPastedClient() {
+    const std::string text = ui::TrimAscii(gtk_entry_get_text(GTK_ENTRY(allowClientEntry_)));
+    if (text.empty() || !deskhubp::RememberAuthorizedKey(text)) {
+        ShowInlineError(allowClientError_, ui::kAllowClientInvalid);
+        return;
+    }
+    ShowInlineError(allowClientError_, "");
+    gtk_entry_set_text(GTK_ENTRY(allowClientEntry_), "");
+    SyncUnattended();
     RefreshPairedDevices();
-    return WrapPage(box);
+}
+
+void MainWindow::OnAllowClientClicked(GtkButton*, gpointer user) {
+    static_cast<MainWindow*>(user)->AllowPastedClient();
+}
+
+void MainWindow::OnAllowClientActivate(GtkEntry*, gpointer user) {
+    static_cast<MainWindow*>(user)->AllowPastedClient();
+}
+
+void MainWindow::OnCopyTextClicked(GtkButton* button, gpointer) {
+    const auto* text = static_cast<const char*>(g_object_get_data(G_OBJECT(button), "deskhub-copy-text"));
+    if (text == nullptr || *text == '\0') return;
+    gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD), text, -1);
+    gtk_button_set_label(button, ui::kCopiedButton);
+}
+
+void MainWindow::BuildSavedHostsSection(GtkWidget* box) {
+    gtk_box_pack_start(GTK_BOX(box), Section(ui::kSavedHostsHeading), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), Hint(ui::kSavedHostsHint), FALSE, FALSE, 0);
+
+    savedHostsView_ = gtk_grid_new();
+    gtk_container_set_border_width(GTK_CONTAINER(savedHostsView_), 12);
+    gtk_grid_set_column_spacing(GTK_GRID(savedHostsView_), 8);
+    gtk_grid_set_row_spacing(GTK_GRID(savedHostsView_), 4);
+    gtk_box_pack_start(GTK_BOX(box), ListFrame(savedHostsView_, kListH), TRUE, TRUE, 0);
+    savedHostsHint_ = Hint(ui::kSavedHostsEmpty);
+    gtk_box_pack_start(GTK_BOX(box), savedHostsHint_, FALSE, FALSE, 0);
+
+    savedHostsError_ = ErrorLabel();
+    gtk_box_pack_start(GTK_BOX(box), savedHostsError_, FALSE, FALSE, 0);
+}
+
+void MainWindow::ShowSavedHostsError(const char* text) {
+    ShowInlineError(savedHostsError_, text);
+}
+
+void MainWindow::RefreshSavedHosts() {
+    if (savedHostsView_ == nullptr) return;
+    const auto store = deskhubp::TryLoadTrustStore();
+    savedHosts_ = store ? store->Hosts() : std::vector<deskhub::TrustedHost>{};
+
+    GList* children = gtk_container_get_children(GTK_CONTAINER(savedHostsView_));
+    for (GList* child = children; child != nullptr; child = child->next)
+        gtk_widget_destroy(GTK_WIDGET(child->data));
+    g_list_free(children);
+    const auto addCell = [this](const std::string& value, int width, int column, int row,
+                             const char* cssClass) {
+        GtkWidget* label = StyledLabel(value, cssClass);
+        gtk_widget_set_size_request(label, width, -1);
+        gtk_grid_attach(GTK_GRID(savedHostsView_), label, column, row, 1, 1);
+        return label;
+    };
+    addCell(ui::kHostNameLabel, 150, 0, 0, "deskhub-row-header");
+    addCell(ui::kHostLastAddressLabel, 170, 1, 0, "deskhub-row-header");
+    addCell(ui::kHostKeyLabel, 130, 2, 0, "deskhub-row-header");
+    for (size_t i = 0; i < savedHosts_.size(); ++i) {
+        const deskhub::TrustedHost& host = savedHosts_[i];
+        const int row = int(i) + 1;
+        addCell(host.label, 150, 0, row, "deskhub-row-cell");
+        addCell(host.endpoint, 170, 1, row, "deskhub-row-cell");
+        GtkWidget* key =
+            addCell(deskhub::ShortFingerprint(host.fingerprint), 130, 2, row, "deskhub-row-cell");
+        gtk_widget_set_tooltip_text(key, deskhub::FormatFingerprint(host.fingerprint).c_str());
+        gtk_grid_attach(GTK_GRID(savedHostsView_),
+            SavedHostAction(ui::kConnectButton, i, G_CALLBACK(OnConnectHostClicked), false), 3,
+            row, 1, 1);
+        gtk_grid_attach(GTK_GRID(savedHostsView_),
+            SavedHostAction(ui::kRemoveHostAction, i, G_CALLBACK(OnRemoveHostClicked), true), 4,
+            row, 1, 1);
+    }
+    gtk_widget_show_all(savedHostsView_);
+    gtk_widget_set_visible(savedHostsHint_, store && savedHosts_.empty());
+    ShowSavedHostsError(
+        store ? "" : ui::HostProfileErrorText(ui::HostProfileError::StoreUnreadable));
+}
+
+GtkWidget* MainWindow::SavedHostAction(const char* label, size_t index, GCallback onClick,
+    bool destructive) {
+    GtkWidget* button =
+        RowButton(label, destructive ? "deskhub-row-action-stop" : "deskhub-row-action-open");
+    g_object_set_data(G_OBJECT(button), "deskhub-host-row", GINT_TO_POINTER(gint(index) + 1));
+    g_signal_connect(button, "clicked", onClick, this);
+    return button;
+}
+
+const deskhub::TrustedHost* MainWindow::SavedHostOf(GtkButton* button) const {
+    const int row = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "deskhub-host-row")) - 1;
+    if (row < 0 || size_t(row) >= savedHosts_.size()) return nullptr;
+    return &savedHosts_[size_t(row)];
+}
+
+void MainWindow::OnRemoveHostClicked(GtkButton* button, gpointer user) {
+    auto* self = static_cast<MainWindow*>(user);
+    const deskhub::TrustedHost* host = self->SavedHostOf(button);
+    if (host == nullptr) return;
+    const ui::HostProfileError error = deskhubp::RemoveHostProfile(host->label);
+    self->RefreshSavedHosts();
+    if (error != ui::HostProfileError::None)
+        self->ShowSavedHostsError(ui::HostProfileErrorText(error));
+}
+
+void MainWindow::OnConnectHostClicked(GtkButton* button, gpointer user) {
+    auto* self = static_cast<MainWindow*>(user);
+    const deskhub::TrustedHost* host = self->SavedHostOf(button);
+    if (host == nullptr) return;
+    const std::string endpoint = host->endpoint;
+    self->SelectPage(kPageClient);
+    self->ConnectToDevice(endpoint);
 }
 
 void MainWindow::RefreshPairedDevices() {
-    if (pairedStore_ == nullptr) return;
-    pairedDevices_ = deskhubp::LoadPairedDevices().Devices();
+    if (pairedView_ == nullptr) return;
+    const auto authorized = deskhubp::ListAuthorizedClients();
+    pairedDevices_ = authorized ? *authorized : std::vector<deskhubp::AuthorizedClient>{};
 
-    gtk_list_store_clear(pairedStore_);
-    for (const deskhub::PairedDevice& device : pairedDevices_) {
-        GtkTreeIter it;
-        gtk_list_store_append(pairedStore_, &it);
-        gtk_list_store_set(pairedStore_, &it, 0,
-            device.name.empty() ? "(unnamed)" : device.name.c_str(), 1,
-            deskhub::ShortFingerprint(device.fingerprint).c_str(), 2,
-            FormatUnixMinute(device.pairedUnix).c_str(), 3,
-            FormatUnixMinute(device.lastSeenUnix).c_str(), -1);
+    GList* children = gtk_container_get_children(GTK_CONTAINER(pairedView_));
+    for (GList* child = children; child != nullptr; child = child->next)
+        gtk_widget_destroy(GTK_WIDGET(child->data));
+    g_list_free(children);
+    const auto addCell = [this](const std::string& value, int width, int column, int row,
+                             const char* cssClass) {
+        GtkWidget* label = StyledLabel(value, cssClass);
+        gtk_widget_set_size_request(label, width, -1);
+        gtk_grid_attach(GTK_GRID(pairedView_), label, column, row, 1, 1);
+    };
+    addCell(ui::kPairedColumnName, 200, 0, 0, "deskhub-row-header");
+    addCell(ui::kPairedColumnKey, 130, 1, 0, "deskhub-row-header");
+    for (size_t i = 0; i < pairedDevices_.size(); ++i) {
+        const deskhubp::AuthorizedClient& device = pairedDevices_[i];
+        const int row = int(i) + 1;
+        addCell(device.label.empty() ? ui::kUnnamedClient : device.label, 200, 0, row,
+            "deskhub-row-cell");
+        addCell(deskhub::ShortFingerprint(device.fingerprint), 130, 1, row,
+            "deskhub-row-cell");
+        GtkWidget* forget = RowButton(ui::kPairedForget, "deskhub-row-action-stop");
+        gtk_widget_set_valign(forget, GTK_ALIGN_CENTER);
+        g_object_set_data(G_OBJECT(forget), "deskhub-paired-row",
+            GINT_TO_POINTER(gint(i) + 1));
+        g_signal_connect(forget, "clicked", G_CALLBACK(OnForgetDeviceClicked), this);
+        gtk_grid_attach(GTK_GRID(pairedView_), forget, 2, row, 1, 1);
     }
+    gtk_widget_show_all(pairedView_);
     gtk_widget_set_visible(pairedHintLabel_, pairedDevices_.empty());
-    gtk_widget_set_sensitive(forgetDeviceButton_, !pairedDevices_.empty());
-}
-
-void MainWindow::ForgetSelectedDevice() {
-    GtkTreeSelection* selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(pairedView_));
-    GtkTreeModel* model = nullptr;
-    GtkTreeIter it;
-    if (!gtk_tree_selection_get_selected(selection, &model, &it)) return;
-    GtkTreePath* path = gtk_tree_model_get_path(model, &it);
-    const gint* idx = gtk_tree_path_get_indices(path);
-    const bool valid = idx && idx[0] >= 0 && size_t(idx[0]) < pairedDevices_.size();
-    if (valid) deskhubp::ForgetPairedDevice(pairedDevices_[size_t(idx[0])].fingerprint);
-    gtk_tree_path_free(path);
-    if (valid) RefreshPairedDevices();
 }
 
 void MainWindow::ForgetEveryDevice() {
@@ -1039,20 +1569,38 @@ void MainWindow::ForgetEveryDevice() {
     const bool confirmed = gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_YES;
     gtk_widget_destroy(dlg);
     if (!confirmed) return;
-    deskhubp::ForgetAllPairedDevices();
+    deskhubp::ClearAuthorizedKeys();
+    SyncUnattended();
     RefreshPairedDevices();
 }
 
-void MainWindow::OnForgetDeviceClicked(GtkButton*, gpointer user) {
-    static_cast<MainWindow*>(user)->ForgetSelectedDevice();
+void MainWindow::OnForgetDeviceClicked(GtkButton* button, gpointer user) {
+    auto* self = static_cast<MainWindow*>(user);
+    const int row = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "deskhub-paired-row")) - 1;
+    if (row < 0 || size_t(row) >= self->pairedDevices_.size()) return;
+    const deskhub::Fingerprint fingerprint = self->pairedDevices_[size_t(row)].fingerprint;
+    deskhubp::ForgetAuthorizedClient(fingerprint);
+    self->SyncUnattended();
+    self->RefreshPairedDevices();
 }
 
 void MainWindow::OnForgetAllClicked(GtkButton*, gpointer user) {
     static_cast<MainWindow*>(user)->ForgetEveryDevice();
 }
 
+void MainWindow::RememberHostServiceTicks() {
+    settings_.shareTerminal = TerminalTicked();
+    settings_.shareFiles = FilesTicked();
+    deskhubp::SaveUiSettings(settings_);
+}
+
+void MainWindow::OnTerminalTickToggled(GtkToggleButton*, gpointer user) {
+    static_cast<MainWindow*>(user)->RememberHostServiceTicks();
+}
+
 void MainWindow::OnFilesTickToggled(GtkToggleButton*, gpointer user) {
     auto* self = static_cast<MainWindow*>(user);
+    self->RememberHostServiceTicks();
     if (!self->Sharing()) self->ShowIdleHostState();
 }
 
@@ -1077,38 +1625,20 @@ void MainWindow::OnTransferDirClicked(GtkButton*, gpointer user) {
     gtk_widget_destroy(chooser);
 }
 
-bool MainWindow::AskPairing(const PairingRequest& request) {
-    const std::string body = ui::PairingRequestBody(request.name,
-        NetAddr::Unpack(request.addrPacked).ToString(), request.shortKey);
-    GtkWidget* dlg = gtk_message_dialog_new(GTK_WINDOW(window_), GTK_DIALOG_MODAL,
-        GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE, "%s", ui::kPairingRequestTitle);
-    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dlg), "%s", body.c_str());
-    gtk_dialog_add_button(GTK_DIALOG(dlg), ui::kPairingDeny, GTK_RESPONSE_NO);
-    gtk_dialog_add_button(GTK_DIALOG(dlg), ui::kPairingAllow, GTK_RESPONSE_YES);
-    gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_NO);
-    const bool allowed = gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_YES;
-    gtk_widget_destroy(dlg);
-    if (allowed) RefreshPairedDevices();
-    return allowed;
-}
+void MainWindow::BuildHostSettings(GtkWidget* host) {
+    gtk_box_pack_start(GTK_BOX(host), Hint(ui::kSettingsHint), FALSE, FALSE, 0);
 
-GtkWidget* MainWindow::BuildSettingsPage() {
-    GtkWidget* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
-
-    gtk_box_pack_start(GTK_BOX(box), Heading(ui::kSettingsHeading), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(box), Hint(ui::kSettingsHint), FALSE, FALSE, 0);
-
-    gtk_box_pack_start(GTK_BOX(box), Section(ui::kSettingsSectionVideo), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(host), Section(ui::kSettingsSectionVideo), FALSE, FALSE, 0);
     GtkWidget* videoGrid = gtk_grid_new();
     gtk_grid_set_row_spacing(GTK_GRID(videoGrid), 10);
     gtk_grid_set_column_spacing(GTK_GRID(videoGrid), 14);
 
     gtk_grid_attach(GTK_GRID(videoGrid), Label(ui::kFpsLabel), 0, 0, 1, 1);
-    fpsSpin_ = Spin(settings_.fps, ui::kMaxSettingsFps);
+    fpsSpin_ = NumberField(settings_.fps, ui::kMaxSettingsFps);
     gtk_grid_attach(GTK_GRID(videoGrid), fpsSpin_, 1, 0, 1, 1);
 
     gtk_grid_attach(GTK_GRID(videoGrid), Label(ui::kBitrateLabel), 0, 1, 1, 1);
-    bitrateSpin_ = Spin(settings_.bitrateMbps, ui::kMaxSettingsBitrateMbps);
+    bitrateSpin_ = NumberField(settings_.bitrateMbps, ui::kMaxSettingsBitrateMbps);
     gtk_grid_attach(GTK_GRID(videoGrid), bitrateSpin_, 1, 1, 1, 1);
 
     gtk_grid_attach(GTK_GRID(videoGrid), Label(ui::kQualityLabel), 0, 2, 1, 1);
@@ -1118,73 +1648,140 @@ GtkWidget* MainWindow::BuildSettingsPage() {
     gtk_combo_box_set_active(GTK_COMBO_BOX(qualityCombo_),
         gint(deskhub::media::QualityPresetIndex(settings_.maxDim)));
     gtk_grid_attach(GTK_GRID(videoGrid), qualityCombo_, 1, 2, 1, 1);
-    gtk_box_pack_start(GTK_BOX(box), videoGrid, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(host), videoGrid, FALSE, FALSE, 0);
 
-    gtk_box_pack_start(GTK_BOX(box), Section(ui::kSettingsSectionConnection), FALSE, FALSE, 0);
-    GtkWidget* netGrid = gtk_grid_new();
-    gtk_grid_set_row_spacing(GTK_GRID(netGrid), 10);
-    gtk_grid_set_column_spacing(GTK_GRID(netGrid), 14);
-    gtk_grid_attach(GTK_GRID(netGrid), Label(ui::kUdpPortLabel), 0, 0, 1, 1);
-    portSpin_ = Spin(settings_.port, ui::kMaxSettingsPort);
-    gtk_grid_attach(GTK_GRID(netGrid), portSpin_, 1, 0, 1, 1);
-    gtk_box_pack_start(GTK_BOX(box), netGrid, FALSE, FALSE, 0);
-
-    gtk_box_pack_start(GTK_BOX(box), Section(ui::kSettingsSectionSecurity), FALSE, FALSE, 0);
-    GtkWidget* securityGrid = gtk_grid_new();
-    gtk_grid_set_row_spacing(GTK_GRID(securityGrid), 10);
-    gtk_grid_set_column_spacing(GTK_GRID(securityGrid), 14);
-    gtk_grid_attach(GTK_GRID(securityGrid), Label(ui::kPasscodeLabel), 0, 0, 1, 1);
-    hostPasscodeEntry_ = PasscodeEntry(settings_.passcode);
-    gtk_widget_set_halign(hostPasscodeEntry_, GTK_ALIGN_START);
-    gtk_grid_attach(GTK_GRID(securityGrid), hostPasscodeEntry_, 1, 0, 1, 1);
-    gtk_box_pack_start(GTK_BOX(box), securityGrid, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(box), Hint(ui::kPasscodeHint), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(host), Section(ui::kSettingsSectionSecurity), FALSE, FALSE, 0);
     allowInputCheck_ = gtk_check_button_new_with_label(ui::kAllowControlLabel);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(allowInputCheck_), settings_.allowInput);
-    gtk_box_pack_start(GTK_BOX(box), allowInputCheck_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(host), allowInputCheck_, FALSE, FALSE, 0);
 
-    gtk_box_pack_start(GTK_BOX(box), Section(ui::kSettingsSectionSession), FALSE, FALSE, 0);
-    clipboardCheck_ = gtk_check_button_new_with_label(ui::kClipboardSyncLabel);
-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(clipboardCheck_), settings_.clipboardSync);
-    gtk_box_pack_start(GTK_BOX(box), clipboardCheck_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(host), Section(ui::kSettingsSectionSession), FALSE, FALSE, 0);
     shareAudioCheck_ = gtk_check_button_new_with_label(ui::kShareAudioLabel);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(shareAudioCheck_), settings_.shareAudio);
-    gtk_box_pack_start(GTK_BOX(box), shareAudioCheck_, FALSE, FALSE, 0);
-    playAudioCheck_ = gtk_check_button_new_with_label(ui::kPlayAudioLabel);
-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(playAudioCheck_), settings_.playAudio);
-    gtk_box_pack_start(GTK_BOX(box), playAudioCheck_, FALSE, FALSE, 0);
-    keepAwakeCheck_ = gtk_check_button_new_with_label(ui::kKeepAwakeLabel);
-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(keepAwakeCheck_), settings_.keepAwake);
-    gtk_box_pack_start(GTK_BOX(box), keepAwakeCheck_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(host), shareAudioCheck_, FALSE, FALSE, 0);
 
     GtkWidget* folderRow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
     gtk_box_pack_start(GTK_BOX(folderRow), Label(ui::kTransferFolderLabel), FALSE, FALSE, 0);
     transferDirLabel_ = StyledLabel(deskhubp::PathText(TransferFolder()), "deskhub-hint");
     gtk_label_set_ellipsize(GTK_LABEL(transferDirLabel_), PANGO_ELLIPSIZE_MIDDLE);
     gtk_box_pack_start(GTK_BOX(folderRow), transferDirLabel_, TRUE, TRUE, 0);
-    GtkWidget* folderButton = gtk_button_new_with_label(ui::kTransferChooseButton);
+    GtkWidget* folderButton = StandardButton(ui::kTransferChooseButton);
     g_signal_connect(folderButton, "clicked", G_CALLBACK(OnTransferDirClicked), this);
     gtk_box_pack_end(GTK_BOX(folderRow), folderButton, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(box), folderRow, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(host), folderRow, FALSE, FALSE, 0);
 
-    gtk_box_pack_start(GTK_BOX(box), Section(ui::kSettingsSectionLaunch), FALSE, FALSE, 0);
+    autoShareCheck_ = gtk_check_button_new_with_label(ui::kAutoShareLabel);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(autoShareCheck_), settings_.autoShare);
+    gtk_box_pack_start(GTK_BOX(host), autoShareCheck_, FALSE, FALSE, 0);
+}
+
+void MainWindow::BuildGeneralSettings(GtkWidget* general) {
+    GtkWidget* nameGrid = gtk_grid_new();
+    gtk_grid_set_column_spacing(GTK_GRID(nameGrid), 14);
+    gtk_grid_attach(GTK_GRID(nameGrid), Label(ui::kDeviceNameLabel), 0, 0, 1, 1);
+    deviceNameEntry_ = TextField(ui::kAddressFieldChars);
+    gtk_entry_set_text(GTK_ENTRY(deviceNameEntry_), settings_.deviceName.c_str());
+    gtk_entry_set_placeholder_text(GTK_ENTRY(deviceNameEntry_),
+        deskhubp::LocalDeviceName().c_str());
+    gtk_entry_set_max_length(GTK_ENTRY(deviceNameEntry_), gint(deskhub::kMaxClientNameBytes));
+    gtk_grid_attach(GTK_GRID(nameGrid), deviceNameEntry_, 1, 0, 1, 1);
+    gtk_box_pack_start(GTK_BOX(general), nameGrid, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(general), Hint(ui::kDeviceNameHint), FALSE, FALSE, 0);
+
+    gtk_box_pack_start(GTK_BOX(general), Section(ui::kSettingsSectionConnection), FALSE, FALSE,
+        0);
+    GtkWidget* netGrid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(netGrid), 10);
+    gtk_grid_set_column_spacing(GTK_GRID(netGrid), 14);
+    gtk_grid_attach(GTK_GRID(netGrid), Label(ui::kUdpPortLabel), 0, 0, 1, 1);
+    portSpin_ = NumberField(settings_.port, ui::kMaxSettingsPort);
+    gtk_grid_attach(GTK_GRID(netGrid), portSpin_, 1, 0, 1, 1);
+    gtk_box_pack_start(GTK_BOX(general), netGrid, FALSE, FALSE, 0);
+
+    gtk_box_pack_start(GTK_BOX(general), Section(ui::kSettingsSectionSession), FALSE, FALSE, 0);
+    clipboardCheck_ = gtk_check_button_new_with_label(ui::kClipboardSyncLabel);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(clipboardCheck_), settings_.clipboardSync);
+    gtk_box_pack_start(GTK_BOX(general), clipboardCheck_, FALSE, FALSE, 0);
+    keepAwakeCheck_ = gtk_check_button_new_with_label(ui::kKeepAwakeLabel);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(keepAwakeCheck_), settings_.keepAwake);
+    gtk_box_pack_start(GTK_BOX(general), keepAwakeCheck_, FALSE, FALSE, 0);
+
+    gtk_box_pack_start(GTK_BOX(general), Section(ui::kSettingsSectionLaunch), FALSE, FALSE, 0);
     autostartCheck_ = gtk_check_button_new_with_label(ui::kAutostartLabel);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(autostartCheck_),
         deskhubp::AutostartEnabled());
-    gtk_box_pack_start(GTK_BOX(box), autostartCheck_, FALSE, FALSE, 0);
-    autoShareCheck_ = gtk_check_button_new_with_label(ui::kAutoShareLabel);
-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(autoShareCheck_), settings_.autoShare);
-    gtk_box_pack_start(GTK_BOX(box), autoShareCheck_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(general), autostartCheck_, FALSE, FALSE, 0);
     startHiddenCheck_ = gtk_check_button_new_with_label(ui::kCloseToTrayLabel);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(startHiddenCheck_), settings_.startHidden);
-    gtk_box_pack_start(GTK_BOX(box), startHiddenCheck_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(general), startHiddenCheck_, FALSE, FALSE, 0);
+    AddUnattendedSetting(general);
+}
+
+void MainWindow::AddUnattendedSetting(GtkWidget* general) {
+    const bool installed = UnattendedDaemonInstalled();
+    const bool administrator = IsAdministrator(uint32_t(getuid()));
+    const bool usable = installed && administrator;
+    unattendedCheck_ = gtk_check_button_new_with_label(ui::kUnattendedLabel);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(unattendedCheck_),
+        usable && settings_.unattended);
+    gtk_widget_set_sensitive(unattendedCheck_, usable);
+    gtk_box_pack_start(GTK_BOX(general), unattendedCheck_, FALSE, FALSE, 0);
+    const char* note = !installed       ? ui::kUnattendedServiceMissingNote
+                       : !administrator ? ui::kUnattendedNeedsAdminGroup
+                                        : ui::kUnattendedHintLinux;
+    unattendedNote_ = Hint(note);
+    gtk_box_pack_start(GTK_BOX(general), unattendedNote_, FALSE, FALSE, 0);
+    g_signal_connect(unattendedCheck_, "toggled", G_CALLBACK(OnUnattendedToggled), this);
+}
+
+void MainWindow::OnUnattendedToggled(GtkToggleButton*, gpointer user) {
+    auto* self = static_cast<MainWindow*>(user);
+    if (!self->loadingSettings_) self->ApplyUnattendedToggle();
+}
+
+void MainWindow::ApplyUnattendedToggle() {
+    settings_.unattended = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(unattendedCheck_));
+    const bool accepted = PushUnattendedAccess(settings_);
+    if (!accepted) {
+        settings_.unattended = false;
+        loadingSettings_ = true;
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(unattendedCheck_), FALSE);
+        loadingSettings_ = false;
+    }
+    gtk_label_set_text(GTK_LABEL(unattendedNote_),
+        accepted ? ui::kUnattendedHintLinux : ui::kUnattendedPushFailedNote);
+    deskhubp::SaveUiSettings(settings_);
+}
+
+void MainWindow::SyncUnattended() {
+    SyncUnattendedAccess(settings_);
+}
+
+GtkWidget* MainWindow::BuildSettingsPage() {
+    GtkWidget* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+
+    gtk_box_pack_start(GTK_BOX(box), Heading(ui::kSidebarSettings), FALSE, FALSE, 0);
+
+    GtkWidget* host = SettingsArea(ui::kSidebarHost);
+    gtk_box_pack_start(GTK_BOX(box), host, FALSE, FALSE, 0);
+    BuildHostSettings(host);
+
+    GtkWidget* client = SettingsArea(ui::kSidebarClient);
+    gtk_box_pack_start(GTK_BOX(box), client, FALSE, FALSE, 0);
+    playAudioCheck_ = gtk_check_button_new_with_label(ui::kPlayAudioLabel);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(playAudioCheck_), settings_.playAudio);
+    gtk_box_pack_start(GTK_BOX(client), playAudioCheck_, FALSE, FALSE, 0);
+
+    GtkWidget* general = SettingsArea(ui::kSettingsGeneralArea);
+    gtk_box_pack_start(GTK_BOX(box), general, FALSE, FALSE, 0);
+    BuildGeneralSettings(general);
 
     g_signal_connect(fpsSpin_, "value-changed", G_CALLBACK(OnSettingChanged), this);
     g_signal_connect(bitrateSpin_, "value-changed", G_CALLBACK(OnSettingChanged), this);
     g_signal_connect(portSpin_, "value-changed", G_CALLBACK(OnSettingChanged), this);
     g_signal_connect(qualityCombo_, "changed", G_CALLBACK(OnSettingChanged), this);
-    g_signal_connect(hostPasscodeEntry_, "changed", G_CALLBACK(OnSettingChanged), this);
     g_signal_connect(allowInputCheck_, "toggled", G_CALLBACK(OnSettingChanged), this);
+    g_signal_connect(deviceNameEntry_, "changed", G_CALLBACK(OnSettingChanged), this);
     g_signal_connect(clipboardCheck_, "toggled", G_CALLBACK(OnSettingChanged), this);
     g_signal_connect(shareAudioCheck_, "toggled", G_CALLBACK(OnSettingChanged), this);
     g_signal_connect(playAudioCheck_, "toggled", G_CALLBACK(OnSettingChanged), this);
@@ -1207,7 +1804,15 @@ void MainWindow::SelectPage(int page) {
         }
     }
     if (page == kPageHost && !Sharing()) RefreshDisplayChoices();
-    if (page == kPageDevices) RefreshPairedDevices();
+    if (page != kPageDevices) {
+        StopDevicesPolling();
+        return;
+    }
+    RefreshDeviceNameRow();
+    RefreshAccessRequests(true);
+    RefreshPairedDevices();
+    RefreshSavedHosts();
+    StartDevicesPolling();
 }
 
 void MainWindow::OnNavClicked(GtkButton* b, gpointer user) {
@@ -1222,10 +1827,22 @@ std::string MainWindow::HostPortDetail() const {
 void MainWindow::ApplyHostState(HostShareState state, const std::string& detail) {
     const bool sharing = state == HostShareState::kSharing;
     const bool starting = state == HostShareState::kStarting;
+    const bool live = hosting_ || starting;
 
     gtk_label_set_text(GTK_LABEL(hostStateLabel_),
-        sharing ? ui::kShareStateOn : (starting ? ui::kStartingShare : ui::kShareStateOff));
+        sharing ? ui::kShareStateOn : ui::kStartingShare);
     gtk_label_set_text(GTK_LABEL(hostStatusLabel_), detail.c_str());
+    gtk_widget_set_no_show_all(hostBanner_, state == HostShareState::kIdle);
+    if (state == HostShareState::kIdle)
+        gtk_widget_hide(hostBanner_);
+    else
+        gtk_widget_show_all(hostBanner_);
+    ShowPortCard();
+    gtk_widget_set_no_show_all(hostPortCard_, !live);
+    if (live)
+        gtk_widget_show_all(hostPortCard_);
+    else
+        gtk_widget_hide(hostPortCard_);
 
     RemoveClass(hostBanner_, "deskhub-banner-busy");
     RemoveClass(hostBanner_, "deskhub-banner-live");
@@ -1239,21 +1856,47 @@ void MainWindow::ApplyHostState(HostShareState state, const std::string& detail)
         AddClass(hostStateLabel_, "deskhub-banner-state-busy");
     }
 
-    const bool screen = screenSharing_ || starting;
     gtk_button_set_label(GTK_BUTTON(shareButton_),
-        screen ? ui::kStopSharing : ui::kStartSharing);
-    if (screen) {
+        live ? ui::kStopSharing : ui::kStartSharing);
+    if (live) {
         AddClass(shareButton_, "deskhub-primary-stop");
     } else {
         RemoveClass(shareButton_, "deskhub-primary-stop");
     }
 
-    gtk_widget_set_sensitive(bindCombo_, !screen);
-    ShowHostTable(screen);
+    gtk_widget_set_sensitive(bindCombo_, !live);
+    ShowSharingOnlyWidgets(live);
+    ShowHostTable(live);
 }
 
 void MainWindow::ShowIdleHostState() {
     ApplyHostState(HostShareState::kIdle, HostPortDetail());
+}
+
+void MainWindow::ShowPortCard() {
+    if (copiedRevertId_) {
+        g_source_remove(copiedRevertId_);
+        copiedRevertId_ = 0;
+    }
+    gtk_label_set_text(GTK_LABEL(hostPortLabel_),
+        std::to_string(hosting_ ? sharePort_ : Port()).c_str());
+    gtk_button_set_label(GTK_BUTTON(hostPortCopy_), ui::kCopyButton);
+}
+
+gboolean MainWindow::OnCopiedRevertTimer(gpointer user) {
+    MainWindow* self = static_cast<MainWindow*>(user);
+    self->copiedRevertId_ = 0;
+    self->ShowPortCard();
+    return G_SOURCE_REMOVE;
+}
+
+void MainWindow::OnCopyPortClicked(GtkButton* b, gpointer user) {
+    MainWindow* self = static_cast<MainWindow*>(user);
+    const char* port = gtk_label_get_text(GTK_LABEL(self->hostPortLabel_));
+    gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD), port, -1);
+    gtk_button_set_label(b, ui::kCopiedButton);
+    if (self->copiedRevertId_) g_source_remove(self->copiedRevertId_);
+    self->copiedRevertId_ = g_timeout_add(kCopiedRevertMs, OnCopiedRevertTimer, self);
 }
 
 void MainWindow::SaveSettings() {
@@ -1265,8 +1908,8 @@ void MainWindow::SaveSettings() {
     if (quality >= 0)
         settings_.maxDim = deskhub::media::QualityPresetMaxDim(size_t(quality), settings_.maxDim);
     settings_.allowInput = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(allowInputCheck_));
-    settings_.allowNewPairings =
-        gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(allowPairingCheck_));
+    settings_.deviceName =
+        ui::TruncateDeviceName(ui::TrimAscii(gtk_entry_get_text(GTK_ENTRY(deviceNameEntry_))));
     settings_.clipboardSync = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(clipboardCheck_));
     settings_.shareAudio = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(shareAudioCheck_));
     settings_.playAudio = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(playAudioCheck_));
@@ -1286,15 +1929,21 @@ void MainWindow::SaveSettings() {
     settings_.startHidden = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(startHiddenCheck_));
     ApplyTrayMode();
 
-    const std::string passcode = ui::TrimAscii(gtk_entry_get_text(GTK_ENTRY(hostPasscodeEntry_)));
-    if (deskhub::IsValidPasscode(passcode)) settings_.passcode = passcode;
-
     deskhubp::SaveUiSettings(settings_);
+    ApplyClipboardSync();
+    SyncUnattended();
     if (!hosting_ && !hostStarting_) ShowIdleHostState();
 }
 
-void MainWindow::SaveRecentDevices() {
-    deskhubp::WriteAppDataFile(kRecentDevicesFile, ui::SerializeRecentDevices(recent_));
+void MainWindow::ApplyClipboardSync() {
+    if (!hosting_) return;
+    share_.sharingHost().SetClipboardSync(settings_.clipboardSync);
+    if (settings_.clipboardSync) {
+        if (!clipTimerId_) clipTimerId_ = g_timeout_add(1000, OnClipboardTimer, this);
+        return;
+    }
+    if (clipTimerId_) g_source_remove(clipTimerId_);
+    clipTimerId_ = 0;
 }
 
 void MainWindow::ApplyTrayMode() {
@@ -1315,7 +1964,7 @@ bool MainWindow::EnsureTrayAttached() {
     actions.onToggleShare = [this] { OnShare(); };
     actions.onQuit = [this] { gtk_widget_destroy(window_); };
     if (!tray_.Attach(actions)) return false;
-    tray_.SetSharing(screenSharing_);
+    tray_.SetSharing(hosting_);
     tray_.SetWindowVisible(gtk_widget_get_visible(window_));
     return true;
 }
@@ -1333,7 +1982,7 @@ void MainWindow::ShowMainWindow() {
     gtk_widget_show_all(window_);
     gtk_window_present(GTK_WINDOW(window_));
     tray_.SetWindowVisible(true);
-    ShowHostTable(screenSharing_);
+    ShowHostTable(hosting_);
 }
 
 void MainWindow::OnSettingChanged(GtkWidget*, gpointer user) {
@@ -1342,175 +1991,38 @@ void MainWindow::OnSettingChanged(GtkWidget*, gpointer user) {
     self->SaveSettings();
 }
 
-void MainWindow::StartScan() {
-    scannedThisRound_.clear();
-    const bool started = scanner_.Start(
-        Port(), [this](const std::function<void()>& fn) { PostToUi(fn); },
-        [this](const deskhubp::ScanHit& hit) { OnScanHit(hit); },
-        [this](const deskhubp::ScanProgress& progress) { OnScanProgress(progress); },
-        [this](const deskhubp::ScanProgress& progress) { OnScanFinished(progress); });
-    if (!started) ScheduleRescan();
-}
-
-void MainWindow::RescanNow() {
-    if (rescanTimerId_) {
-        g_source_remove(rescanTimerId_);
-        rescanTimerId_ = 0;
-    }
-    gtk_label_set_text(GTK_LABEL(deviceHintLabel_), ui::kLanDevicesEmpty);
-    scanner_.Cancel();
-    StartScan();
-}
-
-void MainWindow::ScheduleRescan() {
-    if (rescanTimerId_) g_source_remove(rescanTimerId_);
-    rescanTimerId_ = g_timeout_add(kRescanDelayMs, OnRescanTimer, this);
-}
-
-void MainWindow::OnRefreshDevicesClicked(GtkButton*, gpointer user) {
-    auto* self = static_cast<MainWindow*>(user);
-    self->RefreshDeviceStatus();
-    self->RescanNow();
-}
-
-gboolean MainWindow::OnRescanTimer(gpointer user) {
-    auto* self = static_cast<MainWindow*>(user);
-    self->rescanTimerId_ = 0;
-    self->StartScan();
-    return G_SOURCE_REMOVE;
-}
-
-void MainWindow::OnScanHit(const deskhubp::ScanHit& hit) {
-    scannedThisRound_.push_back(hit.addr);
-    RecordProbe(hit.addr, true, hit.rttMs);
-    for (deskhubp::ScanHit& known : scanned_) {
-        if (known.addr != hit.addr) continue;
-        known.rttMs = hit.rttMs;
-        RefreshDeviceList();
-        return;
-    }
-    scanned_.push_back(hit);
-    RefreshDeviceList();
-}
-
-void MainWindow::OnScanProgress(const deskhubp::ScanProgress& progress) {
-    const std::string text = ui::ScanningStatus(progress.probed, progress.total, Port());
-    gtk_label_set_text(GTK_LABEL(deviceHintLabel_), text.c_str());
-}
-
-void MainWindow::OnScanFinished(const deskhubp::ScanProgress& progress) {
-    const auto gone = [this](const deskhubp::ScanHit& hit) {
-        return std::find(scannedThisRound_.begin(), scannedThisRound_.end(), hit.addr) ==
-               scannedThisRound_.end();
-    };
-    scanned_.erase(std::remove_if(scanned_.begin(), scanned_.end(), gone), scanned_.end());
-    RefreshDeviceList();
-
-    const std::string text =
-        ui::LanDevicesNote(scanned_.size(), progress.total, deskhubp::kLanRescanSecs);
-    gtk_label_set_text(GTK_LABEL(deviceHintLabel_), text.c_str());
-    ScheduleRescan();
-}
-
-void MainWindow::StartPoller() {
-    poller_.SetAddresses(ui::AddressesOf(recent_));
-    poller_.Start([this](const deskhubp::DeviceStatus& status) {
-        PostToUi([this, status] { OnDeviceStatus(status); });
-    });
-}
-
-void MainWindow::OnDeviceStatus(const deskhubp::DeviceStatus& status) {
-    RecordProbe(status.addr, status.online, status.rttMs);
-    RefreshDeviceList();
-    for (ConnectionWindow* open : connections_)
-        if (ui::SameDeviceAddr(open->Address(), status.addr))
-            open->ApplyProbe(ProbeFor(status.addr));
-}
-
-void MainWindow::RecordProbe(const std::string& addr, bool online, uint32_t rttMs) {
-    uint64_t key = 0;
-    if (!HostKeyOf(addr, key)) return;
-    probes_[key] = deskhubp::DeviceStatus{addr, online, rttMs};
-}
-
-const deskhubp::DeviceStatus* MainWindow::ProbeFor(const std::string& addr) const {
-    uint64_t key = 0;
-    if (!HostKeyOf(addr, key)) return nullptr;
-    const auto found = probes_.find(key);
-    return found == probes_.end() ? nullptr : &found->second;
-}
-
 void MainWindow::RefreshDeviceList() {
-    std::vector<std::string> scannedAddrs;
-    scannedAddrs.reserve(scanned_.size());
-    for (const deskhubp::ScanHit& hit : scanned_) scannedAddrs.push_back(hit.addr);
-    deviceRows_ = ui::BuildDeviceRows(scannedAddrs, recent_);
-
     gtk_list_store_clear(deviceStore_);
-    for (const ui::DeviceRow& device : deviceRows_) {
-        const deskhubp::DeviceStatus* probe = ProbeFor(device.addr);
-        const bool online = probe && probe->online;
-
-        const char* status = !probe ? ui::kStatusChecking
-                                    : (online ? ui::kStatusOnline : ui::kStatusOffline);
-        const std::string ping = online ? ui::PingMs(probe->rttMs) : std::string("-");
-        const char* colour = !probe ? kUnknownColour : (online ? kOnlineColour : kOfflineColour);
+    for (const ui::RecentDevice& device : recent_) {
         const std::string last = device.lastConnectedUnix != 0
                                      ? FormatUnixMinute(device.lastConnectedUnix)
                                      : std::string("-");
-
         GtkTreeIter it;
         gtk_list_store_append(deviceStore_, &it);
-        gtk_list_store_set(deviceStore_, &it, 0, device.addr.c_str(), 1,
-            ui::DeviceOriginLabel(device.origin), 2, status, 3, ping.c_str(), 4, last.c_str(), 5,
-            colour, -1);
+        gtk_list_store_set(deviceStore_, &it, 0, device.name.empty() ? "-" : device.name.c_str(),
+            1, device.addr.c_str(), 2, last.c_str(), 3, kRowTextColour, -1);
     }
-}
-
-void MainWindow::RefreshDeviceStatus() {
-    for (const ui::RecentDevice& device : recent_) {
-        uint64_t key = 0;
-        if (HostKeyOf(device.addr, key)) probes_.erase(key);
-    }
-    RefreshDeviceList();
-    poller_.RefreshNow();
 }
 
 void MainWindow::OnDeviceRowActivated(GtkTreeView*, GtkTreePath* path, GtkTreeViewColumn*,
     gpointer user) {
     auto* self = static_cast<MainWindow*>(user);
     const gint* idx = gtk_tree_path_get_indices(path);
-    if (!idx || idx[0] < 0 || size_t(idx[0]) >= self->deviceRows_.size()) return;
-    const std::string addr = self->deviceRows_[size_t(idx[0])].addr;
-    self->ConnectWithPrompt(addr, ui::PasscodeForDevice(self->recent_, addr));
+    if (!idx || idx[0] < 0 || size_t(idx[0]) >= self->recent_.size()) return;
+    const std::string addr = self->recent_[size_t(idx[0])].addr;
+    self->ConnectToDevice(addr);
 }
 
-void MainWindow::ConnectWithPrompt(const std::string& addr, std::string passcode) {
-    std::string target = addr;
-    if (!ShowPasscodeDialog(GTK_WINDOW(window_), target, passcode)) return;
-
-    const std::string code = ui::TrimAscii(passcode);
-    if (!code.empty() && !deskhub::IsValidPasscode(code)) {
-        ShowError(GTK_WINDOW(window_), "Deskhub", ui::kPasscodeInvalid);
-        return;
-    }
-
-    const uint16_t port = ui::AddressPort(target);
-    gtk_entry_set_text(GTK_ENTRY(addressEntry_), ui::AddressHost(target).c_str());
+void MainWindow::FillAddressFields(const std::string& addr) {
+    const uint16_t port = ui::AddressPort(addr);
+    gtk_entry_set_text(GTK_ENTRY(addressEntry_), ui::AddressHost(addr).c_str());
     gtk_entry_set_text(GTK_ENTRY(portEntry_),
         std::to_string(port != 0 ? port : deskhub::kDeskhubPort).c_str());
-    gtk_entry_set_text(GTK_ENTRY(passcodeEntry_), code.c_str());
-    StartConnect(target, code);
 }
 
-bool MainWindow::ReadPasscode(GtkWidget* entry, std::string& out) {
-    out = ui::TrimAscii(gtk_entry_get_text(GTK_ENTRY(entry)));
-    if (out.empty() || deskhub::IsValidPasscode(out)) return true;
-
-    ShowError(GTK_WINDOW(window_), "Deskhub", ui::kPasscodeInvalid);
-    gtk_widget_grab_focus(entry);
-    out.clear();
-    return false;
+void MainWindow::ConnectToDevice(const std::string& addr) {
+    FillAddressFields(addr);
+    StartConnect(addr);
 }
 
 void MainWindow::SetClientStatus(const std::string& text, bool isError) {
@@ -1525,6 +2037,19 @@ void MainWindow::SetClientStatus(const std::string& text, bool isError) {
 void MainWindow::SetBusy(bool busy, const char* what) {
     gtk_widget_set_sensitive(connectButton_, !busy);
     SetClientStatus(busy && what ? std::string(what) : std::string(), false);
+    if (!busy) gtk_widget_hide(cancelConnectButton_);
+}
+
+void MainWindow::ShowApprovalWait(const std::string& text) {
+    SetClientStatus(text, false);
+    gtk_widget_show(cancelConnectButton_);
+}
+
+void MainWindow::OnCancelConnectClicked(GtkButton*, gpointer user) {
+    auto* self = static_cast<MainWindow*>(user);
+    self->connectCancelled_ = true;
+    self->connectDriver_.Cancel();
+    gtk_widget_set_sensitive(self->cancelConnectButton_, FALSE);
 }
 
 void MainWindow::ShowAfterSession() {
@@ -1544,73 +2069,120 @@ void MainWindow::OnConnectClicked(GtkButton*, gpointer user) {
             "Enter the host machine's IP address first (e.g., 192.168.1.10).");
         return;
     }
-
-    std::string passcode;
-    if (!self->ReadPasscode(self->passcodeEntry_, passcode)) return;
+    if (deskhub::IsPairingInvite(text)) {
+        self->StartConnectByInvite(text);
+        return;
+    }
 
     const uint16_t port =
         ui::PortOrDefault(gtk_entry_get_text(GTK_ENTRY(self->portEntry_)));
-    self->StartConnect(ui::AddressWithPort(text, port), passcode);
+    self->StartConnect(ui::AddressWithPort(text, port));
 }
 
-void MainWindow::StartConnect(const std::string& addr, const std::string& passcode) {
+void MainWindow::StartConnect(const std::string& addr) {
     SetClientStatus(std::string(), false);
-    std::string deviceName =
-        ui::TruncateDeviceName(gtk_entry_get_text(GTK_ENTRY(deviceNameEntry_)));
-    if (deviceName.empty()) deviceName = deskhubp::LocalDeviceName();
-    gtk_entry_set_text(GTK_ENTRY(deviceNameEntry_), deviceName.c_str());
-    if (deviceName != settings_.deviceName) {
-        settings_.deviceName = deviceName;
-        deskhubp::SaveUiSettings(settings_);
-    }
     NetAddr server{};
     if (!ParseNetAddr(addr, server)) {
         ShowError(GTK_WINDOW(window_), "Deskhub",
             ui::InvalidAddressLine(addr) + "\n" + ui::InvalidAddressHint());
         return;
     }
-
-    const bool started = connectDriver_.QueryAsync(
-        server, passcode, [this](const std::function<void()>& fn) { PostToUi(fn); },
-        [this, addr, passcode](const deskhubp::ConnectOutcome& outcome) {
-            OnSourcesReady(addr, passcode, outcome);
-        });
-    if (started) SetBusy(true, ui::kQueryingSources);
+    BeginQuery(server, std::string(), addr);
 }
 
-void MainWindow::OpenShell(const NetAddr& server, const std::string& passcode) {
+void MainWindow::StartConnectByInvite(const std::string& invite) {
+    SetClientStatus(std::string(), false);
+    if (!deskhub::ParsePairingInvite(invite)) {
+        SetClientStatus(ui::kInviteInvalid, true);
+        return;
+    }
+    BeginQuery(NetAddr{}, invite, std::string());
+}
+
+SourceQueryRequest MainWindow::MakeQueryRequest() {
+    SourceQueryRequest request;
+    request.onProgress = [this, alive = alive_](std::string_view message) {
+        RunOnMain([this, alive, text = std::string(message)] {
+            if (alive->load()) ShowApprovalWait(text);
+        });
+    };
+    return request;
+}
+
+void MainWindow::BeginQuery(const NetAddr& server, const std::string& invite,
+    const std::string& addr) {
+    const bool started = connectDriver_.QueryAsync(
+        server, MakeQueryRequest(), invite,
+        [this](const std::function<void()>& fn) { PostToUi(fn); },
+        [this, addr](const deskhubp::ConnectOutcome& outcome) { OnSourcesReady(addr, outcome); });
+    if (!started) return;
+    connectCancelled_ = false;
+    gtk_widget_set_sensitive(cancelConnectButton_, TRUE);
+    SetBusy(true, ui::kQueryingSources);
+}
+
+void MainWindow::OpenShell(const NetAddr& server) {
     TerminalLaunch launch;
     launch.address = server.ToString();
-    launch.passcode = passcode;
     launch.clientName = ClientDeviceName();
 
     if (!OpenTerminalWindow(GTK_WINDOW(window_), launch))
         SetClientStatus(ui::kTerminalUnreachable, true);
 }
 
-void MainWindow::OpenFileSend(const NetAddr& server, const std::string& passcode) {
+void MainWindow::OpenFileSend(const NetAddr& server) {
     const std::string clientName = ClientDeviceName();
 
     const std::string address = server.ToString();
     OpenFileSendWindow(GTK_WINDOW(window_), address,
-        MakeStandaloneFileSendTarget(server, address, passcode, clientName));
+        MakeStandaloneFileSendTarget(server, address, clientName));
 }
 
-void MainWindow::OnSourcesReady(const std::string& addr, const std::string& passcode,
-    const deskhubp::ConnectOutcome& outcome) {
+void MainWindow::OnSourcesReady(const std::string& addr, const deskhubp::ConnectOutcome& outcome) {
     SetBusy(false, nullptr);
+    const std::string answered = outcome.answeredAddress.empty() ? addr : outcome.answeredAddress;
 
+    if (!outcome.ok && connectCancelled_) return;
+    if (!outcome.ok && outcome.unknownHostKey) {
+        OfferToTrustNewHost(answered, *outcome.unknownHostKey);
+        return;
+    }
     if (!outcome.ok) {
-        ShowError(GTK_WINDOW(window_), "Deskhub", ui::SourceQueryFailed(addr));
+        if (outcome.failureKind == SourceQueryFailure::AwaitingApproval) FillAddressFields(answered);
+        ShowError(GTK_WINDOW(window_), "Deskhub", outcome.failure);
         return;
     }
 
-    ui::TouchRecentDevice(recent_, addr, int64_t(std::time(nullptr)), passcode);
-    SaveRecentDevices();
-    poller_.SetAddresses(ui::AddressesOf(recent_));
+    FillAddressFields(answered);
+    deskhubp::RememberRecentDevice(answered, outcome.hostName);
+    recent_ = deskhubp::LoadRecentDevices();
     RefreshDeviceList();
+    RefreshSavedHosts();
 
-    OpenConnectionWindow(addr, passcode, outcome);
+    OpenConnectionWindow(answered, outcome);
+}
+
+void MainWindow::OfferToTrustNewHost(const std::string& addr, const deskhub::Fingerprint& key) {
+    GtkWidget* dlg = gtk_message_dialog_new(GTK_WINDOW(window_), GTK_DIALOG_MODAL,
+        GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE, "%s", ui::kTrustNewHostTitle);
+    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dlg), "%s",
+        ui::TrustNewHostPrompt(addr, deskhub::FormatFingerprint(key),
+            deskhubp::PreviousOwnerWarningFor(addr, key))
+            .c_str());
+    gtk_dialog_add_buttons(GTK_DIALOG(dlg), ui::kCancelAction, GTK_RESPONSE_CANCEL,
+        ui::kTrustNewHostAction, GTK_RESPONSE_ACCEPT, nullptr);
+    gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_CANCEL);
+    const bool trusted = gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT;
+    gtk_widget_destroy(dlg);
+    if (!trusted) return;
+
+    const ui::HostProfileError error = deskhubp::TrustNewHost(addr, key);
+    if (error != ui::HostProfileError::None) {
+        ShowError(GTK_WINDOW(window_), "Deskhub", ui::HostProfileErrorText(error));
+        return;
+    }
+    RefreshSavedHosts();
+    StartConnect(addr);
 }
 
 ConnectionWindow* MainWindow::ConnectionFor(const std::string& addr) const {
@@ -1619,7 +2191,7 @@ ConnectionWindow* MainWindow::ConnectionFor(const std::string& addr) const {
     return nullptr;
 }
 
-void MainWindow::OpenConnectionWindow(const std::string& addr, const std::string& passcode,
+void MainWindow::OpenConnectionWindow(const std::string& addr,
     const deskhubp::ConnectOutcome& outcome) {
     if (ConnectionWindow* open = ConnectionFor(addr)) {
         open->Present();
@@ -1629,10 +2201,9 @@ void MainWindow::OpenConnectionWindow(const std::string& addr, const std::string
     NetAddr server{};
     if (!ParseNetAddr(addr, server)) return;
 
-    auto* window = new ConnectionWindow(this, addr, passcode, server, outcome.caps,
+    auto* window = new ConnectionWindow(this, addr, server, outcome.caps,
         outcome.sources, settings_.clientControl);
     connections_.push_back(window);
-    window->ApplyProbe(ProbeFor(addr));
 }
 
 void MainWindow::ForgetConnection(ConnectionWindow* window) {
@@ -1653,16 +2224,14 @@ void MainWindow::SetClientControl(bool on) {
 }
 
 std::string MainWindow::ClientDeviceName() const {
-    std::string name = ui::TruncateDeviceName(gtk_entry_get_text(GTK_ENTRY(deviceNameEntry_)));
-    if (name.empty()) name = deskhubp::LocalDeviceName();
-    return name;
+    return settings_.deviceName.empty() ? deskhubp::LocalDeviceName() : settings_.deviceName;
 }
 
-void MainWindow::OpenViewers(const NetAddr& server, const std::string& passcode,
+void MainWindow::OpenViewers(const NetAddr& server,
     const std::vector<deskhub::SourceInfo>& picked, bool control) {
     int opened = 0;
     for (const deskhub::SourceInfo& source : picked) {
-        if (ViewerWindow::Open(server, source.sourceId, source.name, passcode, control,
+        if (ViewerWindow::Open(server, source.sourceId, source.name, control,
                 [this, alive = alive_] {
                     if (!alive->load()) return;
                     if (openViewers_.Closed()) ShowAfterSession();
@@ -1731,25 +2300,12 @@ void MainWindow::OnMonitorsChanged(GdkScreen*, gpointer user) {
     self->RefreshDisplayChoices();
 }
 
-void MainWindow::StartTenants() {
-    if (hostStarting_ || Sharing()) return;
-    ShareOptions options = deskhub::ShareOptionsOf(settings_, TerminalTicked(), FilesTicked());
-    options.port = Port();
-    if (options.deviceName.empty()) options.deviceName = deskhubp::LocalDeviceName();
-    if (!options.terminal && !options.files) return;
-    terminalRequested_ = options.terminal;
-    filesRequested_ = options.files;
-    StartHosting({}, options);
-}
-
 void MainWindow::OnShare(ShareTrigger trigger) {
     if (hostStarting_) return;
-    if (screenSharing_) {
+    if (Sharing()) {
         StopHosting();
-        StartTenants();
         return;
     }
-    if (Sharing()) StopHosting();
     shareTrigger_ = trigger;
 
     ShareOptions options = deskhub::ShareOptionsOf(settings_, TerminalTicked(), FilesTicked());
@@ -1846,13 +2402,13 @@ void MainWindow::OnHostStarted(bool started, const std::string& error,
 
     screenSharing_ = !share_.sharingHost().Status().empty();
     sharePort_ = options.port;
-    sharePasscodeNote_ = ui::PasscodeNote(options.passcode);
     shareViewOnly_ = !options.allowInput;
     shareBindWarning_ = share_.sharingHost().BindWarning();
     if (terminalRequested_) share_.StartTerminalShare();
     if (filesRequested_) StartFileShare();
     ApplySharingBanner();
-    tray_.SetSharing(screenSharing_);
+    tray_.SetSharing(hosting_);
+    RefreshAccessRequests(true);
 
     if (hostTimerId_) g_source_remove(hostTimerId_);
     hostTimerId_ = g_timeout_add(deskhubp::kShareStatusPollMs, OnHostTimer, this);
@@ -1872,7 +2428,6 @@ void MainWindow::ApplySharingBanner() {
     banner.hosting = hosting_;
     banner.port = sharePort_;
     banner.viewOnly = shareViewOnly_;
-    banner.passcodeNote = sharePasscodeNote_;
     banner.bindWarning = shareBindWarning_;
     ApplyHostState(HostShareState::kSharing, share_.BannerText(banner));
 }
@@ -1890,17 +2445,18 @@ void MainWindow::StopHosting() {
         g_source_remove(clipTimerId_);
         clipTimerId_ = 0;
     }
+    CloseQrWindow();
     share_.StopTerminalShare();
     share_.StopFileShare();
     share_.sharingHost().Stop();
     shareDriver_.Join();
+    SyncUnattended();
     hosting_ = false;
     screenSharing_ = false;
     terminalRequested_ = false;
     filesRequested_ = false;
     shareViewOnly_ = false;
     sharePort_ = 0;
-    sharePasscodeNote_.clear();
     shareBindWarning_.clear();
     hostStatus_.clear();
     tray_.SetSharing(false);
@@ -1927,7 +2483,6 @@ gboolean MainWindow::OnClipboardTimer(gpointer user) {
 
 gboolean MainWindow::OnHostTimer(gpointer user) {
     auto* self = static_cast<MainWindow*>(user);
-    self->share_.DrainPairingRequests();
     if (!self->hosting_) {
         self->hostTimerId_ = 0;
         return G_SOURCE_REMOVE;
@@ -1950,76 +2505,77 @@ gboolean MainWindow::OnHostTimer(gpointer user) {
     self->share_.RefreshShells();
     self->share_.RefreshTransfers();
     self->UpdateHostRows(self->hostStatus_);
+    self->RefreshAccessRequests(false);
     return G_SOURCE_CONTINUE;
 }
 
 MainWindow::HostRowWidgets MainWindow::MakeHostRowWidgets(const ui::HostRow& ref, size_t index) {
     HostRowWidgets widgets{};
+    widgets.row = HostRowBox(ref.viewer ? "deskhub-host-row-viewer" : "deskhub-host-row",
+        ui::kHostRowHeight);
+    widgets.bar = HostRowBar(widgets.row);
     for (int i = 0; i < kHostColumnCount; ++i) {
-        widgets.cells[i] = HostCell("deskhub-row-cell", kHostColumns[i].width,
-            kHostColumns[i].align);
+        const ui::HostColumn& column = ui::kHostColumns[size_t(i)];
+        widgets.cells[i] = HostCell("deskhub-host-cell", column.width, ColumnXAlign(column.align));
+        if (column.mono) AddClass(widgets.cells[i], "deskhub-host-cell-mono");
+        gtk_box_pack_start(GTK_BOX(widgets.row), widgets.cells[i], FALSE, FALSE, 0);
     }
+    if (!ref.viewer) AddClass(widgets.cells[0], "deskhub-host-cell-source");
 
     if (ref.files && ref.viewer) return widgets;
 
     const bool localShell =
         ref.terminal && ref.viewer && ref.shellState == deskhub::TerminalState::Local;
     const bool remoteRow = ref.viewer && !localShell;
-    widgets.action = gtk_button_new_with_label(
-        remoteRow ? ui::kDisconnectViewerAction : ui::kStopDisplayAction);
-    AddClass(widgets.action, "deskhub-row-action");
-    AddClass(widgets.action, remoteRow ? "deskhub-row-action-kick" : "deskhub-row-action-stop");
-    gtk_widget_set_size_request(widgets.action, kHostActionWidth, kHostActionHeight);
-    gtk_widget_set_valign(widgets.action, GTK_ALIGN_CENTER);
-    gtk_widget_set_halign(widgets.action, GTK_ALIGN_END);
+    widgets.action = RowButton(
+        remoteRow ? ui::kDisconnectViewerAction : ui::kStopDisplayAction,
+        remoteRow ? "deskhub-row-action-kick" : "deskhub-row-action-stop");
     g_object_set_data(G_OBJECT(widgets.action), "deskhub-host-row",
         GINT_TO_POINTER(gint(index)));
     g_signal_connect(widgets.action, "clicked", G_CALLBACK(OnHostRowActionClicked), this);
+    gtk_box_pack_start(GTK_BOX(widgets.row), widgets.action, FALSE, FALSE, 0);
 
     if (ref.terminal && ref.viewer && !localShell) {
-        widgets.attach = gtk_button_new_with_label(ui::kAttachShellAction);
-        AddClass(widgets.attach, "deskhub-row-action");
-        AddClass(widgets.attach, "deskhub-row-action-stop");
-        gtk_widget_set_size_request(widgets.attach, kHostActionWidth, kHostActionHeight);
-        gtk_widget_set_valign(widgets.attach, GTK_ALIGN_CENTER);
-        gtk_widget_set_halign(widgets.attach, GTK_ALIGN_END);
+        widgets.attach = RowButton(ui::kAttachShellAction, "deskhub-row-action-stop");
         g_object_set_data(G_OBJECT(widgets.attach), "deskhub-host-row",
             GINT_TO_POINTER(gint(index)));
         g_signal_connect(widgets.attach, "clicked", G_CALLBACK(OnHostRowAttachClicked), this);
+    } else if (ref.files && !ref.viewer) {
+        widgets.attach = RowButton(ui::kOpenFolderAction, "deskhub-row-action-open");
+        g_signal_connect(widgets.attach, "clicked", G_CALLBACK(OnHostRowOpenFolderClicked), this);
     }
+    if (widgets.attach) gtk_box_pack_start(GTK_BOX(widgets.row), widgets.attach, FALSE, FALSE, 0);
     return widgets;
 }
 
 void MainWindow::RebuildHostRowWidgets() {
-    GList* children = gtk_container_get_children(GTK_CONTAINER(hostGrid_));
+    GList* children = gtk_container_get_children(GTK_CONTAINER(hostTable_));
     for (GList* child = children; child; child = child->next) {
         gtk_widget_destroy(GTK_WIDGET(child->data));
     }
     g_list_free(children);
 
-    for (int i = 0; i < kHostColumnCount; ++i) {
-        GtkWidget* title = HostCell("deskhub-row-header", kHostColumns[i].width,
-            kHostColumns[i].align);
-        gtk_label_set_text(GTK_LABEL(title), kHostColumns[i].title);
-        gtk_grid_attach(GTK_GRID(hostGrid_), title, i, 0, 1, 1);
+    GtkWidget* header = HostRowBox("deskhub-host-header", ui::kHostHeaderHeight);
+    GtkWidget* headerBar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_size_request(headerBar, ui::kHostRowBarWidth, -1);
+    gtk_box_pack_start(GTK_BOX(header), headerBar, FALSE, FALSE, 0);
+    for (const ui::HostColumn& column : ui::kHostColumns) {
+        GtkWidget* title = HostCell("deskhub-row-header", column.width, ColumnXAlign(column.align));
+        gtk_label_set_text(GTK_LABEL(title), column.title);
+        gtk_box_pack_start(GTK_BOX(header), title, FALSE, FALSE, 0);
     }
+    gtk_box_pack_start(GTK_BOX(hostTable_), header, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(hostTable_), HostRule(0), FALSE, FALSE, 0);
 
     hostRowWidgets_.clear();
     hostRowWidgets_.reserve(hostRows_.size());
     for (size_t i = 0; i < hostRows_.size(); ++i) {
+        if (!hostRows_[i].viewer && i > 0)
+            gtk_box_pack_start(GTK_BOX(hostTable_), HostRule(ui::kHostRuleMargin), FALSE, FALSE, 0);
         hostRowWidgets_.push_back(MakeHostRowWidgets(hostRows_[i], i));
-        const HostRowWidgets& widgets = hostRowWidgets_[i];
-        const gint row = gint(i) + 1;
-        for (int c = 0; c < kHostColumnCount; ++c) {
-            gtk_grid_attach(GTK_GRID(hostGrid_), widgets.cells[c], c, row, 1, 1);
-        }
-        if (widgets.action)
-            gtk_grid_attach(GTK_GRID(hostGrid_), widgets.action, kHostColumnCount, row, 1, 1);
-        if (widgets.attach)
-            gtk_grid_attach(GTK_GRID(hostGrid_), widgets.attach, kHostColumnCount + 1, row, 1,
-                1);
+        gtk_box_pack_start(GTK_BOX(hostTable_), hostRowWidgets_.back().row, FALSE, FALSE, 0);
     }
-    gtk_widget_show_all(hostGrid_);
+    gtk_widget_show_all(hostTable_);
 }
 
 void MainWindow::ClearHostRows() {
@@ -2033,10 +2589,15 @@ void MainWindow::FillHostRow(const HostRowWidgets& widgets, const ui::HostRowCel
     for (int i = 0; i < kHostColumnCount; ++i) {
         gtk_label_set_text(GTK_LABEL(widgets.cells[i]), text[i]->c_str());
         if (cells.online) {
-            AddClass(widgets.cells[i], "deskhub-row-cell-online");
+            AddClass(widgets.cells[i], "deskhub-host-cell-online");
         } else {
-            RemoveClass(widgets.cells[i], "deskhub-row-cell-online");
+            RemoveClass(widgets.cells[i], "deskhub-host-cell-online");
         }
+    }
+    if (cells.online) {
+        AddClass(widgets.bar, "deskhub-host-row-bar-online");
+    } else {
+        RemoveClass(widgets.bar, "deskhub-host-row-bar-online");
     }
 }
 
@@ -2102,6 +2663,11 @@ void MainWindow::OnHostRowAttachClicked(GtkButton* b, gpointer user) {
     if (row.terminal && row.viewer) self->share_.StopAndAttachShell(row.termId);
 }
 
+void MainWindow::OnHostRowOpenFolderClicked(GtkButton*, gpointer user) {
+    auto* self = static_cast<MainWindow*>(user);
+    deskhubp::OpenFolder(self->TransferFolder());
+}
+
 gboolean MainWindow::OnDeleteEvent(GtkWidget*, GdkEvent*, gpointer user) {
     auto* self = static_cast<MainWindow*>(user);
     const bool sessionActive = self->Sharing();
@@ -2123,14 +2689,13 @@ gboolean MainWindow::OnDeleteEvent(GtkWidget*, GdkEvent*, gpointer user) {
 void MainWindow::OnDestroy(GtkWidget*, gpointer user) {
     auto* self = static_cast<MainWindow*>(user);
     self->alive_->store(false);
+    self->CloseQrWindow();
     self->CloseEveryConnection();
     self->tray_.Detach();
-    if (self->rescanTimerId_) g_source_remove(self->rescanTimerId_);
     if (self->hostTimerId_) g_source_remove(self->hostTimerId_);
     if (self->autoShareTimerId_) g_source_remove(self->autoShareTimerId_);
-    self->scanner_.Cancel();
+    self->StopDevicesPolling();
     self->share_.sharingHost().Stop();
     self->shareDriver_.Join();
-    self->poller_.Stop();
     delete self;
 }

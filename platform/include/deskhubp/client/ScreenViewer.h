@@ -12,7 +12,6 @@
 #include "deskhubp/diag/LogFile.h"
 #include "deskhubp/client/ScreenViewerLoop.h"
 #include "deskhubp/audio/AudioPlayer.h"
-#include "deskhubp/client/FileUpload.h"
 #include "deskhubp/client/HostLink.h"
 #include "deskhubp/system/Clock.h"
 #include "deskhubp/system/HostIdentity.h"
@@ -49,13 +48,11 @@ struct ScreenViewerConfig {
     uint8_t sourceId = 0;
     uint32_t screenW = 0;
     uint32_t screenH = 0;
-    uint8_t desiredFps = 60;
     bool sendNacks = true;
     bool logLossRuns = true;
     bool alwaysFocused = false;
     bool wantsAudio = false;
     const char* statusSeparator = "  ";
-    std::string passcode;
     std::string displayName;
     std::string hostLabel;
 
@@ -94,22 +91,14 @@ public:
         cfg_ = cfg;
         if (!channel_)
             channel_ = link_.Open({deskhub::Chan::Control, deskhub::Chan::Video,
-                deskhub::Chan::Audio, deskhub::Chan::File});
-
-        FileUploadCallbacks uploadHooks;
-        uploadHooks.send = [this](std::span<const uint8_t> message) {
-            return link_.SendRecordOn(kQuicFileStream, message);
-        };
-        upload_ = std::make_unique<FileUpload>(std::move(uploadHooks));
+                deskhub::Chan::Audio});
 
         HostLinkConfig linkConfig;
         linkConfig.host = cfg_.server;
         linkConfig.hostLabel = HostLabel();
-        linkConfig.passcode = cfg_.passcode;
         linkConfig.clientName =
             cfg_.displayName.empty() ? SessionDeviceName() : cfg_.displayName;
         linkConfig.connectTimeoutMs = kHandshakeTimeoutMs;
-        linkConfig.authTimeoutMs = kAuthTimeoutMs;
         linkConfig.recvWaitMs = 10;
         linkConfig.recoverLink = true;
         linkConfig.recoverGraceUs = deskhub::kViewerReattachGraceUs;
@@ -121,9 +110,6 @@ public:
         linkHooks.onTrustAsked = [this](deskhub::TrustVerdict verdict,
                                      std::string_view fingerprint) {
             if (cfg_.onTrustAsked) cfg_.onTrustAsked(verdict, fingerprint);
-        };
-        linkHooks.onStreamBroken = [this](uint64_t stream) {
-            if (stream == kQuicFileStream && upload_) upload_->LinkLost();
         };
         linkHooks.onReady = [this](bool resumed) {
             if (resumed) relink_.store(true, std::memory_order_release);
@@ -235,10 +221,6 @@ public:
         return statusLine_;
     }
 
-    deskhub::LinkPulseView LinkHealth() const {
-        return link_.Pulse();
-    }
-
     std::string EndReason() {
         std::lock_guard<std::mutex> lk(textMutex_);
         return endReason_;
@@ -258,9 +240,6 @@ public:
     }
     void QueueMouseMoveAbs(int32_t nx, int32_t ny) {
         input_.MouseMoveAbsolute(nx, ny, NowUs());
-    }
-    void QueueMouseMoveRel(int32_t dx, int32_t dy) {
-        input_.MouseMoveRelative(dx, dy, NowUs());
     }
     void QueueMouseButton(int32_t button, bool down) {
         input_.MouseButtonEvent(button, down, NowUs());
@@ -291,10 +270,6 @@ public:
         lastE2eUs_.store(clockOffset_.LatencyUs(diag_.minRttUs.value() / 2));
     }
 
-    deskhub::diag::ScreenClientDiag& diag() {
-        return diag_;
-    }
-
     AudioPlayer::Stats audioStats() const {
         return player_.stats();
     }
@@ -303,21 +278,8 @@ public:
         return player_.running();
     }
 
-    bool SendFiles(const std::vector<std::filesystem::path>& paths) {
-        if (!upload_) return false;
-        return upload_->Begin(paths);
-    }
-
-    bool uploading() const {
-        return upload_ && upload_->Busy();
-    }
-
-    deskhub::FileSenderState uploadState() const {
-        return upload_ ? upload_->State() : deskhub::FileSenderState::Idle;
-    }
-
-    deskhub::TransferProgress uploadProgress() const {
-        return upload_ ? upload_->Progress() : deskhub::TransferProgress{};
+    void SetAudioMuted(bool muted) {
+        player_.SetMuted(muted);
     }
 
 private:
@@ -345,14 +307,12 @@ private:
 
         const uint64_t generation = surfaceGen_;
         lk.unlock();
-        const bool hadDecoder = decoder.IsOpen();
         decoder.Shutdown();
         lk.lock();
 
         surfaceAckGen_ = generation;
         surfaceAckCv_.notify_all();
         rebuildDecoder_.store(false);
-        if (hadDecoder) decodeFailed_.store(true, std::memory_order_release);
         return true;
     }
 
@@ -380,6 +340,7 @@ private:
             decodeFailed_.store(true, std::memory_order_release);
             return false;
         }
+        decoderOpened_.store(true, std::memory_order_release);
         return true;
     }
 
@@ -480,6 +441,9 @@ private:
                 return;
             case HostLinkState::Recovering:
                 EnterReattach();
+                return;
+            case HostLinkState::AwaitingApproval:
+                if (cfg_.onStatus) cfg_.onStatus(std::string(message).c_str());
                 return;
             case HostLinkState::Connecting:
             case HostLinkState::Authing: {
@@ -588,7 +552,7 @@ private:
             std::string reason;
             {
                 std::lock_guard<std::mutex> lk(textMutex_);
-                if (endReason_.empty()) endReason_ = deskhub::ui::kTrustReject;
+                if (endReason_.empty()) endReason_ = deskhub::ui::kTerminalUnreachable;
                 reason = endReason_;
             }
             NotifyEnded(reason.c_str());
@@ -603,12 +567,10 @@ private:
         pcfg.maxWidth = uint16_t(cfg_.screenW);
         pcfg.maxHeight = uint16_t(cfg_.screenH);
         pcfg.sourceId = cfg_.sourceId;
-        pcfg.desiredFps = cfg_.desiredFps;
         pcfg.sendNacks = cfg_.sendNacks;
         pcfg.wantsAudio = cfg_.wantsAudio;
         pcfg.logLossRuns = cfg_.logLossRuns;
         pcfg.statusSeparator = cfg_.statusSeparator;
-        pcfg.passcode = cfg_.passcode;
         pcfg.displayName = cfg_.displayName;
         screen.Start(pcfg, NowUs());
 
@@ -616,13 +578,9 @@ private:
 
         ScreenViewerLoopHooks hooks;
         hooks.stopped = [this] { return quit_.load(); };
-        hooks.onFile = [this](std::span<const uint8_t> message) {
-            if (upload_) upload_->HandleMessage(message);
-        };
-        hooks.pumpFiles = [this] {
-            if (upload_) upload_->Pump();
-        };
         hooks.afterFrames = [this](deskhub::ScreenClient& p, uint64_t now) {
+            if (decoderOpened_.exchange(false, std::memory_order_acq_rel))
+                p.RequestKeyframe("dec_open", now);
             if (decodeFailed_.exchange(false, std::memory_order_acq_rel))
                 p.RequestKeyframe("dec_fail", now);
             if (displayCongested_.exchange(false, std::memory_order_acq_rel))
@@ -675,7 +633,6 @@ private:
             },
             screen, hooks);
 
-        if (upload_) upload_->LinkLost();
         quit_.store(true);
         decCv_.notify_all();
         std::string reason;
@@ -692,13 +649,11 @@ private:
     }
 
     static constexpr uint32_t kHandshakeTimeoutMs = 5'000;
-    static constexpr uint32_t kAuthTimeoutMs = 65'000;
     static constexpr uint64_t kTrustPollUs = 20'000;
 
     ScreenViewerConfig cfg_{};
     HostLink link_;
     std::shared_ptr<HostLinkChannel> channel_;
-    std::unique_ptr<FileUpload> upload_;
 
     std::thread netThread_;
     std::thread decodeThread_;
@@ -730,6 +685,7 @@ private:
     std::condition_variable decCv_;
     std::deque<deskhub::Reassembler::Frame> decQueue_;
 
+    std::atomic<bool> decoderOpened_{false};
     std::atomic<bool> decodeFailed_{false};
     std::atomic<bool> displayCongested_{false};
     std::atomic<bool> queueOverflow_{false};

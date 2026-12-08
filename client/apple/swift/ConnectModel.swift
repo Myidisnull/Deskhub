@@ -1,113 +1,219 @@
 import Foundation
 import Observation
 
-#if os(macOS)
-    import AppKit
-#else
-    import UIKit
-#endif
-
 @MainActor @Observable
 final class ConnectModel {
     private static let lastAddressKey = "lastAddress"
-    private static let retiredPasscodeKey = "lastPasscode"
+    private static let statusPollInterval = Duration.seconds(1)
 
-    private static var lastAddress: String {
-        UserDefaults.standard.removeObject(forKey: retiredPasscodeKey)
-        return UserDefaults.standard.string(forKey: lastAddressKey) ?? ""
-    }
+    #if os(macOS)
+        private static let restoredAddress = ""
+        private static let invalidAddressSeparator = "\n"
+    #else
+        private static var restoredAddress: String {
+            UserDefaults.standard.string(forKey: lastAddressKey) ?? ""
+        }
 
-    private static var defaultDeviceName: String {
-        #if os(macOS)
-            Host.current().localizedName ?? ProcessInfo.processInfo.hostName
-        #else
-            UIDevice.current.name
-        #endif
-    }
+        private static let invalidAddressSeparator = " "
+    #endif
 
-    private static var initialDeviceName: String {
-        let stored = DeskhubClient.buffered(96) { dh_device_name($0, $1) }
-        return stored.isEmpty ? ConnectModel.defaultDeviceName : stored
-    }
-
-    var address: String = DeskhubClient.addressHost(ConnectModel.lastAddress) {
+    var address: String = DeskhubClient.addressHost(ConnectModel.restoredAddress) {
         didSet { if address != oldValue { authed = nil } }
     }
 
-    var port: String = DeskhubClient.addressPortText(ConnectModel.lastAddress) {
+    var port: String = DeskhubClient.addressPortText(ConnectModel.restoredAddress) {
         didSet { if port != oldValue { authed = nil } }
     }
 
-    var passcode: String = DeskhubDiscovery.passcode(for: ConnectModel.lastAddress) {
-        didSet { if passcode != oldValue { authed = nil } }
-    }
-
-    var deviceName: String = ConnectModel.initialDeviceName
     private(set) var isConnecting = false
+    private(set) var waitingStatus = ""
+    private(set) var progressReported = false
+    private(set) var cancelRequested = false
     var connectError = ""
     private(set) var acceptedAddress = ""
     private(set) var authed: HostQuery?
+    private(set) var pendingTrust: PendingHostTrust?
+    private(set) var trustedHostsRevision = 0
     @ObservationIgnored private var attempt = 0
 
     var canOpenDesktop: Bool { !(authed?.sources.isEmpty ?? true) }
     var canOpenShell: Bool { authed?.caps.terminal ?? false }
     var canOpenFiles: Bool { authed?.caps.files ?? false }
 
-    var acceptedPasscode: String {
-        DeskhubClient.isValidPasscode(passcode) ? passcode : ""
-    }
-
-    func saveDeviceName() {
-        deviceName = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if deviceName.isEmpty { deviceName = ConnectModel.defaultDeviceName }
-        dh_set_device_name(deviceName)
-    }
-
-    func acceptAddress() -> String? {
+    private func acceptAddress() -> String? {
         acceptedAddress = ""
         guard !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let composed = DeskhubClient.composeAddress(address, portText: port)
         guard let accepted = DeskhubClient.normalizedAddress(composed) else {
             connectError = DeskhubClient.buffered(192) { dh_invalid_address_line(composed, $0, $1) }
-                + " " + DeskhubClient.string(DHStrInvalidAddressHint)
+                + ConnectModel.invalidAddressSeparator
+                + DeskhubClient.string(DHStrInvalidAddressHint)
             return nil
         }
-        guard passcode.isEmpty || DeskhubClient.isValidPasscode(passcode) else {
-            connectError = DeskhubClient.string(DHStrPasscodeInvalid)
-            return nil
-        }
-        address = DeskhubClient.addressHost(accepted)
-        port = DeskhubClient.addressPortText(accepted)
-        acceptedAddress = accepted
-        connectError = ""
-        UserDefaults.standard.set(accepted, forKey: ConnectModel.lastAddressKey)
+        remember(accepted)
         return accepted
     }
 
     func connectAuth() async -> HostQuery? {
+        let typed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        if DeskhubClient.isPairingInvite(typed) {
+            return await connectAuth(invite: typed)
+        }
         attempt += 1
         let mine = attempt
         authed = nil
         guard let accepted = acceptAddress() else { return nil }
-        let code = acceptedPasscode
-        isConnecting = true
-        let found = await Task.detached {
-            DeskhubClient.listSources(address: accepted, passcode: code)
-        }.value
-        guard mine == attempt else { return nil }
-        isConnecting = false
-        guard let found else {
-            connectError = DeskhubClient.sourceQueryFailed(accepted)
+        guard let outcome = await query(address: accepted, invite: "", attempt: mine) else {
             return nil
         }
-        authed = found
-        return found
+        return finish(outcome, fallbackAddress: accepted)
+    }
+
+    func connectAuth(invite: String) async -> HostQuery? {
+        attempt += 1
+        let mine = attempt
+        authed = nil
+        acceptedAddress = ""
+        let first = DeskhubClient.pairingInviteAddress(invite)
+        guard !first.isEmpty else {
+            connectError = DeskhubClient.string(DHStrInviteInvalid)
+            return nil
+        }
+        guard let outcome = await query(address: "", invite: invite, attempt: mine) else {
+            return nil
+        }
+        return finish(outcome, fallbackAddress: first)
+    }
+
+    func cancelConnect() {
+        DeskhubClient.cancelSourceQuery()
+        forgetHost()
+    }
+
+    func requestCancel() {
+        guard isConnecting, !cancelRequested else { return }
+        cancelRequested = true
+        DeskhubClient.cancelSourceQuery()
+    }
+
+    func confirmsOutsideInvite(_ invite: String) -> Bool {
+        let newHostKey = DeskhubClient.pairingInviteNewHostKey(invite)
+        guard !newHostKey.isEmpty else { return false }
+        let address = DeskhubClient.pairingInviteAddress(invite)
+        pendingTrust = PendingHostTrust(
+            address: address,
+            fingerprint: newHostKey,
+            prompt: DeskhubClient.trustNewHostPrompt(address, fingerprint: newHostKey),
+            invite: invite
+        )
+        return true
+    }
+
+    func trustPendingHost() -> String? {
+        guard let pending = pendingTrust else { return nil }
+        pendingTrust = nil
+        guard pending.invite.isEmpty else { return pending.invite }
+        let result = dh_host_trust_new(pending.address, pending.fingerprint)
+        guard result == DHHostProfileOk else {
+            connectError = String(cString: dh_host_profile_error_text(result))
+            return nil
+        }
+        trustedHostsRevision += 1
+        return pending.address
+    }
+
+    func declinePendingHost() {
+        pendingTrust = nil
+    }
+
+    func target(_ address: String) {
+        self.address = DeskhubClient.addressHost(address)
+        port = DeskhubClient.addressPortText(address)
     }
 
     func forgetHost() {
         attempt += 1
         isConnecting = false
+        waitingStatus = ""
+        progressReported = false
+        cancelRequested = false
         authed = nil
+        pendingTrust = nil
         connectError = ""
+    }
+
+    private func query(address: String, invite: String, attempt mine: Int) async
+        -> HostQueryOutcome?
+    {
+        isConnecting = true
+        waitingStatus = ""
+        progressReported = false
+        cancelRequested = false
+        let statusPoll = Task { await pollWaitingStatus() }
+        let outcome = await Task.detached {
+            DeskhubClient.listSources(address: address, invite: invite)
+        }.value
+        statusPoll.cancel()
+        guard mine == attempt else { return nil }
+        let cancelled = cancelRequested
+        isConnecting = false
+        waitingStatus = ""
+        progressReported = false
+        cancelRequested = false
+        if cancelled, outcome.query == nil { return nil }
+        return outcome
+    }
+
+    private func pollWaitingStatus() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(for: ConnectModel.statusPollInterval)
+            guard !Task.isCancelled else { return }
+            waitingStatus = DeskhubClient.sourceQueryStatus()
+            if !waitingStatus.isEmpty { progressReported = true }
+        }
+    }
+
+    private func finish(_ outcome: HostQueryOutcome, fallbackAddress: String) -> HostQuery? {
+        let answered = outcome.answeredAddress.isEmpty ? fallbackAddress : outcome.answeredAddress
+        guard let found = outcome.query else {
+            reportQueryFailure(outcome, address: answered)
+            return nil
+        }
+        remember(answered)
+        authed = found
+        #if os(macOS)
+            trustedHostsRevision += 1
+        #endif
+        return found
+    }
+
+    private func remember(_ accepted: String) {
+        address = DeskhubClient.addressHost(accepted)
+        port = DeskhubClient.addressPortText(accepted)
+        acceptedAddress = accepted
+        connectError = ""
+        UserDefaults.standard.set(accepted, forKey: ConnectModel.lastAddressKey)
+    }
+
+    private func reportQueryFailure(_ outcome: HostQueryOutcome, address: String) {
+        guard outcome.newHostKey.isEmpty else {
+            pendingTrust = PendingHostTrust(
+                address: address,
+                fingerprint: outcome.newHostKey,
+                prompt: DeskhubClient.trustNewHostPrompt(address, fingerprint: outcome.newHostKey)
+            )
+            return
+        }
+        if outcome.failed(as: DHSourceQueryAwaitingApproval), !address.isEmpty {
+            self.address = DeskhubClient.addressHost(address)
+            port = DeskhubClient.addressPortText(address)
+        }
+        if !outcome.failure.isEmpty {
+            connectError = outcome.failure
+            return
+        }
+        connectError = outcome.failed(as: DHSourceQueryInviteMismatch)
+            ? DeskhubClient.string(DHStrInviteInvalid)
+            : DeskhubClient.sourceQueryFailed(address)
     }
 }

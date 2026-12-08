@@ -12,6 +12,9 @@ if(NOT COMMAND deskhub_target_warnings)
 endif()
 
 add_library(core STATIC
+    src/auth/AuthDeadlines.cpp
+    src/auth/FailureLimiter.cpp
+    src/auth/Transcript.cpp
     src/protocol/Wire.cpp
     src/protocol/RecordStream.cpp
 
@@ -27,6 +30,7 @@ add_library(core STATIC
     src/session/host/ViewerFeedback.cpp
     src/session/host/SourcePipeline.cpp
     src/session/ClipboardSync.cpp
+    src/session/ClipboardInbox.cpp
     src/session/TerminalSession.cpp
     src/session/client/TerminalClient.cpp
     src/session/FileTransfer.cpp
@@ -34,6 +38,7 @@ add_library(core STATIC
     src/session/host/FileReceiver.cpp
 
     src/transfer/Crc32.cpp
+    src/qr/QrCode.cpp
     src/transfer/SafeName.cpp
     src/session/LinkRecovery.cpp
     src/session/LinkPulse.cpp
@@ -60,14 +65,21 @@ add_library(core STATIC
 
     src/diag/ScreenClientDiag.cpp
     src/diag/ShareDiag.cpp
+    src/diag/LogRetention.cpp
 
-    src/session/host/Beacon.cpp
+    src/session/host/SourceListResponder.cpp
+    src/session/host/SecureDesktopWire.cpp
+    src/session/host/UnattendedControl.cpp
 
-    src/net/LanScan.cpp
     src/net/Ipv4.cpp
     src/net/BindAddress.cpp
+    src/net/Base64.cpp
     src/net/TrustStore.cpp
-    src/net/PairedDevices.cpp
+    src/net/PublicKeyText.cpp
+    src/net/AuthorizedKeys.cpp
+    src/net/AccessRequests.cpp
+    src/net/PairingInvite.cpp
+    src/auth/PairingTokens.cpp
 
     src/terminal/VtParser.cpp
     src/terminal/Screen.cpp
@@ -77,13 +89,15 @@ add_library(core STATIC
     src/terminal/Palette.cpp
 
     src/ui/HostRows.cpp
+    src/ui/ShellPicker.cpp
     src/ui/TransferView.cpp
-    src/ui/DeviceRows.cpp
     src/ui/RecentDevices.cpp
-    src/ui/SecretText.cpp
+    src/ui/HostProfiles.cpp
     src/ui/UiSettings.cpp
     src/ui/AutostartConfig.cpp
     src/ui/AutoShareGate.cpp
+    src/ui/Theme.cpp
+    src/ui/SettingsLayout.cpp
 
     src/cli/Command.cpp
     src/cli/Json.cpp
@@ -93,9 +107,7 @@ target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_definitions(core PUBLIC DESKHUB_VERSION="${PROJECT_VERSION}")
 
 deskhub_target_warnings(core)
-if(MSVC)
-    target_compile_options(core PRIVATE /sdl)
-endif()
+deskhub_target_hardening(core)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Android" OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
     set(deskhub_tests_default OFF)
@@ -108,6 +120,10 @@ if(DESKHUB_CORE_TESTS)
     add_executable(core_tests
         tests/TestMain.cpp
         tests/support/TestSupport.cpp
+        tests/auth/AuthDeadlinesTests.cpp
+        tests/auth/FailureLimiterTests.cpp
+        tests/auth/TranscriptTests.cpp
+        tests/qr/QrCodeTests.cpp
 
         tests/protocol/ByteOrderTests.cpp
         tests/protocol/WireTests.cpp
@@ -122,6 +138,7 @@ if(DESKHUB_CORE_TESTS)
         tests/session/ScreenSessionTests.cpp
         tests/session/ScreenClientTests.cpp
         tests/session/ClipboardSyncTests.cpp
+        tests/session/ClipboardInboxTests.cpp
         tests/session/ViewerFeedbackTests.cpp
         tests/session/SourcePipelineTests.cpp
         tests/session/ViewerTableTests.cpp
@@ -133,7 +150,6 @@ if(DESKHUB_CORE_TESTS)
         tests/session/FileTransferTests.cpp
         tests/session/LinkRecoveryTests.cpp
         tests/session/LinkPulseTests.cpp
-        tests/session/AuthThrottleTests.cpp
 
         tests/transfer/Crc32Tests.cpp
         tests/transfer/SafeNameTests.cpp
@@ -145,7 +161,7 @@ if(DESKHUB_CORE_TESTS)
         tests/input/Set1ScancodeTests.cpp
         tests/input/HotkeysTests.cpp
         tests/input/PointerMapTests.cpp
-        tests/input/PointerLockStateTests.cpp
+        tests/input/LocalCursorTests.cpp
         tests/input/TrackpadCursorTests.cpp
 
         tests/control/ControlTests.cpp
@@ -156,6 +172,7 @@ if(DESKHUB_CORE_TESTS)
         tests/control/QualityLadderTests.cpp
 
         tests/diag/DiagTests.cpp
+        tests/diag/LogRetentionTests.cpp
 
         tests/media/ContractTests.cpp
         tests/media/BitWriterTests.cpp
@@ -170,14 +187,20 @@ if(DESKHUB_CORE_TESTS)
         tests/media/FrameMailboxTests.cpp
         tests/media/RgbDownscaleTests.cpp
         tests/media/PcmRingTests.cpp
+        tests/media/AudioMuteTests.cpp
 
-        tests/session/BeaconTests.cpp
+        tests/session/SourceListResponderTests.cpp
+        tests/session/SecureDesktopWireTests.cpp
+        tests/session/UnattendedControlTests.cpp
 
-        tests/net/LanScanTests.cpp
         tests/net/Ipv4Tests.cpp
         tests/net/BindAddressTests.cpp
         tests/net/TrustStoreTests.cpp
-        tests/net/PairedDevicesTests.cpp
+        tests/net/PublicKeyTextTests.cpp
+        tests/net/Base64Tests.cpp
+        tests/net/AccessRequestsTests.cpp
+        tests/net/PairingInviteTests.cpp
+        tests/auth/PairingTokensTests.cpp
 
         tests/terminal/VtParserTests.cpp
         tests/terminal/ScreenTests.cpp
@@ -189,13 +212,15 @@ if(DESKHUB_CORE_TESTS)
 
         tests/ui/StringsTests.cpp
         tests/ui/HostRowsTests.cpp
+        tests/ui/ShellPickerTests.cpp
         tests/ui/TransferViewTests.cpp
-        tests/ui/DeviceRowsTests.cpp
         tests/ui/RecentDevicesTests.cpp
-        tests/ui/SecretTextTests.cpp
+        tests/ui/HostProfilesTests.cpp
         tests/ui/UiSettingsTests.cpp
         tests/ui/AutostartConfigTests.cpp
         tests/ui/AutoShareGateTests.cpp
+        tests/ui/ThemeTests.cpp
+        tests/ui/SettingsLayoutTests.cpp
 
         tests/cli/CommandTests.cpp
         tests/cli/JsonTests.cpp
@@ -268,4 +293,6 @@ if(DESKHUB_FUZZ)
     deskhub_fuzz_target(fuzz_session fuzz/FuzzSession.cpp)
     deskhub_fuzz_target(fuzz_uitext fuzz/FuzzUiText.cpp)
     deskhub_fuzz_target(fuzz_term fuzz/FuzzTerm.cpp)
+    deskhub_fuzz_target(fuzz_keys fuzz/FuzzKeys.cpp)
+    deskhub_fuzz_target(fuzz_qr fuzz/FuzzQr.cpp)
 endif()

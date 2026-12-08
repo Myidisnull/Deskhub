@@ -5,7 +5,6 @@ cd "$(dirname "$0")/.."
 IOS_BUNDLE=com.ios.deskhub
 IOS_APP=out/build/ios/Debug-iphonesimulator/app.app
 IOS_SHOTS=client/ios/fastlane/screenshots/en-US
-IOS_SHOTS_VI=client/ios/fastlane/screenshots/vi
 IPHONE_SIM="iPhone 17 Pro Max"
 IPHONE_SIZE=1320x2868
 IPHONE_PREFIX=APP_IPHONE_69
@@ -17,7 +16,6 @@ ANDROID_PKG=com.manhpham.deskhub
 ANDROID_ACTIVITY=com.manhpham.deskhub/com.deskhub.app.MainActivity
 ANDROID_APK=client/android/app/build/outputs/apk/debug/app-debug.apk
 PLAY_IMAGES=client/android/fastlane/metadata/android/en-US/images
-PLAY_IMAGES_VI=client/android/fastlane/metadata/android/vi/images
 PHONE_AVD=Deskhub_Phone
 PHONE_DEVICE=medium_phone
 PHONE_IMAGE="system-images;android-34;default;arm64-v8a"
@@ -28,9 +26,12 @@ ANDROID_SDK="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
 EMULATOR="$ANDROID_SDK/emulator/emulator"
 ADB="$ANDROID_SDK/platform-tools/adb"
 AVDMANAGER="$ANDROID_SDK/cmdline-tools/latest/bin/avdmanager"
+EMULATOR_PORT_MIN=5554
+EMULATOR_PORT_MAX=5682
+ANDROID_STUDIO_JDK="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
 SERIAL=""
 
-MACOS_BUNDLE=com.deskhub.macos
+MACOS_BUNDLE=com.deskhub.macos.debug
 MACOS_APP=out/build/macos/Debug/app.app
 MACOS_OUT=out/screenshots/macos
 
@@ -66,8 +67,25 @@ sim_udid() {
     xcrun simctl list devices available | grep -F "$1 (" | grep -oE '[0-9A-F-]{36}' | head -1
 }
 
+newest_ios_runtime() {
+    xcrun simctl list runtimes available | grep -oE 'com\.apple\.CoreSimulator\.SimRuntime\.iOS-[0-9-]+' | tail -1
+}
+
+ensure_simulator() {
+    local sim=$1 runtime
+    if sim_udid "$sim" >/dev/null; then
+        return 0
+    fi
+    runtime=$(newest_ios_runtime) ||
+        die "no iOS simulator runtime installed - add one in Xcode (Settings > Components)"
+    echo "== creating simulator $sim"
+    xcrun simctl create "$sim" "$sim" "$runtime" >/dev/null ||
+        die "could not create simulator \"$sim\" - this Xcode has no device type of that name, see: xcrun simctl list devicetypes"
+}
+
 shoot_simulator() {
     local sim=$1 prefix=$2 size=$3 udid index file
+    ensure_simulator "$sim"
     udid=$(sim_udid "$sim") ||
         die "simulator \"$sim\" not found - create it in Xcode (Window > Devices and Simulators)"
     echo "== $sim"
@@ -157,10 +175,16 @@ serial_for_avd() {
     return 1
 }
 
+port_is_bound() {
+    lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1
+}
+
 free_serial() {
-    local port
-    for port in 5554 5556 5558 5560; do
-        if ! "$ADB" devices | grep -q "^emulator-$port"; then
+    local port attached
+    attached=$("$ADB" devices | awk '/^emulator-/ {print $1}')
+    for port in $(seq "$EMULATOR_PORT_MIN" 2 "$EMULATOR_PORT_MAX"); do
+        if ! grep -qx "emulator-$port" <<<"$attached" &&
+            ! port_is_bound "$port" && ! port_is_bound "$((port + 1))"; then
             echo "emulator-$port"
             return 0
         fi
@@ -176,7 +200,7 @@ shoot_emulator() {
         "$EMULATOR" -list-avds | grep -qx "$avd" ||
             die "no AVD named \"$avd\" - create it in Android Studio's Device Manager with a $size display"
         SERIAL=$(free_serial) ||
-            die "no free emulator port between 5554 and 5560 - close an emulator"
+            die "no free emulator port between $EMULATOR_PORT_MIN and $EMULATOR_PORT_MAX - close an emulator"
         echo "== $avd (booting as $SERIAL)"
         "$EMULATOR" -avd "$avd" -port "${SERIAL#emulator-}" -no-audio -no-boot-anim \
             >/dev/null 2>&1 &
@@ -287,39 +311,33 @@ drop_retired_ios_shots() {
     done
 }
 
-mirror_ios_shots() {
-    rm -f "$IOS_SHOTS_VI"/APP_*.png
-    cp "$IOS_SHOTS"/APP_*.png "$IOS_SHOTS_VI/"
-}
-
 run_ios() {
     make build-ios
     drop_retired_ios_shots
     shoot_simulator "$IPHONE_SIM" "$IPHONE_PREFIX" "$IPHONE_SIZE"
     shoot_simulator "$IPAD_SIM" "$IPAD_PREFIX" "$IPAD_SIZE"
-    mirror_ios_shots
+}
+
+use_android_studio_jdk() {
+    if [ -n "${JAVA_HOME:-}" ]; then
+        return 0
+    fi
+    [ -x "$ANDROID_STUDIO_JDK/bin/java" ] ||
+        die "JAVA_HOME is not set and Android Studio's JDK is not at $ANDROID_STUDIO_JDK - install a JDK or set JAVA_HOME"
+    export JAVA_HOME="$ANDROID_STUDIO_JDK"
 }
 
 run_android() {
     if [ ! -x "$EMULATOR" ] || [ ! -x "$ADB" ]; then
         die "Android SDK not found at $ANDROID_SDK - run make bootstrap or set ANDROID_HOME"
     fi
+    use_android_studio_jdk
     make build-android
     ensure_avd "$PHONE_AVD" "$PHONE_DEVICE" "$PHONE_IMAGE"
     shoot_emulator "$PHONE_AVD" "$PLAY_IMAGES/phoneScreenshots" "$PHONE_SIZE"
     shoot_emulator "$TABLET_AVD" "$PLAY_IMAGES/sevenInchScreenshots" "$TABLET_SIZE"
     rm -f "$PLAY_IMAGES"/tenInchScreenshots/0*.png
     cp "$PLAY_IMAGES"/sevenInchScreenshots/0*.png "$PLAY_IMAGES/tenInchScreenshots/"
-    mirror_play_shots
-}
-
-mirror_play_shots() {
-    local kind
-    for kind in phoneScreenshots sevenInchScreenshots tenInchScreenshots; do
-        mkdir -p "$PLAY_IMAGES_VI/$kind"
-        rm -f "$PLAY_IMAGES_VI/$kind"/0*.png
-        cp "$PLAY_IMAGES/$kind"/0*.png "$PLAY_IMAGES_VI/$kind/"
-    done
 }
 
 run_macos() {

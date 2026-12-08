@@ -4,7 +4,6 @@ import SwiftUI
 
 struct ViewerRequest: Codable, Hashable {
     var address: String
-    var passcode: String
     var sourceId: UInt8
     var name: String
     var control: Bool
@@ -18,7 +17,6 @@ struct ViewerWindow: View {
     init(request: ViewerRequest) {
         _model = State(initialValue: StreamModel(
             address: request.address,
-            passcode: request.passcode,
             sourceId: request.sourceId,
             sourceName: request.name,
             control: request.control
@@ -76,8 +74,7 @@ struct ViewerWindow: View {
 
     private var subtitle: String {
         model.control
-            ? DeskhubClient.pointerSubtitle(locked: model.mouseLocked,
-                                            statusLine: model.statusLine)
+            ? DeskhubClient.controlSubtitle(statusLine: model.statusLine)
             : DeskhubClient.viewOnlySubtitle(statusLine: model.statusLine)
     }
 
@@ -97,26 +94,30 @@ struct ViewerWindow: View {
 struct StreamView: View {
     @Bindable var model: StreamModel
     let onEnd: () -> Void
+    @State private var fullScreen = false
 
     var body: some View {
         VStack(spacing: 0) {
-            ConnectionStatusBar(model: model, onDisconnect: onEnd)
+            if !fullScreen {
+                ConnectionStatusBar(
+                    model: model,
+                    onToggleCursor: { model.cursorHidden.toggle() },
+                    onToggleSound: { model.soundMuted.toggle() },
+                    onFullScreen: { NSApp.keyWindow?.toggleFullScreen(nil) }
+                )
+            }
             RemoteView(
                 model: model,
                 videoSize: videoSize,
-                mouseLocked: model.mouseLocked,
+                cursorHidden: model.control && model.cursorHidden,
                 onLayerReady: { layer in model.setLayer(layer) },
-                onLockChanged: { model.mouseLocked = $0 }
+                onToggleCursor: { model.cursorHidden.toggle() },
+                onFullScreenChanged: { fullScreen = $0 }
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color.black)
             .environment(\.colorScheme, .dark)
         }
-        .trustPrompt(
-            isPresented: $model.askingTrust,
-            changed: model.trustChanged,
-            fingerprint: model.trustFingerprint
-        ) { model.answerTrust($0) }
         .alert("Deskhub", isPresented: endedAlertShown) {
             Button("OK") { onEnd() }
         } message: {

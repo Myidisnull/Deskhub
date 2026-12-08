@@ -25,7 +25,7 @@ typedef struct {
 } DHScreenCallbacks;
 
 DHScreen* dh_screen_start(const char* address, uint8_t sourceId, void* surface,
-    const DHScreenCallbacks* callbacks, const char* passcode);
+    const DHScreenCallbacks* callbacks);
 
 void dh_screen_stop(DHScreen* s);
 
@@ -45,8 +45,6 @@ void dh_screen_release_all_input(DHScreen* s);
 
 void dh_screen_mouse_move(DHScreen* s, int32_t nx, int32_t ny);
 
-void dh_screen_mouse_move_rel(DHScreen* s, int32_t dx, int32_t dy);
-
 void dh_screen_mouse_button(DHScreen* s, int32_t button, bool down);
 
 void dh_screen_mouse_wheel(DHScreen* s, int32_t delta);
@@ -55,6 +53,8 @@ void dh_screen_mouse_wheel_notches(DHScreen* s, int32_t notches);
 
 void dh_screen_clip_offer(DHScreen* s, const char* text);
 int dh_screen_clip_take(DHScreen* s, char* out, int capacity);
+
+void dh_screen_set_audio_muted(DHScreen* s, bool muted);
 
 typedef struct {
     DHPhase phase;
@@ -66,14 +66,7 @@ typedef struct {
 
 void dh_screen_snapshot(DHScreen* s, DHScreenState* out);
 
-void dh_screen_link_health(DHScreen* s, DHLinkHealth* out);
-
 DHPhase dh_screen_phase(DHScreen* s);
-const char* dh_screen_status_line(DHScreen* s);
-const char* dh_screen_end_reason(DHScreen* s);
-uint32_t dh_screen_video_width(DHScreen* s);
-uint32_t dh_screen_video_height(DHScreen* s);
-
 #ifdef __cplusplus
 }
 #endif

@@ -9,8 +9,6 @@ struct ConsoleSize {
 };
 
 bool StdinIsTty();
-bool StdoutIsTty();
-
 ConsoleSize ConsoleSizeNow();
 
 bool ConsoleResized();
@@ -21,10 +19,6 @@ public:
     ~EchoOff();
     EchoOff(const EchoOff&) = delete;
     EchoOff& operator=(const EchoOff&) = delete;
-
-    bool active() const {
-        return active_;
-    }
 
 private:
     bool active_ = false;
@@ -41,10 +35,6 @@ public:
     ~RawConsole();
     RawConsole(const RawConsole&) = delete;
     RawConsole& operator=(const RawConsole&) = delete;
-
-    bool active() const {
-        return active_;
-    }
 
 private:
     bool active_ = false;

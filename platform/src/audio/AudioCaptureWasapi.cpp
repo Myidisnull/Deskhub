@@ -8,6 +8,9 @@
 #include <windows.h>
 
 #include <audioclient.h>
+#include <endpointvolume.h>
+#include <ks.h>
+#include <ksmedia.h>
 #include <mmdeviceapi.h>
 #include <mmreg.h>
 #include <objbase.h>
@@ -32,11 +35,34 @@ struct ComScope {
     }
 };
 
-bool IsFloatFormat(const WAVEFORMATEX& wf) {
-    if (wf.wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return true;
-    if (wf.wFormatTag != WAVE_FORMAT_EXTENSIBLE) return false;
-    const auto& ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE&>(wf);
-    return ext.SubFormat.Data1 == WAVE_FORMAT_IEEE_FLOAT;
+enum class SampleType { Unsupported,
+    Float32,
+    Pcm16 };
+
+struct CaptureFormat {
+    size_t channels;
+    SampleType sampleType;
+};
+
+SampleType GetSampleType(const WAVEFORMATEX& wf) {
+    if (wf.nChannels == 0 || wf.nBlockAlign * 8u != wf.nChannels * unsigned(wf.wBitsPerSample))
+        return SampleType::Unsupported;
+
+    WORD tag = wf.wFormatTag;
+    if (tag == WAVE_FORMAT_EXTENSIBLE) {
+        if (wf.cbSize < sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX))
+            return SampleType::Unsupported;
+        const auto& ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE&>(wf);
+        constexpr GUID floatSubtype{STATIC_KSDATAFORMAT_SUBTYPE_IEEE_FLOAT};
+        constexpr GUID pcmSubtype{STATIC_KSDATAFORMAT_SUBTYPE_PCM};
+        if (IsEqualGUID(ext.SubFormat, floatSubtype))
+            tag = WAVE_FORMAT_IEEE_FLOAT;
+        else if (IsEqualGUID(ext.SubFormat, pcmSubtype))
+            tag = WAVE_FORMAT_PCM;
+    }
+    if (tag == WAVE_FORMAT_IEEE_FLOAT && wf.wBitsPerSample == 32) return SampleType::Float32;
+    if (tag == WAVE_FORMAT_PCM && wf.wBitsPerSample == 16) return SampleType::Pcm16;
+    return SampleType::Unsupported;
 }
 
 int16_t ClampToPcm(float sample) {
@@ -44,6 +70,11 @@ int16_t ClampToPcm(float sample) {
     if (scaled >= 32767.0f) return 32767;
     if (scaled <= -32768.0f) return -32768;
     return int16_t(scaled);
+}
+
+bool EndpointMuted(IAudioEndpointVolume* volume) {
+    BOOL muted = FALSE;
+    return volume != nullptr && SUCCEEDED(volume->GetMute(&muted)) && muted != FALSE;
 }
 
 }
@@ -58,20 +89,27 @@ struct AudioCapture::Impl {
     std::thread thread;
     std::atomic<bool> quit{false};
     std::atomic<bool> opened{false};
-    std::atomic<uint64_t> frames{0};
-    std::atomic<uint64_t> padded{0};
+    bool emittedAny = false;
+    uint64_t frameUs = 0;
+    uint64_t nextPadUs = 0;
+    uint64_t lastPacketUs = 0;
     HANDLE ready = nullptr;
 
     void Emit() {
         if (onFrame) onFrame(staging);
-        frames.fetch_add(1, std::memory_order_relaxed);
+        emittedAny = true;
         staged = 0;
+        nextPadUs = NowUs() + frameUs;
     }
 
-    void FeedInterleaved(const void* data, size_t deviceFrames, const WAVEFORMATEX& wf,
+    bool DeviceWentQuiet(uint64_t nowUs) const {
+        return nowUs - lastPacketUs >= frameUs && nowUs >= nextPadUs;
+    }
+
+    void FeedInterleaved(const void* data, size_t deviceFrames, const CaptureFormat& wf,
         bool silent) {
-        const size_t deviceChannels = wf.nChannels;
-        const bool isFloat = IsFloatFormat(wf);
+        const size_t deviceChannels = wf.channels;
+        const bool isFloat = wf.sampleType == SampleType::Float32;
         const auto* asFloat = static_cast<const float*>(data);
         const auto* asPcm = static_cast<const int16_t*>(data);
 
@@ -89,12 +127,29 @@ struct AudioCapture::Impl {
     void PadWithSilence() {
         std::fill(staging.begin() + std::ptrdiff_t(staged), staging.end(), int16_t(0));
         staged = staging.size();
-        padded.fetch_add(1, std::memory_order_relaxed);
         Emit();
     }
 
+    bool DrainPackets(IAudioCaptureClient& capture, const CaptureFormat& wf, bool muted);
     void Run();
 };
+
+bool AudioCapture::Impl::DrainPackets(IAudioCaptureClient& capture, const CaptureFormat& wf,
+    bool muted) {
+    bool drained = false;
+    UINT32 available = 0;
+    while (SUCCEEDED(capture.GetNextPacketSize(&available)) && available > 0) {
+        BYTE* data = nullptr;
+        UINT32 deviceFrames = 0;
+        DWORD flags = 0;
+        if (FAILED(capture.GetBuffer(&data, &deviceFrames, &flags, nullptr, nullptr))) break;
+        const bool silent = muted || (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+        FeedInterleaved(data, deviceFrames, wf, silent);
+        capture.ReleaseBuffer(deviceFrames);
+        drained = true;
+    }
+    return drained;
+}
 
 void AudioCapture::Impl::Run() {
     ComScope com;
@@ -108,6 +163,11 @@ void AudioCapture::Impl::Run() {
     Microsoft::WRL::ComPtr<IAudioClient> client;
     if (SUCCEEDED(hr)) hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client);
 
+    Microsoft::WRL::ComPtr<IAudioEndpointVolume> volume;
+    if (SUCCEEDED(hr) &&
+        FAILED(device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, &volume)))
+        LOGW("[audio] evt=capture_mute_unknown backend=wasapi note=shares sound while muted");
+
     WAVEFORMATEX* mix = nullptr;
     if (SUCCEEDED(hr)) hr = client->GetMixFormat(&mix);
     if (FAILED(hr) || mix == nullptr) {
@@ -117,10 +177,18 @@ void AudioCapture::Impl::Run() {
         return;
     }
 
-    const WAVEFORMATEX wf = *mix;
-    if (wf.nSamplesPerSec != format.sampleRate) {
+    if (mix->nSamplesPerSec != format.sampleRate) {
         LOGW("[audio] evt=capture_rate_mismatch device=%lu want=%u note=sharing without sound",
-            static_cast<unsigned long>(wf.nSamplesPerSec), format.sampleRate);
+            static_cast<unsigned long>(mix->nSamplesPerSec), format.sampleRate);
+        CoTaskMemFree(mix);
+        SetEvent(ready);
+        return;
+    }
+
+    const CaptureFormat wf{mix->nChannels, GetSampleType(*mix)};
+    if (wf.sampleType == SampleType::Unsupported) {
+        LOGW("[audio] evt=capture_format_unsupported backend=wasapi tag=%u bits=%u channels=%u",
+            unsigned(mix->wFormatTag), unsigned(mix->wBitsPerSample), unsigned(mix->nChannels));
         CoTaskMemFree(mix);
         SetEvent(ready);
         return;
@@ -145,27 +213,18 @@ void AudioCapture::Impl::Run() {
     LOGI("[audio] evt=capture_open backend=wasapi source=default render loopback rate=%u ch=%u",
         format.sampleRate, format.channels);
 
-    const uint64_t frameUs = uint64_t(format.samplesPerFrame) * 1'000'000 / format.sampleRate;
-    uint64_t nextDueUs = NowUs() + frameUs;
+    frameUs = uint64_t(format.samplesPerFrame) * 1'000'000 / format.sampleRate;
+    lastPacketUs = NowUs();
+    nextPadUs = lastPacketUs + frameUs;
 
     while (!quit.load(std::memory_order_acquire)) {
-        UINT32 available = 0;
-        while (SUCCEEDED(capture->GetNextPacketSize(&available)) && available > 0) {
-            BYTE* data = nullptr;
-            UINT32 deviceFrames = 0;
-            DWORD flags = 0;
-            if (FAILED(capture->GetBuffer(&data, &deviceFrames, &flags, nullptr, nullptr))) break;
-            FeedInterleaved(data, deviceFrames, wf, (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0);
-            capture->ReleaseBuffer(deviceFrames);
-        }
+        if (DrainPackets(*capture.Get(), wf, EndpointMuted(volume.Get()))) lastPacketUs = NowUs();
 
         const uint64_t nowUs = NowUs();
-        if (nowUs >= nextDueUs) {
-            if (staged > 0 || frames.load(std::memory_order_relaxed) > 0) PadWithSilence();
-            nextDueUs = nowUs + frameUs;
-        } else {
+        if (DeviceWentQuiet(nowUs) && (staged > 0 || emittedAny))
+            PadWithSilence();
+        else
             Sleep(kPollMs);
-        }
     }
 
     client->Stop();
@@ -213,14 +272,6 @@ void AudioCapture::Stop() {
 
 bool AudioCapture::Running() const {
     return impl_ != nullptr;
-}
-
-uint64_t AudioCapture::framesCaptured() const {
-    return impl_ ? impl_->frames.load(std::memory_order_relaxed) : 0;
-}
-
-uint64_t AudioCapture::framesPaddedWithSilence() const {
-    return impl_ ? impl_->padded.load(std::memory_order_relaxed) : 0;
 }
 
 const char* AudioCapture::BackendName() {

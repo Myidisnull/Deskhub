@@ -1,6 +1,5 @@
 #pragma once
 #include "deskhub/protocol/Wire.h"
-#include "deskhub/session/LinkPulse.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -14,7 +13,7 @@
 namespace deskhub::ui {
 
 inline constexpr const char* kAppVersion = DESKHUB_VERSION;
-inline constexpr const char* kProjectUrl = "https://github.com/manhpham90vn/Deskhub";
+inline constexpr const char* kProjectUrl = "https://github.com/Bitfaring/Deskhub";
 inline constexpr const char* kProjectLinkLabel = "GitHub";
 inline constexpr const char* kAppTitle = "Deskhub - stream & remotely control a machine";
 inline constexpr const char* kHostIpIntro =
@@ -23,9 +22,7 @@ inline constexpr const char* kNoNetworkAddress = "(no network address found)";
 inline constexpr const char* kClientIpPrompt = "Host machine IP address:";
 inline constexpr const char* kPickerTitle = "What do you want to view?";
 inline constexpr const char* kPickerEachWindow = "Each one you pick opens its own window.";
-inline constexpr const char* kShareButton = "Share...  (pick the display to share)";
 inline constexpr const char* kSharingTitle = "Deskhub - sharing";
-inline constexpr const char* kSharingSourcesIntro = "Sources currently being shared:";
 inline constexpr const char* kSharingConnectHint =
     "Others connect by entering this machine's IP address.";
 inline constexpr const char* kNothingShared = "(nothing is being shared)";
@@ -40,20 +37,11 @@ inline constexpr const char* kConnectionEndedTitle = "Connection ended";
 inline constexpr const char* kDisconnected = "disconnected";
 inline constexpr const char* kSessionEnded = "Session ended";
 inline constexpr const char* kDisconnectButton = "Disconnect";
-inline constexpr const char* kLinkQualityGood = "Good";
-inline constexpr const char* kLinkQualityFair = "Fair";
-inline constexpr const char* kLinkQualityPoor = "Poor";
-inline constexpr const char* kLinkNoReading = "\xE2\x80\x94";
-
-inline const char* LinkQualityText(LinkQuality quality) {
-    switch (quality) {
-        case LinkQuality::Good: return kLinkQualityGood;
-        case LinkQuality::Fair: return kLinkQualityFair;
-        case LinkQuality::Poor: return kLinkQualityPoor;
-        case LinkQuality::Unknown: break;
-    }
-    return kLinkNoReading;
-}
+inline constexpr const char* kFullScreenButton = "Full screen (F11)";
+inline constexpr const char* kShowMyCursorButton = "Show my cursor (F9)";
+inline constexpr const char* kHideMyCursorButton = "Hide my cursor (F9)";
+inline constexpr const char* kMuteSoundButton = "Mute sound";
+inline constexpr const char* kUnmuteSoundButton = "Unmute sound";
 inline constexpr const char* kScreenRecordingRequired =
     "Screen Recording permission is required. Grant it in System Settings, then quit and "
     "reopen Deskhub.";
@@ -62,22 +50,16 @@ inline constexpr const char* kSidebarClient = "Client";
 inline constexpr const char* kSidebarSettings = "Settings";
 inline constexpr const char* kHostHeading = "Share this machine's screen";
 inline constexpr const char* kClientHeading = "Connect to another machine";
-inline constexpr const char* kSettingsHeading = "Share settings";
 inline constexpr const char* kSettingsHint = "These apply the next time you start sharing.";
 inline constexpr const char* kClientSettingsHeading = "Connection settings";
 inline constexpr const char* kClientSettingsHint =
-    "The device scan looks for sharing machines on this UDP port. Match it to the port in the "
-    "host's Share settings.";
-inline constexpr const char* kRecentDevicesHeading = "Recent devices";
-inline constexpr const char* kRecentDevicesHint = "Click a device to connect to it again.";
-inline constexpr const char* kRecentDevicesEmpty = "Devices you connect to will appear here.";
-inline constexpr const char* kStatusOnline = "Online";
-inline constexpr const char* kStatusOffline = "Offline";
-inline constexpr const char* kStatusChecking = "Checking...";
+    "This device shares its screen on the UDP port below. To reach a machine that shares on "
+    "another port, add that port after its address, separated by a colon.";
 inline constexpr const char* kNotSharing = "Not sharing.";
 inline constexpr const char* kStartingShare = "Starting share...";
 inline constexpr const char* kShareStateOn = "Sharing";
 inline constexpr const char* kShareStateOff = "Not sharing";
+inline constexpr const char* kReceivingFilesState = "Receiving files";
 inline constexpr const char* kStartSharing = "Start sharing";
 inline constexpr const char* kBroadcastMemoryLabel = "Broadcast memory";
 inline constexpr const char* kAllowControlLabel =
@@ -85,10 +67,58 @@ inline constexpr const char* kAllowControlLabel =
 inline constexpr const char* kRequestControlLabel =
     "Control the remote machine (untick to just watch)";
 inline constexpr const char* kViewOnlyNote = "View-only: viewers can watch but not control.";
-inline constexpr const char* kPickDisplaysHint = "Tick the displays to share, then press Share.";
+inline constexpr const char* kSecureDesktopMissingNote =
+    "When Windows asks \"Do you want to allow this app to make changes to your device?\" "
+    "or the screen is locked, viewers see a frozen picture and cannot click. Install "
+    "Deskhub with the setup file to fix this.";
+inline constexpr const char* kUnattendedLabel = "Allow access before anyone signs in";
+inline constexpr const char* kUnattendedHintWindows =
+    "Devices already on the allowed list can see the sign-in screen and type the password "
+    "right after Windows starts, and whenever Deskhub is not running. Needs the setup-file "
+    "install; Ctrl+Alt+Del cannot be sent.";
+inline constexpr const char* kUnattendedHintMac =
+    "Devices already on the allowed list can see the login window and type the password "
+    "while nobody is signed in: after a sign-out, and right after this Mac starts when "
+    "FileVault is off. Once someone signs in, only the app shares. macOS asks you once to "
+    "allow Deskhub to run in the background.";
+inline constexpr const char* kUnattendedHintLinux =
+    "Devices already on the allowed list can see the sign-in screen and type the password "
+    "right after this machine starts, and whenever Deskhub is not sharing. Needs the .deb or "
+    ".rpm install, and only an administrator may switch it.";
+inline constexpr const char* kUnattendedServiceMissingNote =
+    "The Deskhub background service is not installed beside this app. Reinstall Deskhub "
+    "from its setup file, disk image or package to allow access before sign-in.";
+inline constexpr const char* kUnattendedPushFailedNote =
+    "The Deskhub background service did not accept the settings for access before "
+    "sign-in. Check that it is running and try again.";
+inline constexpr const char* kUnattendedSyncFailedNote =
+    "The change is saved here, but the Deskhub background service did not take the new "
+    "copy for access before sign-in and keeps the previous one.";
+inline constexpr const char* kUnattendedNeedsAdminTerminal =
+    "Only administrators may talk to the DeskHub Secure Desktop service: run the terminal "
+    "as an administrator and try again.";
+inline constexpr const char* kUnattendedNeedsAdminGroup =
+    "Only administrators may switch access before sign-in: root, or a member of the sudo, "
+    "wheel or admin group.";
+inline constexpr const char* kUnattendedAppOnlyNote =
+    "The command line can switch access before anyone signs in on Windows and Linux. On "
+    "macOS tick it in the Deskhub app.";
+inline constexpr const char* kUnattendedApprovalNote =
+    "macOS is waiting for your approval: open System Settings \xE2\x86\x92 General "
+    "\xE2\x86\x92 Login Items & Extensions, allow Deskhub to run in the background, then "
+    "tick this again.";
+inline constexpr const char* kUnattendedHostPermissionsHint =
+    "The host that runs before sign-in is its own program, DeskhubDaemon, inside the "
+    "Deskhub app. It needs Screen Recording and Accessibility of its own: grant them to "
+    "DeskhubDaemon in System Settings. The state shown is what it found the last time it "
+    "ran.";
+inline constexpr const char* kUnattendedHostScreenLabel = "Screen Recording (before sign-in)";
+inline constexpr const char* kUnattendedHostInputLabel = "Accessibility (before sign-in)";
+inline constexpr const char* kUnattendedPermissionUnknown = "Not checked yet";
+inline constexpr const char* kUnattendedOpenLoginItems = "Open Login Items";
 inline constexpr const char* kPickSourcesHint =
-    "Tick what to share \xE2\x80\x94 displays, the terminal, or both \xE2\x80\x94 then press "
-    "Share.";
+    "Tick what to share \xE2\x80\x94 displays, the terminal, file transfer \xE2\x80\x94 then "
+    "press Share. Nothing is shared until you press it.";
 inline constexpr const char* kPortalConfirmNote =
     "The desktop confirms the screen capture in its own dialog the first time; that choice "
     "is remembered, so the dialog does not appear again.";
@@ -99,22 +129,15 @@ inline constexpr const char* kWaitingForDisplays =
     "\xE2\x80\xA6";
 inline constexpr const char* kCaptureUnavailableTitle = "Screen capture is not available";
 inline constexpr const char* kNoDisplayTicked = "Tick at least one display to share.";
-inline constexpr const char* kStopSelectedDisplay = "Stop selected display";
-inline constexpr const char* kDisconnectSelectedViewer = "Disconnect selected viewer";
 inline constexpr const char* kStopDisplayAction = "Stop";
 inline constexpr const char* kDisconnectViewerAction = "Disconnect";
-inline constexpr const char* kPasscodeLabel = "Pairing passcode (4 digits, optional)";
-inline constexpr const char* kPasscodeHint =
-    "A machine types this once, the first time it connects, and is remembered by its key "
-    "afterwards. Leave it empty and you will be asked here instead, each time a new machine "
-    "wants in.";
-inline constexpr const char* kClientPasscodePrompt = "Passcode (4 digits):";
-inline constexpr const char* kClientPasscodeHint =
-    "Read the 4-digit code off the host \xE2\x80\x94 or leave it empty to ask the person at "
-    "that machine to let you in.";
-inline constexpr const char* kDeviceNameLabel = "Your name";
+inline constexpr const char* kDeviceNameLabel = "Device name";
+inline constexpr const char* kDeviceNameHint =
+    "The one name this device goes by: hosts see it when you connect, devices that connect "
+    "here see it on this machine, and it labels the public keys you copy.";
 inline constexpr const char* kConnectButton = "Connect";
 inline constexpr const char* kCopyButton = "Copy";
+inline constexpr const char* kCopiedButton = "Copied";
 inline constexpr const char* kFpsLabel = "FPS";
 inline constexpr const char* kBitrateLabel = "Bitrate (Mbps)";
 inline constexpr const char* kQualityLabel = "Quality";
@@ -129,6 +152,7 @@ inline constexpr const char* kSettingsSectionConnection = "Connection";
 inline constexpr const char* kSettingsSectionSecurity = "Security";
 inline constexpr const char* kSettingsSectionSession = "Session";
 inline constexpr const char* kSettingsSectionLaunch = "Launch & background";
+inline constexpr const char* kSettingsGeneralArea = "General";
 inline constexpr const char* kAutostartLabel = "Start Deskhub when you log in";
 inline constexpr const char* kAutoShareLabel = "Start sharing when Deskhub opens";
 inline constexpr const char* kClipboardSyncLabel =
@@ -144,91 +168,192 @@ inline constexpr const char* kCloseToTrayLabel =
 inline constexpr const char* kTrayShowWindow = "Show Deskhub";
 inline constexpr const char* kTrayHideWindow = "Hide window";
 inline constexpr const char* kTrayQuit = "Quit Deskhub";
-inline constexpr const char* kLanDevicesHeading = "Machines sharing on this network";
-inline constexpr const char* kLanDevicesEmpty = "Looking for devices that are sharing\xE2\x80\xA6";
-inline constexpr const char* kLanDevicesHint = "Click a device to connect to it.";
-inline constexpr const char* kLanDevicesNoneSharing =
-    "A machine appears here only while it is sharing \xE2\x80\x94 start the share on it, then "
-    "check again.";
-inline constexpr const char* kScanRescanNote = "Checking again shortly.";
-inline constexpr const char* kRefreshNow = "Refresh now";
-inline constexpr const char* kAuthWrongPasscode =
-    "That passcode was not accepted \xE2\x80\x94 check the code on the machine you are "
-    "connecting to.";
+inline constexpr const char* kLanDevicesEmpty = "Saved devices appear here after a connection.";
 inline constexpr const char* kAuthNotPaired =
-    "That machine does not recognise this one. It may have been forgotten there.";
-inline constexpr const char* kAuthPairingDisabled =
-    "That machine is not letting new machines pair with it right now.";
-inline constexpr const char* kAuthRefused = "Somebody at that machine turned this one away.";
-inline constexpr const char* kAuthTimedOut = "Nobody at that machine answered in time.";
-inline constexpr const char* kAuthLocked =
-    "Too many wrong passcodes \xE2\x80\x94 that machine is not taking attempts right now. "
-    "Wait half a minute and try again.";
+    "That machine has not allowed this device yet. Connect again so its owner sees the "
+    "request under Connection requests and presses Approve, scan the QR code it shows, or "
+    "send it this device's public key (Devices > Copy public key) to paste under Devices "
+    "allowed to connect to this machine.";
+inline constexpr const char* kAuthNotPairedCliHint =
+    "From the command line: the host approves with `deskhub-cli access approve --fingerprint "
+    "SHA256:...`, or run `deskhub-cli key public` here and pipe that line into "
+    "`deskhub-cli access add --stdin` on the other machine.";
+inline constexpr const char* kAuthAwaitingApproval =
+    "The owner of that machine did not approve this device in time. Ask them to press "
+    "Approve under Connection requests on their Host page, then connect again.";
+inline constexpr const char* kAuthDeclined =
+    "The owner of that machine declined this device's request. Ask them to press Approve "
+    "the next time it appears under Connection requests; the device can ask again ten "
+    "minutes after it was declined.";
+inline constexpr const char* kAuthDeviceRemoved =
+    "The owner of that machine removed this device from Devices allowed to connect to this "
+    "machine, so the session ended. Ask them to allow it again, then connect again.";
+inline constexpr const char* kAuthRateLimited =
+    "That machine is pausing attempts from this device after several failed ones. Wait a "
+    "few seconds, then connect again.";
+inline constexpr const char* kAuthRefused =
+    "That machine refused this connection. Ask its owner to check that this device's public "
+    "key is still listed under Devices > Devices allowed to connect to this machine, then "
+    "connect again.";
+inline constexpr const char* kAuthTimedOut =
+    "The other machine did not finish signing in in time. Check that it is still sharing "
+    "and reachable, then connect again.";
+inline constexpr const char* kAuthVersionMismatch =
+    "That machine uses an incompatible authentication version. Update Deskhub on both machines.";
+inline constexpr const char* kAuthBadSignature =
+    "That machine could not verify this device's key. Connect again; if it keeps happening, "
+    "remove this device's key on that machine and add its current public key again.";
+inline constexpr const char* kAuthConfigError =
+    "A Deskhub key list cannot be read. On the machine that shows this, open Devices and "
+    "add the allowed clients or trusted hosts again - the damaged list is replaced on the "
+    "next change.";
+inline constexpr const char* kAuthUntrustedHost =
+    "This host is not trusted yet. Check its fingerprint and trust it, or add its host key "
+    "first.";
+inline constexpr const char* kAuthLocalKeyUnavailable =
+    "This device's key cannot be loaded. Check that Deskhub can read and write its data "
+    "folder, then try again.";
+inline constexpr const char* kInviteHostMismatch =
+    "The machine that answered is not the one that made this QR code. Show the code again "
+    "on the host and scan it once more.";
+inline constexpr const char* kInviteInvalid =
+    "That is not a Deskhub QR code or invite link.";
 
 inline const char* AuthRefusalText(AuthResultCode code) {
     switch (code) {
-        case AuthResultCode::WrongPasscode: return kAuthWrongPasscode;
-        case AuthResultCode::PairingDisabled: return kAuthPairingDisabled;
         case AuthResultCode::Refused: return kAuthRefused;
         case AuthResultCode::TimedOut: return kAuthTimedOut;
-        case AuthResultCode::Locked: return kAuthLocked;
+        case AuthResultCode::VersionMismatch: return kAuthVersionMismatch;
+        case AuthResultCode::BadSignature: return kAuthBadSignature;
+        case AuthResultCode::ConfigError: return kAuthConfigError;
+        case AuthResultCode::UntrustedHost: return kAuthUntrustedHost;
+        case AuthResultCode::LocalKeyUnavailable: return kAuthLocalKeyUnavailable;
+        case AuthResultCode::AwaitingApproval: return kAuthAwaitingApproval;
+        case AuthResultCode::RateLimited: return kAuthRateLimited;
         case AuthResultCode::Accepted: return "Connected.";
         case AuthResultCode::NotPaired: break;
     }
     return kAuthNotPaired;
 }
 
-inline constexpr const char* kPairingRequestTitle = "Let this machine in?";
-inline constexpr const char* kPairingAllow = "Allow";
-inline constexpr const char* kPairingDeny = "Deny";
+inline constexpr const char* kSidebarDevices = "Devices";
+inline constexpr const char* kPairedHeading =
+    "Devices allowed to connect to this machine";
+inline constexpr const char* kPairedHint =
+    "Only the devices listed here get in. A device joins the list when you approve its "
+    "connection request, when it scans this machine's QR code, or when you paste its public "
+    "key below.";
+inline constexpr const char* kPairedEmpty =
+    "No device can connect to this machine yet. Show the QR code while sharing, approve a "
+    "connection request, or paste a device's public key above and press Allow.";
+inline constexpr const char* kPairedForget =
+    "Remove";
+inline constexpr const char* kPairedForgetAll =
+    "Remove every client";
+inline constexpr const char* kPairedForgetAllPrompt =
+    "All client keys will lose access. You can add them again later. Continue?";
+inline constexpr const char* kPairedForgetNote =
+    "Removing a key disconnects that device at once.";
+inline constexpr const char* kThisMachineHeading = "This machine";
+inline constexpr const char* kThisMachineHint =
+    "Other machines know this one by this fingerprint, whether it hosts or connects. A device "
+    "connecting here for the first time is shown it; ask its user to compare before they "
+    "trust this machine. Copy public key gives the line another host's owner can paste to "
+    "allow this machine.";
+inline constexpr const char* kPairedColumnName =
+    "Client";
+inline constexpr const char* kPairedColumnKey = "Key";
+inline constexpr const char* kDevicesHeading = "Devices";
+inline constexpr const char* kSavedHostsHeading =
+    "Trusted hosts";
+inline constexpr const char* kSavedHostsHint =
+    "A host is added here when you confirm its fingerprint on the first connection or scan "
+    "its QR code. Trust follows the host's key, so it stays trusted when its address "
+    "changes; the address shown is the last one it answered at.";
+inline constexpr const char* kSavedHostsEmpty =
+    "(no trusted hosts yet)";
+inline constexpr const char* kHostNameLabel = "Name";
+inline constexpr const char* kHostAddressLabel = "Address";
+inline constexpr const char* kHostKeyLabel = "Host key";
+inline constexpr const char* kHostLastAddressLabel = "Last address";
+inline constexpr const char* kRemoveHostAction = "Remove";
+inline constexpr const char* kAllowClientPlaceholder = "ssh-ed25519 AAAA\xE2\x80\xA6 laptop";
+inline constexpr const char* kAllowClientAction = "Allow";
+inline constexpr const char* kAllowClientInvalid =
+    "That is not a supported Ed25519 or ECDSA P-256 public key, or it is already allowed.";
+inline constexpr const char* kCopyPublicKeyAction = "Copy public key";
+inline constexpr const char* kShowQrAction = "Show QR code";
+inline constexpr const char* kHideQrAction = "Hide QR code";
+inline constexpr const char* kScanQrAction = "Scan QR code";
+inline constexpr const char* kQrHint =
+    "Scan this with Deskhub on a phone or tablet, or paste the link into another Deskhub's "
+    "address field. It lets one device in and stops working after five minutes or when it "
+    "is hidden.";
+inline constexpr const char* kQrWindowTitle = "QR code";
+inline constexpr const char* kQrExpiredNote =
+    "This QR code has expired. Make a new one to let another device in.";
+inline constexpr const char* kNewQrAction = "Generate new QR code";
+inline constexpr const char* kQrUnavailable =
+    "Could not make a QR code: this machine has no identity key or no network address.";
+inline constexpr const char* kUnnamedClient = "(unnamed)";
+inline constexpr const char* kAccessRequestsHeading = "Connection requests";
+inline constexpr const char* kAccessRequestsEmpty =
+    "No device is waiting. A device that connects without being allowed appears here for "
+    "ten minutes.";
+inline constexpr const char* kAccessRequestNotificationTitle = "Connection request";
+inline constexpr const char* kApproveAction = "Approve";
+inline constexpr const char* kDenyAction = "Deny";
+inline constexpr const char* kCameraDenied =
+    "Deskhub cannot use the camera. Allow camera access in the system settings, or paste "
+    "the invite link into the address field instead.";
+inline constexpr const char* kTrustNewHostTitle = "New host";
+inline constexpr const char* kTrustNewHostAction = "Trust and connect";
+inline constexpr const char* kCancelAction = "Cancel";
 
-inline std::string PairingRequestBody(std::string_view name, std::string_view address,
-    std::string_view shortKey) {
-    std::string out(name.empty() ? std::string("A machine") : std::string(name));
-    out += " at ";
-    out += address;
-    out += " wants to connect to this one.\n\nIts key starts with ";
-    out += shortKey;
-    out +=
-        "\n\nAllowing it pairs the two machines: it will be recognised by that key from now "
-        "on and will not ask again. You can undo this on the Devices page.";
-    return out;
+inline std::string NewHostKeyCliHint(std::string_view fingerprint) {
+    return "Host key fingerprint: " + std::string(fingerprint) +
+           "\nCompare it with the fingerprint on that machine's Devices page, then rerun with "
+           "--accept-new-host-key.";
 }
 
-inline constexpr const char* kSidebarDevices = "Devices";
-inline constexpr const char* kPairedHeading = "Machines allowed to connect to this one";
-inline constexpr const char* kPairedHint =
-    "A machine gets on this list once, and after that it is recognised by its key \xE2\x80\x94 "
-    "no passcode is asked for again.";
-inline constexpr const char* kPairedEmpty = "(no machine has paired with this one yet)";
-inline constexpr const char* kPairedForget = "Forget";
-inline constexpr const char* kPairedForgetAll = "Forget every machine";
-inline constexpr const char* kPairedForgetAllPrompt =
-    "Every machine will have to pair again before it can connect. Continue?";
-inline constexpr const char* kPairedForgetNote =
-    "Changing the passcode does NOT turn these machines away \xE2\x80\x94 they no longer use it. "
-    "Forgetting them is what does.";
-inline constexpr const char* kAllowPairingLabel = "Let new machines pair with this one";
-inline constexpr const char* kAllowPairingHint =
-    "Turn this off once your own machines are paired: a passcode that leaks is then worth "
-    "nothing, and the machines already on the list keep working.";
-inline constexpr const char* kThisMachineHeading = "This machine's key";
-inline constexpr const char* kThisMachineHint =
-    "Read this out over the phone to whoever is connecting. It is the one thing a machine in "
-    "the middle cannot fake.";
-inline constexpr const char* kPairedColumnName = "Machine";
-inline constexpr const char* kPairedColumnKey = "Key";
-inline constexpr const char* kPairedColumnPaired = "Paired";
-inline constexpr const char* kPairedColumnLastSeen = "Last seen";
-inline constexpr const char* kDevicesHeading = "Devices";
-inline constexpr const char* kDeviceColumnWhere = "Where";
-inline constexpr const char* kDeviceOnThisNetwork = "On this network";
-inline constexpr const char* kDeviceRecent = "Recent";
-inline constexpr const char* kScanNoLocalNetwork =
-    "This machine has no network address to scan from.";
-inline constexpr const char* kConnectPromptTitle = "Connect to this device";
-inline constexpr const char* kPasscodeInvalid =
-    "The passcode must be exactly 4 digits (for example 0417).";
+inline std::string PreviousOwnerWarning(std::string_view address, std::string_view label,
+    std::string_view fingerprint) {
+    if (fingerprint.empty()) return {};
+    std::string owner = label.empty() ? std::string(fingerprint)
+                                      : std::string(label) + " (" + std::string(fingerprint) + ")";
+    return "Careful: " + std::string(address) + " used to belong to " + owner +
+           ", which stays in Trusted hosts. This is a different machine.";
+}
+
+inline std::string TrustNewHostPrompt(std::string_view address, std::string_view fingerprint,
+    std::string_view previousOwnerWarning = {}) {
+    std::string prompt = "This device has not connected to " + std::string(address) +
+                         " before. Its host key fingerprint is:\n\n" + std::string(fingerprint) +
+                         "\n\nCompare it with the fingerprint shown on that machine's Devices "
+                         "page. Trust it only if they match.";
+    if (!previousOwnerWarning.empty()) prompt += "\n\n" + std::string(previousOwnerWarning);
+    return prompt;
+}
+
+inline std::string AwaitingApprovalLine(std::string_view host) {
+    return "Waiting for the owner of " + std::string(host) +
+           " to approve this device\xE2\x80\xA6 They see it under Connection requests on their "
+           "Host page.";
+}
+
+inline std::string AccessRequestNotificationBody(std::string_view name, std::string_view address) {
+    const std::string who = name.empty() ? std::string(kUnnamedClient) : std::string(name);
+    return who + " (" + std::string(address) +
+           ") wants to connect to this machine. Approve or deny it on the Devices page.";
+}
+
+inline std::string AccessRequestCliLine(std::string_view name, std::string_view fingerprint,
+    std::string_view address) {
+    const std::string who = name.empty() ? std::string("An unnamed device") : std::string(name);
+    return who + " (" + std::string(fingerprint) + ", " + std::string(address) +
+           ") wants to connect. Approve with: deskhub-cli access approve --fingerprint " +
+           std::string(fingerprint);
+}
 
 inline constexpr const char* kTerminalSourceName = "Terminal";
 inline constexpr const char* kTerminalPickerLabel =
@@ -239,42 +364,20 @@ inline constexpr const char* kAttachShellAction = "Stop & attach";
 inline constexpr const char* kTerminalLocalWindowTitle = "Terminal \xE2\x80\x94 this machine";
 inline constexpr const char* kTerminalAttachedHere =
     "Attached to the shell on this machine.";
-inline constexpr const char* kTerminalHostHeading = "Share this machine's terminal";
-inline constexpr const char* kTerminalHostHint =
-    "Anyone who knows the passcode gets a shell on this machine, running as you.";
-inline constexpr const char* kTerminalShareButton = "Share terminal";
-inline constexpr const char* kTerminalStopSharing = "Stop sharing the terminal";
-inline constexpr const char* kTerminalSharingOff = "This machine is not sharing a terminal.";
-inline constexpr const char* kTerminalNetworkLabel = "Share the terminal on:";
-inline constexpr const char* kTerminalOpenSessionsHeading = "Shells open on this machine";
-inline constexpr const char* kTerminalNoSessions = "(nobody has a shell open)";
 inline constexpr const char* kShareNoQuicLibrary =
     "This build has no QUIC library, so it cannot share anything. Build one with "
     "scripts/build-quiche.sh, then build Deskhub again.";
 inline constexpr const char* kShareNoHostIdentity =
     "This machine could not create the key it identifies itself with, so it cannot share.";
-inline constexpr const char* kOpenChoiceGroup = "What to open on that machine";
 inline constexpr const char* kConnectedPickSession =
     "Connected \xE2\x80\x94 choose what to open.";
-inline constexpr const char* kConnectFirstHint =
-    "Connect first \xE2\x80\x94 each button lights up only with what that machine shares.";
 inline constexpr const char* kOpenDesktopLabel = "Remote desktop \xE2\x80\x94 view its screen";
 inline constexpr const char* kOpenShellLabel = "Terminal \xE2\x80\x94 open a shell";
-inline constexpr const char* kOpenNothingTicked =
-    "Tick the remote desktop, a terminal, or both before connecting.";
-inline constexpr const char* kOpenChoiceHint =
-    "This applies to the Connect button and to the devices listed below.";
 inline constexpr const char* kMobileHostNote =
     "A phone or tablet can only be watched: control and terminal do nothing on one.";
-inline constexpr const char* kHostHasNoTerminal =
-    "That machine is not sharing a terminal \xE2\x80\x94 a phone or tablet cannot.";
-inline constexpr const char* kTerminalClientHeading = "Open a terminal on another machine";
-inline constexpr const char* kTerminalClientHint =
-    "This is separate from viewing a screen \xE2\x80\x94 you can do either, or both.";
 inline constexpr const char* kTerminalConnecting = "Connecting\xE2\x80\xA6";
 inline constexpr const char* kTerminalConnected = "Connected.";
 inline constexpr const char* kTerminalClosed = "The shell has ended.";
-inline constexpr const char* kTerminalWrongPasscode = "That passcode was not accepted.";
 inline constexpr const char* kTerminalNotShared =
     "That machine is not sharing a terminal right now.";
 inline constexpr const char* kTerminalTooManySessions =
@@ -284,6 +387,18 @@ inline constexpr const char* kTerminalNoSuchSession =
 inline constexpr const char* kTerminalUnreachable = "Could not reach that machine.";
 inline constexpr const char* kTerminalReattaching = "Connection lost \xE2\x80\x94 reattaching\xE2\x80\xA6";
 inline constexpr const char* kTerminalReattached = "Reattached to the shell you had open.";
+inline constexpr const char* kTerminalPickSession =
+    "Pick a shell to reattach, or open a new one.";
+inline constexpr const char* kShellPickerTitle = "Shells this machine is keeping";
+inline constexpr const char* kShellPickerEmpty = "That machine is keeping no shells.";
+inline constexpr const char* kShellPickerResume = "Reattach";
+inline constexpr const char* kShellPickerNew = "New shell";
+inline constexpr const char* kShellPickerClose = "Close shell";
+inline constexpr const char* kShellPickerCloseAsk =
+    "Close that shell? Whatever it is running ends with it.";
+inline constexpr const char* kTerminalInUse = "(in use)";
+inline constexpr const char* kTerminalLocalElsewhere = "attached on that machine";
+inline constexpr const char* kTerminalUnnamedClient = "an unnamed machine";
 
 inline constexpr const char* kTransferConnecting = "Connecting\xE2\x80\xA6";
 inline constexpr const char* kTransferSending = "Sending\xE2\x80\xA6";
@@ -313,17 +428,15 @@ inline constexpr const char* kOpenFilesLabel =
     "File transfer \xE2\x80\x94 send files to it";
 inline constexpr const char* kFilesPickerLabel =
     "File transfer \xE2\x80\x94 files viewers send";
-inline constexpr const char* kTransferHeading = "Files viewers send";
 inline constexpr const char* kTransferSendHeading = "Send files to this machine";
 inline constexpr const char* kTransferNoneChosen = "No file chosen yet.";
 inline constexpr const char* kTransferSentHeading = "Sent from this window";
-inline constexpr const char* kTransferBusyNote =
-    "One batch at a time \xE2\x80\x94 wait for this one to finish.";
 inline constexpr const char* kTransferChooseButton = "Choose files\xE2\x80\xA6";
+inline constexpr const char* kOpenFolderAction = "Open folder";
 inline constexpr const char* kTransferCancelButton = "Stop sending";
-inline constexpr const char* kTransferAcceptLabel = "Take files viewers send";
+inline constexpr const char* kMobileTakesFilesNote =
+    "Always on: files viewers send are taken even when the screen is not shared.";
 inline constexpr const char* kTransferArrivedTitle = "Files received";
-inline constexpr const char* kTransferStopTakingButton = "Stop taking files";
 inline constexpr const char* kTransferFolderLabel = "Store them in";
 
 inline std::string TransferFolderNote(std::string_view folder) {
@@ -360,27 +473,11 @@ inline std::string TransferProgressLine(std::string_view name, uint16_t index, u
     return out;
 }
 
-inline constexpr const char* kTrustNewHostTitle = "Is this the right machine?";
-inline constexpr const char* kTrustNewHostBody =
-    "This is the first time this machine has been contacted. Check its fingerprint matches the "
-    "one it shows, then decide whether to trust it.";
-inline constexpr const char* kTrustChangedTitle = "This machine's key has changed";
-inline constexpr const char* kTrustChangedBody =
-    "The key does not match the one recorded the first time. Either the machine was reinstalled, "
-    "or something is sitting between you and it. Do not continue unless you know why it changed.";
-inline constexpr const char* kTrustFingerprintLabel = "Fingerprint:";
-inline constexpr const char* kTrustAccept = "Trust this machine";
-inline constexpr const char* kTrustReject = "Do not connect";
-inline constexpr const char* kTrustedHostsHeading = "Machines you have trusted";
-inline constexpr const char* kTrustedHostsEmpty = "(none yet)";
-inline constexpr const char* kTrustForget = "Forget";
-
 inline constexpr const char* kTerminalExtraKeysHint =
     "Ctrl and Alt latch: tap one, then a letter.";
 
 inline const char* TerminalRefusalText(TermReason reason) {
     switch (reason) {
-        case TermReason::WrongPasscode: return kTerminalWrongPasscode;
         case TermReason::TooManySessions: return kTerminalTooManySessions;
         case TermReason::NotShared: return kTerminalNotShared;
         case TermReason::NoSuchSession: return kTerminalNoSuchSession;
@@ -394,17 +491,6 @@ inline std::string TrimAscii(std::string_view s) {
     if (b == std::string_view::npos) return {};
     const size_t e = s.find_last_not_of(" \t\r\n");
     return std::string(s.substr(b, e - b + 1));
-}
-
-inline uint32_t ParsePositiveUint(std::string_view s, uint32_t fallback) {
-    if (s.empty()) return fallback;
-    uint64_t v = 0;
-    for (char c : s) {
-        if (c < '0' || c > '9') return fallback;
-        v = v * 10 + uint64_t(c - '0');
-        if (v > 0xFFFFFFFFull) return fallback;
-    }
-    return v > 0 ? uint32_t(v) : fallback;
 }
 
 inline std::string ShareClampWarning() {
@@ -469,22 +555,19 @@ inline std::string UdpPortLine() {
     return UdpPortLine(kDeskhubPort);
 }
 
+inline std::string QrExpiryLine(int64_t secondsLeft) {
+    const int64_t left = secondsLeft > 0 ? secondsLeft : 0;
+    const int64_t seconds = left % 60;
+    return "Expires in " + std::to_string(left / 60) + (seconds < 10 ? ":0" : ":") +
+           std::to_string(seconds);
+}
+
 inline std::string PortCell(uint16_t port) {
     return "port " + std::to_string(port);
 }
 
 inline std::string PingMs(uint32_t ms) {
     return std::to_string(ms) + " ms";
-}
-
-inline std::string LinkPingText(bool haveRtt, uint32_t rttUs) {
-    if (!haveRtt) return kLinkNoReading;
-    return PingMs((rttUs + 500) / 1000);
-}
-
-inline std::string SharingStatusLine(uint16_t port) {
-    return "Sharing on UDP port " + std::to_string(port) +
-           " - others can connect to this machine now.";
 }
 
 inline std::string ShareSummaryLine(bool screen, bool terminal, bool files, uint16_t port) {
@@ -504,56 +587,18 @@ inline std::string ShareSummaryLine(bool screen, bool terminal, uint16_t port) {
     return ShareSummaryLine(screen, terminal, false, port);
 }
 
-inline std::string PasscodeNote(std::string_view passcode) {
-    if (passcode.empty())
-        return "No passcode set \xE2\x80\x94 you will be asked here before a new machine is "
-               "let in.";
-    return "A machine pairing for the first time needs passcode " + std::string(passcode) +
-           " \xE2\x80\x94 or your approval here if it offers none.";
-}
-
 inline std::string CouldNotConnectTo(std::string_view address) {
     return "Could not connect to " + std::string(address) + ".";
 }
 
 inline std::string SourceQueryFailed(std::string_view address) {
     return "No reply from " + std::string(address) +
-           " - check that the other machine is sharing and that the passcode matches.";
+           " - check that the other machine is sharing and has authorized this device's key.";
 }
 
 inline std::string SourceQueryEmpty(std::string_view address) {
     return std::string(address) +
-           " replied without any sources - check the 4-digit passcode on the host, and that it "
-           "is still sharing.";
-}
-
-inline std::string ScanningStatus(size_t probed, size_t total, uint16_t port) {
-    return "Looking for hosts on " + UdpPortLine(port) + " - " + std::to_string(probed) + " of " +
-           std::to_string(total) + " addresses checked" + "\xE2\x80\xA6";
-}
-
-inline std::string ScanRecheckNote(uint32_t seconds) {
-    return "Checking again in " + std::to_string(seconds) + "s.";
-}
-
-inline std::string StatusRecheckNote(uint32_t seconds) {
-    return "Status and ping recheck every " + std::to_string(seconds) + "s.";
-}
-
-inline std::string ScanFinishedStatus(size_t found, size_t total) {
-    return std::to_string(found) + (found == 1 ? " device" : " devices") + " found after checking " +
-           std::to_string(total) + " addresses.";
-}
-
-inline std::string LanDevicesNote(size_t found, size_t total, uint32_t rescanSecs) {
-    if (total == 0) return kScanNoLocalNetwork;
-    const char* detail = found > 0 ? kLanDevicesHint : kLanDevicesNoneSharing;
-    return ScanFinishedStatus(found, total) + " " + detail + " " + ScanRecheckNote(rescanSecs);
-}
-
-inline std::string RecentDevicesNote(size_t deviceCount, uint32_t recheckSecs) {
-    if (deviceCount == 0) return kRecentDevicesEmpty;
-    return std::string(kRecentDevicesHint) + " " + StatusRecheckNote(recheckSecs);
+           " replied without any sources - it is not sharing a screen right now.";
 }
 
 inline uint16_t PortOrDefault(std::string_view typed, uint16_t fallback = kDeskhubPort) {

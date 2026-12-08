@@ -4,6 +4,7 @@
 #include "deskhub/session/host/SourcePipeline.h"
 #include "deskhub/session/host/ScreenHostSession.h"
 #include "deskhub/ui/Strings.h"
+#include "deskhub/ui/UiSettings.h"
 #include "deskhubp/audio/AudioCapture.h"
 #include "deskhubp/diag/Log.h"
 #include "deskhubp/net/NetInfo.h"
@@ -11,7 +12,6 @@
 #include "deskhubp/host/TerminalHost.h"
 #include "deskhubp/system/DeviceName.h"
 #include "deskhubp/system/HostIdentity.h"
-#include "deskhubp/system/PairedDevicesFile.h"
 #include "deskhubp/system/KeepAwake.h"
 #include "deskhubp/system/UiSettingsStore.h"
 
@@ -71,7 +71,7 @@ std::vector<HostSource*> HostEngine::AllSources() {
 
 void HostEngine::PublishStatus() {
     std::vector<deskhub::media::ShareSourceStatus> rows =
-        PublishSourceStatus(live_, beacon_, policy_.status);
+        PublishSourceStatus(live_, sourceList_, policy_.status);
     std::lock_guard<std::mutex> lk(statusMutex_);
     statusRows_ = std::move(rows);
 }
@@ -127,8 +127,7 @@ void HostEngine::AttachSession(HostSource& st) {
     const deskhub::ScreenHostCallbacks cb = MakeScreenHostCallbacks(st, std::move(hooks));
 
     st.session = std::make_unique<deskhub::ScreenHostSession>(cb, st.offer, &viewerBudget_);
-    st.session->SetConnectionAuthenticated(true);
-    st.session->SetClipboardEnabled(opt_.clipboardSync);
+    st.session->SetClipboardEnabled(clipboardSync());
     st.netReady.store(true, std::memory_order_release);
 }
 
@@ -147,6 +146,7 @@ bool HostEngine::Start(const std::vector<deskhub::media::ShareSource>& sources,
     Stop();
 
     opt_ = opt;
+    clipboardSync_.store(opt.clipboardSync, std::memory_order_release);
     policy_ = std::move(policy);
     quit_.store(false);
     nextSourceId_ = 0;
@@ -182,12 +182,14 @@ bool HostEngine::Start(const std::vector<deskhub::media::ShareSource>& sources,
 
     const std::string commonName =
         opt_.deviceName.empty() ? LocalDeviceName() : opt_.deviceName;
-    const HostIdentity identity = LoadOrCreateHostIdentity(commonName);
+    const HostIdentity identity = LoadOrCreateHostIdentity();
     if (!identity.Valid()) return Fail(std::string(deskhub::ui::kShareNoHostIdentity));
+    sourceList_.SetHostName(deskhub::ui::TruncateDeviceName(commonName));
 
     QuicSettings settings;
-    settings.certPemPath = identity.certPath;
+    settings.certPem = TransportCertificatePem(identity);
     settings.keyPemPath = identity.keyPath;
+    if (settings.certPem.empty()) return Fail(std::string(deskhub::ui::kShareNoHostIdentity));
     if (!sock_.Listen(settings, opt_.port, chosen.ip))
         return Fail(policy_.portError ? policy_.portError(sock_)
                                       : DefaultPortError(sock_, opt_.port));
@@ -196,22 +198,19 @@ bool HostEngine::Start(const std::vector<deskhub::media::ShareSource>& sources,
 
     HostAuthConfig auth;
     auth.identity = identity;
-    auth.SetPasscode(LoadOrCreateAuthSalt(), opt_.passcode);
-    auth.allowNewPairings = opt_.allowNewPairings;
     TransportAuthCallbacks authHooks;
     authHooks.onPaired = [this](const NetAddr&, const deskhub::Fingerprint&,
                              std::string_view name) {
         LOGI("[Host] %s is paired with this machine.", std::string(name).c_str());
         if (policy_.onPaired) policy_.onPaired();
     };
-    authHooks.onApprovalNeeded = [this](const NetAddr& peer, const deskhub::Fingerprint& fp,
-                                     std::string_view name) {
-        if (policy_.onApprovalNeeded)
-            policy_.onApprovalNeeded(peer.Pack(), deskhub::ShortFingerprint(fp),
-                std::string(name));
-    };
-    authHooks.onRefused = [](const NetAddr& peer, deskhub::AuthResultCode) {
-        LOGW("[Host] %s was refused.", peer.ToString().c_str());
+    authHooks.onRefused = [this](const NetAddr& peer, deskhub::AuthResultCode code) {
+        if (code != deskhub::AuthResultCode::AwaitingApproval) {
+            LOGW("[Host] %s was refused.", peer.ToString().c_str());
+            return;
+        }
+        LOGI("[Host] %s is waiting for approval.", peer.ToString().c_str());
+        if (policy_.onAccessRequested) policy_.onAccessRequested();
     };
     sock_.SetHostAuth(std::move(auth), std::move(authHooks));
     sock_.SetOnPeerGone([this](const NetAddr& peer) {
@@ -293,6 +292,21 @@ void HostEngine::RefuseFiles(const NetAddr& from, std::span<const uint8_t> messa
     sock_.SendRecordOn(from, kQuicFileStream, out);
 }
 
+void HostEngine::RefuseTerminal(const NetAddr& from, std::span<const uint8_t> message) {
+    const auto header = deskhub::ParseCommonHeader(message);
+    if (!header) return;
+    if (header->type != deskhub::MsgType::TermOpen && header->type != deskhub::MsgType::TermList)
+        return;
+
+    deskhub::TermOpenAck refusal;
+    refusal.reason = deskhub::TermReason::NotShared;
+
+    std::vector<uint8_t> out(deskhub::kMaxRecordSize);
+    out.resize(deskhub::BuildTermOpenAck(out, refusal));
+    if (out.empty()) return;
+    sock_.SendRecord(from, out);
+}
+
 void HostEngine::Stop() {
     if (pipes_.empty() && !recvThread_.joinable()) return;
 
@@ -330,12 +344,6 @@ void HostEngine::RequestKickViewer(uint8_t sourceId, uint64_t addrPacked) {
     pendingViewerKicks_.emplace_back(sourceId, addrPacked);
 }
 
-void HostEngine::AnswerPairingRequest(uint64_t addrPacked, bool allowed) {
-    if (!addrPacked) return;
-    std::lock_guard<std::mutex> lk(controlMutex_);
-    pendingPairAnswers_.emplace_back(addrPacked, allowed);
-}
-
 HostSource* HostEngine::FindLiveSource(uint8_t sourceId) {
     for (HostSource* st : live_)
         if (st->sourceId == sourceId) return st;
@@ -343,7 +351,7 @@ HostSource* HostEngine::FindLiveSource(uint8_t sourceId) {
 }
 
 void HostEngine::OfferLocalClipboard(std::string text) {
-    if (!opt_.clipboardSync || !running()) return;
+    if (!clipboardSync() || !running()) return;
     std::lock_guard<std::mutex> lk(clipMutex_);
     pendingLocalClip_ = std::move(text);
 }
@@ -356,7 +364,20 @@ std::optional<std::string> HostEngine::TakeRemoteClipboard() {
     return text;
 }
 
+void HostEngine::SetClipboardSync(bool on) {
+    if (clipboardSync_.exchange(on, std::memory_order_acq_rel) == on) return;
+    LOGI("[Host] evt=clipboard_sync on=%d", on ? 1 : 0);
+    if (on) return;
+    std::lock_guard<std::mutex> lk(clipMutex_);
+    pendingLocalClip_.reset();
+    remoteClips_.clear();
+}
+
 void HostEngine::DrainLocalClipboard() {
+    const bool enabled = clipboardSync();
+    for (HostSource* st : live_)
+        if (st->session) st->session->SetClipboardEnabled(enabled);
+
     std::optional<std::string> text;
     {
         std::lock_guard<std::mutex> lk(clipMutex_);
@@ -372,16 +393,11 @@ void HostEngine::DrainLocalClipboard() {
 void HostEngine::DrainControlRequests() {
     std::vector<uint8_t> stops;
     std::vector<std::pair<uint8_t, uint64_t>> kicks;
-    std::vector<std::pair<uint64_t, bool>> pairAnswers;
     {
         std::lock_guard<std::mutex> lk(controlMutex_);
         stops.swap(pendingSourceStops_);
         kicks.swap(pendingViewerKicks_);
-        pairAnswers.swap(pendingPairAnswers_);
     }
-
-    for (const auto& [addrPacked, allowed] : pairAnswers)
-        sock_.ApproveConnection(NetAddr::Unpack(addrPacked), allowed);
 
     if (stops.empty() && kicks.empty()) return;
 
@@ -433,13 +449,11 @@ void HostEngine::StartAudio() {
 }
 
 void HostEngine::RecvLoop() {
-    beacon_.SetPasscode(opt_.passcode);
-
     HostNetLoopHooks loop;
     loop.fallbackFps = opt_.fps;
     loop.stopped = [this] { return quit_.load(); };
     loop.onTick = [this] {
-        beacon_.SetCaps(deskhub::HostCaps{opt_.allowInput,
+        sourceList_.SetCaps(deskhub::HostCaps{opt_.allowInput,
             terminal() != nullptr && terminal()->Running(), audio_.running(),
             files() != nullptr && files()->Accepting()});
         DrainControlRequests();
@@ -455,7 +469,12 @@ void HostEngine::RecvLoop() {
         RefuseFiles(from, message);
     };
     loop.onTerminal = [this](const NetAddr& from, std::span<const uint8_t> message) {
-        if (TerminalHost* t = terminal()) t->HandleMessage(from, message);
+        TerminalHost* t = terminal();
+        if (t != nullptr && t->Running()) {
+            t->HandleMessage(from, message);
+            return;
+        }
+        RefuseTerminal(from, message);
     };
     loop.keepAlive = [this] {
         return opt_.terminal || opt_.files ||
@@ -469,7 +488,7 @@ void HostEngine::RecvLoop() {
     loop.source.inputSkipped = policy_.source.inputSkipped;
     loop.source.takeIdleFrames = policy_.source.takeIdleFrames;
 
-    RunHostNetLoop(sock_, beacon_, live_, loop);
+    RunHostNetLoop(sock_, sourceList_, live_, loop);
 }
 
 }

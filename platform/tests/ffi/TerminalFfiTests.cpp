@@ -8,7 +8,7 @@
 #include "deskhubp/system/AppDataFile.h"
 #include "deskhubp/system/Clock.h"
 #include "deskhubp/system/HostIdentity.h"
-#include "deskhubp/system/PairedDevicesFile.h"
+#include "deskhubp/system/AuthorizedKeysFile.h"
 #include "deskhubp/system/Pty.h"
 #include "deskhubp/system/TrustStoreFile.h"
 
@@ -35,21 +35,24 @@ struct FfiHostRig {
         Stop();
     }
 
-    bool Start(const deskhubp::HostIdentity& identity, const std::string& passcode) {
+    bool Start(const deskhubp::HostIdentity& identity) {
         sock.SetRecvTimeout(1);
         deskhubp::QuicSettings settings;
-        settings.certPemPath = identity.certPath;
+        settings.certPem = deskhubp::TransportCertificatePem(identity);
         settings.keyPemPath = identity.keyPath;
         if (!sock.Listen(settings, kFfiTestPort, "127.0.0.1")) return false;
 
         deskhubp::HostAuthConfig auth;
         auth.identity = identity;
-        auth.SetPasscode(deskhubp::LoadOrCreateAuthSalt(), passcode);
-        auth.allowNewPairings = true;
         sock.SetHostAuth(std::move(auth), deskhubp::TransportAuthCallbacks{});
         sock.SetOnPeerGone([this](const NetAddr& peer) { term.OnPeerGone(peer); });
 
-        if (!term.Start(sock, std::string(), deskhubp::TerminalHostCallbacks{})) return false;
+#ifdef _WIN32
+        const std::string shell;
+#else
+        const std::string shell = "/bin/sh";
+#endif
+        if (!term.Start(sock, shell, deskhubp::TerminalHostCallbacks{})) return false;
 
         pump = std::thread([this] {
             uint8_t buf[deskhub::kMaxRecordSize];
@@ -136,8 +139,8 @@ void PrintGrid(DHTermSession* session) {
 void TestNullHandlesAndBadAddressesAreHarmless() {
     std::printf("[termffi] a null handle or a bad address never turns into a crash...\n");
     DHTermCallbacks callbacks{};
-    Check(dh_term_open(nullptr, "", 80, 24, &callbacks) == nullptr, "no address opens nothing");
-    Check(dh_term_open("not-an-address", "", 80, 24, &callbacks) == nullptr,
+    Check(dh_term_open(nullptr, 80, 24, &callbacks) == nullptr, "no address opens nothing");
+    Check(dh_term_open("not-an-address", 80, 24, &callbacks) == nullptr,
         "an address that does not parse opens nothing");
 
     Check(dh_term_state(nullptr) == DHTermIdle, "a null session is idle, not undefined");
@@ -153,7 +156,6 @@ void TestNullHandlesAndBadAddressesAreHarmless() {
     Check(!dh_term_grid(nullptr, 0, nullptr, 0, &grid), "a null session draws no grid");
 
     dh_term_send_text(nullptr, "echo hi\n");
-    dh_term_paste(nullptr, "clip");
     dh_term_send_key(nullptr, DHTermKeyEnter, 0, false, false, false);
     dh_term_resize(nullptr, 80, 24);
     dh_term_accept_key(nullptr);
@@ -173,17 +175,16 @@ void RunTerminalFfiTests() {
         return;
     }
 
-    const std::string savedCert = deskhubp::ReadAppDataFile(deskhubp::kHostCertFileName);
     const std::string savedKey = deskhubp::ReadAppDataFile(deskhubp::kHostKeyFileName);
     const std::string savedTrust = deskhubp::ReadAppDataFile(deskhubp::kTrustStoreFileName);
-    const std::string savedPaired = deskhubp::ReadAppDataFile(deskhubp::kPairedDevicesFileName);
-    deskhubp::ForgetHostIdentity();
+    const std::string savedAuthorizedKeys = deskhubp::ReadAppDataFile(deskhubp::kAuthorizedKeysFileName);
+    ForgetHostIdentity();
     deskhubp::RemoveAppDataFile(deskhubp::kTrustStoreFileName);
-    deskhubp::ForgetAllPairedDevices();
+    RevokeAllClientKeys();
 
-    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity("deskhub-test");
+    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity();
     FfiHostRig rig;
-    if (!rig.Start(identity, kTestPasscode)) {
+    if (!rig.Start(identity)) {
         Check(false, "the host rig starts");
         return;
     }
@@ -203,7 +204,13 @@ void RunTerminalFfiTests() {
     callbacks.user = &seen;
 
     const std::string address = "127.0.0.1:" + std::to_string(kFfiTestPort);
-    DHTermSession* session = dh_term_open(address.c_str(), kTestPasscode, 80, 24, &callbacks);
+    const auto client = deskhubp::LoadOrCreateHostIdentity();
+    Check(client.Valid() && GrantClientKey(client),
+        "the viewer public key is authorized before opening the terminal");
+    Check(deskhubp::RememberTrustedHost(identity.fingerprint, "ffi-host", address,
+              NowUnixSeconds()),
+        "the host public key is pinned before opening the terminal");
+    DHTermSession* session = dh_term_open(address.c_str(), 80, 24, &callbacks);
     Check(session != nullptr, "the C ABI opens a shell session");
     if (session == nullptr) {
         rig.Stop();
@@ -211,17 +218,19 @@ void RunTerminalFfiTests() {
     }
 
     Check(WaitForMs([session] { return dh_term_state(session) == DHTermLive; }, 20000),
-        "and it reaches Live with the passcode proved, never sent");
+        "and it reaches Live with key authentication");
     Check(seen.lastState.load() == DHTermLive, "the state callback saw the same journey");
     Check(rig.term.SessionCount() == 1, "the host lists the shell");
 
     char fingerprint[64] = {};
     dh_term_fingerprint(session, fingerprint, sizeof(fingerprint));
     Check(std::string(fingerprint).rfind("SHA256:", 0) == 0,
-        "the host key is available for a warning dialog to show");
+        "the host key fingerprint is available to the client");
 
-    dh_term_send_text(session, "echo dh-ffi-ok\n");
-    Check(WaitForMs([session] { return GridHasWholeRow(session, "dh-ffi-ok"); }, 30000),
+    dh_term_send_text(session, "printf '\\ndh-ffi-ok\\n'\n");
+    const bool echoSeen = WaitForMs([session] { return GridHasWholeRow(session, "dh-ffi-ok"); }, 30000);
+    if (!echoSeen) PrintGrid(session);
+    Check(echoSeen,
         "typed text runs on the host and the grid comes back through the C ABI");
     Check(seen.redraws.load() > 0, "the redraw callback fired as the grid changed");
     SleepUs(400'000);
@@ -268,19 +277,48 @@ void RunTerminalFfiTests() {
               10000),
         "a resize through the C ABI reaches the host");
 
+    const std::vector<deskhub::TerminalRecord> held = rig.term.Sessions();
+    const uint32_t kept = held.empty() ? 0 : held[0].termId;
     dh_term_stop(session);
-    Check(WaitForMs([&rig] { return rig.term.SessionCount() == 0; }, 10000),
-        "closing the session ends the shell on the host");
+    Check(WaitForMs(
+              [&rig] {
+                  const std::vector<deskhub::TerminalRecord> left = rig.term.Sessions();
+                  return left.size() == 1 &&
+                         left[0].state == deskhub::TerminalState::Detached;
+              },
+              10000) &&
+              kept != 0,
+        "stopping the viewer leaves the shell on the host, detached rather than ended");
+
+    DHTermSession* picker =
+        dh_term_open_deferred(address.c_str(), 80, 24, &callbacks);
+    Check(picker != nullptr, "a second session opens without asking for a shell of its own");
+    if (picker != nullptr) {
+        Check(WaitForMs([picker] { return dh_term_sessions_known(picker); }, 20000),
+            "and is told what the host is keeping before it decides what to show");
+        Check(dh_term_session_count(picker) == 1, "which is the one shell left behind");
+        DHTermSessionInfo info{};
+        Check(dh_term_session_info(picker, 0, &info) && info.termId == kept &&
+                  info.state == int32_t(deskhub::TerminalState::Detached),
+            "with the id and state a picker needs to offer it");
+        Check(info.resumable && info.closable && info.line[0] != 0,
+            "and the row text and verbs the picker draws from core");
+        Check(!dh_term_session_info(picker, 1, &info), "and nothing past the end");
+
+        dh_term_close_session(picker, kept);
+        Check(WaitForMs([&rig] { return rig.term.SessionCount() == 0; }, 10000),
+            "closing that shell by id through the C ABI ends it on the host");
+        dh_term_stop(picker);
+    }
 
     rig.Stop();
-    if (!savedCert.empty()) deskhubp::WriteAppDataFile(deskhubp::kHostCertFileName, savedCert);
     if (!savedKey.empty()) deskhubp::WriteAppDataFile(deskhubp::kHostKeyFileName, savedKey);
     if (savedTrust.empty())
         deskhubp::RemoveAppDataFile(deskhubp::kTrustStoreFileName);
     else
         deskhubp::WriteAppDataFile(deskhubp::kTrustStoreFileName, savedTrust);
-    if (savedPaired.empty())
-        deskhubp::RemoveAppDataFile(deskhubp::kPairedDevicesFileName);
+    if (savedAuthorizedKeys.empty())
+        deskhubp::RemoveAppDataFile(deskhubp::kAuthorizedKeysFileName);
     else
-        deskhubp::WriteAppDataFile(deskhubp::kPairedDevicesFileName, savedPaired);
+        deskhubp::WriteAppDataFile(deskhubp::kAuthorizedKeysFileName, savedAuthorizedKeys);
 }

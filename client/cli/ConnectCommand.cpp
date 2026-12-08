@@ -4,13 +4,11 @@
 #include <vector>
 
 #include "Output.h"
-#include "Passcode.h"
 #include "ViewerRun.h"
 
 #include "deskhub/cli/Command.h"
 #include "deskhub/media/SourceLabel.h"
 #include "deskhub/ui/Strings.h"
-#include "deskhubp/client/HostProbe.h"
 #include "deskhubp/client/SourceQuery.h"
 #include "deskhubp/net/UdpSocket.h"
 #include "deskhubp/system/DeviceName.h"
@@ -27,29 +25,14 @@ ExitCode RunConnect(const Command& command) {
         return ExitCode::Usage;
     }
 
-    const Passcode passcode = ResolvePasscode(command);
-    if (!passcode.ok) {
-        PrintError(passcode.error);
-        return ExitCode::Usage;
-    }
-
     if (!deskhubp::QuicAvailable()) {
         PrintError(deskhub::ui::kShareNoQuicLibrary);
         return ExitCode::Unsupported;
     }
 
-    if (!deskhubp::ProbeHostRttMs(server, command.timeoutMs)) {
-        PrintError(deskhub::ui::SourceQueryFailed(command.address));
-        return ExitCode::Unreachable;
-    }
-
-    std::vector<deskhub::SourceInfo> offered;
-    deskhub::AuthResultCode code = deskhub::AuthResultCode::NotPaired;
-    deskhub::HostCaps caps{};
-    if (!QuerySources(server, offered, passcode.value, &code, &caps)) {
-        PrintError(deskhub::ui::AuthRefusalText(code));
-        return ExitCode::Refused;
-    }
+    SourceQueryReply reply;
+    if (!QuerySources(server, reply, QueryRequestOf(command))) return ReportQueryFailure(reply);
+    const std::vector<deskhub::SourceInfo>& offered = reply.sources;
     if (offered.empty()) {
         PrintError(deskhub::ui::SourceQueryEmpty(command.address));
         return ExitCode::NothingToShare;
@@ -74,14 +57,13 @@ ExitCode RunConnect(const Command& command) {
     ViewRequest request;
     request.server = server;
     request.hostLabel = command.address;
-    request.passcode = passcode.value;
     request.displayName =
         command.deviceName ? *command.deviceName : deskhubp::SessionDeviceName();
-    request.control = command.connect.control && caps.acceptsInput;
-    request.audio = command.connect.audio.value_or(settings.playAudio) && caps.audio;
+    request.control = command.connect.control && reply.caps.acceptsInput;
+    request.audio = command.connect.audio.value_or(settings.playAudio) && reply.caps.audio;
     for (size_t index : pick.indices) request.sources.push_back(offered[index]);
 
-    if (command.connect.control && !caps.acceptsInput && !command.quiet)
+    if (command.connect.control && !reply.caps.acceptsInput && !command.quiet)
         PrintError(deskhub::ui::kViewOnlyNote);
 
     return RunViewers(request);

@@ -46,7 +46,6 @@ object NativeHost {
         bitrateMbps: Int,
         maxDim: Int,
         port: Int,
-        passcode: String,
         transferDir: String,
     ): Boolean
 
@@ -88,15 +87,11 @@ object NativeHost {
 
     private external fun nativeSharingStatus(
         port: Int,
-        passcode: String,
         screen: Boolean,
+        files: Boolean,
     ): String
 
     private external fun nativeIdleStatus(port: Int): String
-
-    private external fun nativePasscode(): String
-
-    private external fun nativeSavePasscode(passcode: String)
 
     private external fun nativeShareDefaults(): IntArray
 
@@ -116,20 +111,6 @@ object NativeHost {
 
     fun setBindIp(ip: String) = nativeSetBindIp(ip)
 
-    private external fun nativeTakePairingRequests(): Array<PairingRequest>?
-
-    private external fun nativeAnswerPairing(
-        addrPacked: Long,
-        allow: Boolean,
-    )
-
-    fun takePairingRequests(): List<PairingRequest> = nativeTakePairingRequests()?.toList() ?: emptyList()
-
-    fun answerPairing(
-        addrPacked: Long,
-        allow: Boolean,
-    ) = nativeAnswerPairing(addrPacked, allow)
-
     data class HostRow(
         val viewer: Boolean,
         val sourceId: Int,
@@ -148,12 +129,6 @@ object NativeHost {
     data class LocalAddress(
         val ip: String,
         val name: String,
-    )
-
-    data class PairingRequest(
-        val addrPacked: Long,
-        val shortKey: String,
-        val body: String,
     )
 
     data class ShareDefaults(
@@ -203,7 +178,6 @@ object NativeHost {
                     request.bitrateMbps,
                     request.maxDim,
                     request.port,
-                    request.passcode,
                     transferDir,
                 )
             if (ok) shareState = ShareState.SHARING
@@ -236,15 +210,11 @@ object NativeHost {
 
     fun sharingStatus(
         port: Int,
-        passcode: String,
         screen: Boolean,
-    ): String = nativeSharingStatus(port, passcode, screen)
+        files: Boolean,
+    ): String = nativeSharingStatus(port, screen, files)
 
     fun idleStatus(port: Int): String = nativeIdleStatus(port)
-
-    fun passcode(): String = nativePasscode()
-
-    fun savePasscode(passcode: String) = nativeSavePasscode(passcode)
 
     fun shareDefaults(): ShareDefaults = nativeShareDefaults().let { ShareDefaults(it[0], it[1], it[2]) }
 

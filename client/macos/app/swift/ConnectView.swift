@@ -20,26 +20,25 @@ enum DeskhubPage: Int, CaseIterable, Identifiable {
 }
 
 struct MainMenuView: View {
-    private static let portSettle = Duration.milliseconds(600)
     private static let focusSettle = Duration.milliseconds(400)
+    private static let emptyAddressWarning =
+        "Enter the host machine's IP address first (e.g., 192.168.1.10)."
 
     @Bindable var connect: ConnectModel
     @Bindable var sharing: SharingModel
 
-    @State private var discovery = DiscoveryModel()
+    @State private var recent = RecentDevicesModel()
     @State private var page: DeskhubPage =
         StartPage.index().flatMap(DeskhubPage.init(rawValue:)) ?? .client
     @State private var shareAlert = ""
     @State private var accessibilityWarning = false
-    @State private var prompting: DeviceListRow?
-    @State private var promptPasscode = ""
-    @State private var promptPort = ""
+    @State private var addressMissing = false
+    @State private var clientStatusError = ""
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         HStack(spacing: 0) {
             MainMenuSidebar(page: $page)
-            Divider()
             ScrollView {
                 page(for: page).padding(16)
             }
@@ -54,30 +53,21 @@ struct MainMenuView: View {
         .task {
             sharing.refreshPermissions()
             sharing.loadAddresses()
-            discovery.start()
-            if sharing.autoShare, !sharing.didAutoShare, !sharing.isSharing, !sharing.isStarting {
-                sharing.didAutoShare = true
-                if StartPage.index() == nil {
-                    page = .host
-                }
-                await autoShare()
-            }
-            await sharing.startTenantsIfIdle()
-        }
-        .task(id: sharing.port) {
-            try? await Task.sleep(for: MainMenuView.portSettle)
-            guard !Task.isCancelled, sharing.port >= 1, sharing.port <= 65535 else { return }
-            discovery.usePort(UInt16(sharing.port))
-        }
-        .overlay {
-            if connect.isConnecting {
-                queryingOverlay
+            recent.refresh()
+            if sharing.autoShare, StartPage.index() == nil {
+                page = .host
             }
         }
+        .hostTrustAlert(connect) { beginConnect(to: $0) }
         .alert("Deskhub", isPresented: showingConnectError) {
             Button("OK", role: .cancel) { connect.connectError = "" }
         } message: {
             Text(connect.connectError)
+        }
+        .alert("Deskhub", isPresented: $addressMissing) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(MainMenuView.emptyAddressWarning)
         }
         .alert("Deskhub", isPresented: showingShareAlert) {
             if !sharing.hasScreenRecording {
@@ -86,15 +76,6 @@ struct MainMenuView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(shareAlert)
-        }
-        .sheet(item: $prompting) { row in
-            PasscodePromptSheet(
-                address: row.addr,
-                port: $promptPort,
-                passcode: $promptPasscode,
-                onCancel: { prompting = nil },
-                onConnect: { confirmPrompt(row) }
-            )
         }
         .alert("Deskhub", isPresented: $accessibilityWarning) {
             Button("Share anyway") { Task { await doShare() } }
@@ -106,7 +87,6 @@ struct MainMenuView: View {
                 + "them until Deskhub has Accessibility permission. The other "
                 + "machine will see this Mac but not control it.")
         }
-        .pairingPrompt(sharing.pairing)
     }
 
     @ViewBuilder
@@ -114,7 +94,11 @@ struct MainMenuView: View {
         switch page {
         case .host: HostPage(sharing: sharing) { Task { await share() } }
         case .client: clientPage
-        case .devices: DevicesPage()
+        case .devices:
+            DevicesPage(
+                trustedHostsRevision: connect.trustedHostsRevision,
+                onConnectHost: beginConnect(to:)
+            )
         case .settings: SettingsPage(sharing: sharing)
         }
     }
@@ -126,67 +110,63 @@ struct MainMenuView: View {
             addressForm
 
             Button(action: beginConnect) {
-                Text(DeskhubClient.string(DHStrConnectButton)).deskhubPrimaryLabel()
+                Text(DeskhubClient.string(DHStrConnectButton))
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .tint(DeskhubPalette.accent)
-            .disabled(connect.address.isEmpty || connect.isConnecting)
+            .buttonStyle(DeskhubPrimaryButtonStyle(fill: DeskhubPalette.accent))
+            .disabled(connect.isConnecting)
 
-            deskhubHeadingRow(DeskhubClient.string(DHStrDevicesHeading)) {
-                discovery.refreshStatus()
-                discovery.rescanNow()
-            }
-            DeviceTable(
-                rows: discovery.devices,
-                note: discovery.scanStatus,
-                enabled: !connect.isConnecting,
-                onPick: pick
-            )
+            statusRow
+
+            deskhubHeading(DeskhubClient.string(DHStrDevicesHeading))
+            DeviceTable(rows: recent.devices, onPick: pick)
+            deskhubHint(DeskhubClient.string(DHStrLanDevicesEmpty))
         }
     }
 
     private var addressForm: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 12) {
-                GridRow {
-                    Text(DeskhubClient.string(DHStrClientIpPrompt))
-                    TextField(
-                        DeskhubClient.string(DHStrClientIpPlaceholder), text: $connect.address
-                    )
+        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 12) {
+            GridRow {
+                Text(DeskhubClient.string(DHStrClientIpPrompt))
+                TextField(
+                    DeskhubClient.string(DHStrClientIpPlaceholder), text: $connect.address
+                )
+                .textFieldStyle(.roundedBorder)
+                .frame(width: DeskhubControlMetrics.addressFieldWidth)
+                .onSubmit(beginConnect)
+            }
+            GridRow {
+                Text(DeskhubClient.string(DHStrUdpPortLabel))
+                TextField("", text: $connect.port)
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 260)
+                    .frame(width: DeskhubControlMetrics.portFieldWidth)
                     .onSubmit(beginConnect)
-                    .disabled(connect.isConnecting)
-                }
-                GridRow {
-                    Text(DeskhubClient.string(DHStrUdpPortLabel))
-                    TextField("", text: $connect.port)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 80)
-                        .onSubmit(beginConnect)
-                        .disabled(connect.isConnecting)
-                }
-                GridRow {
-                    Text(DeskhubClient.string(DHStrClientPasscodePrompt))
-                    PasscodeField(
-                        passcode: $connect.passcode,
-                        width: 64,
-                        enabled: !connect.isConnecting,
-                        onSubmit: beginConnect
-                    )
-                    .help(DeskhubClient.string(DHStrClientPasscodeHint))
-                }
-                GridRow {
-                    Text(DeskhubClient.string(DHStrDeviceNameLabel))
-                    TextField("", text: $connect.deviceName)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 260)
-                        .onSubmit(beginConnect)
-                        .disabled(connect.isConnecting)
-                }
             }
         }
+    }
+
+    private var statusRow: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Text(clientStatusText)
+                .foregroundStyle(clientStatusIsError ? DeskhubPalette.offline : DeskhubPalette.muted)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if connect.isConnecting, connect.progressReported {
+                Button(DeskhubClient.string(DHStrCancelAction)) { connect.requestCancel() }
+                    .buttonStyle(.bordered)
+                    .disabled(connect.cancelRequested)
+            }
+        }
+    }
+
+    private var clientStatusText: String {
+        guard connect.isConnecting else { return clientStatusError }
+        return connect.waitingStatus.isEmpty
+            ? DeskhubClient.string(DHStrQueryingSources)
+            : connect.waitingStatus
+    }
+
+    private var clientStatusIsError: Bool {
+        !connect.isConnecting && !clientStatusError.isEmpty
     }
 
     private var showingShareAlert: Binding<Bool> {
@@ -199,27 +179,12 @@ struct MainMenuView: View {
             set: { if !$0 { connect.connectError = "" } }
         )
     }
-
-    private var queryingOverlay: some View {
-        ZStack {
-            Color.black.opacity(0.35).ignoresSafeArea()
-            VStack(spacing: 16) {
-                HStack(spacing: 12) {
-                    ProgressView().controlSize(.small)
-                    Text(DeskhubClient.string(DHStrQueryingSources))
-                }
-                Button("Cancel") { connect.forgetHost() }
-            }
-            .padding(24)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-        }
-    }
 }
 
 extension MainMenuView {
     private func share() async {
-        if sharing.isScreenSharing {
-            await sharing.stopScreenSharing()
+        if sharing.isSharing {
+            sharing.stopSharing()
             return
         }
         sharing.refreshPermissions()
@@ -233,15 +198,7 @@ extension MainMenuView {
             accessibilityWarning = true
             return
         }
-        if sharing.isSharing { sharing.stopSharing() }
         await doShare()
-    }
-
-    private func autoShare() async {
-        sharing.refreshPermissions()
-        guard sharing.hasScreenRecording else { return }
-        guard await sharing.waitForShareSources() else { return }
-        _ = await sharing.startSharing()
     }
 
     private func doShare() async {
@@ -256,34 +213,33 @@ extension MainMenuView {
     }
 
     private func pick(_ row: DeviceListRow) {
-        promptPasscode = DeskhubClient.isValidPasscode(row.passcode)
-            ? row.passcode : connect.passcode
-        promptPort = DeskhubClient.addressPortText(row.addr)
-        prompting = row
+        beginConnect(to: row.addr)
     }
 
-    private func confirmPrompt(_ row: DeviceListRow) {
-        prompting = nil
-        connect.address = DeskhubClient.addressHost(row.addr)
-        connect.port = promptPort
-        connect.passcode = promptPasscode
+    private func beginConnect(to address: String) {
+        connect.target(address)
         beginConnect()
     }
 
     private func beginConnect() {
-        guard !connect.address.isEmpty, !connect.isConnecting else { return }
-        guard connect.acceptAddress() != nil else { return }
-        connect.saveDeviceName()
+        let typed = connect.address.trimmingCharacters(in: .whitespacesAndNewlines)
+        if typed.isEmpty {
+            addressMissing = true
+            return
+        }
+        guard !connect.isConnecting else { return }
+        clientStatusError = ""
+        if DeskhubClient.isPairingInvite(typed), DeskhubClient.pairingInviteAddress(typed).isEmpty {
+            clientStatusError = DeskhubClient.string(DHStrInviteInvalid)
+            return
+        }
         Task {
             guard let found = await connect.connectAuth() else { return }
             let address = connect.acceptedAddress
-            let passcode = connect.acceptedPasscode
-            await discovery.remember(address: address, passcode: passcode)
+            await recent.reload()
             connect.forgetHost()
             openWindow(value: ConnectionRequest(
                 address: address,
-                passcode: passcode,
-                name: connect.deviceName,
                 sources: found.sources,
                 caps: found.caps,
                 control: sharing.clientControl
@@ -293,18 +249,17 @@ extension MainMenuView {
 }
 
 @MainActor
-func openViewers(_ picked: [Source], address: String, passcode: String, control: Bool,
+func openViewers(_ picked: [Source], address: String, control: Bool,
                  openWindow: OpenWindowAction)
 {
     if picked.isEmpty {
         openWindow(value: ViewerRequest(
-            address: address, passcode: passcode, sourceId: 0, name: "", control: control
+            address: address, sourceId: 0, name: "", control: control
         ))
     } else {
         for source in picked {
             openWindow(value: ViewerRequest(
-                address: address, passcode: passcode, sourceId: source.id, name: source.name,
-                control: control
+                address: address, sourceId: source.id, name: source.name, control: control
             ))
         }
     }

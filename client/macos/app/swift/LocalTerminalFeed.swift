@@ -21,11 +21,6 @@ final class LocalTerminalFeed: TerminalFeed {
         DeskhubClient.string(alive ? DHStrTerminalAttachedHere : DHStrTerminalClosed)
     }
 
-    var trustVerdict: Int32 { 0 }
-    var fingerprint: String { "" }
-
-    func answerTrust(_: Bool) {}
-
     func grid(
         scrollOffset: UInt32, into cells: UnsafeMutablePointer<DHTermCell>?, capacity: UInt32,
         info: inout DHTermGrid
@@ -35,14 +30,6 @@ final class LocalTerminalFeed: TerminalFeed {
 
     func sendKey(_ key: Int32, codepoint: UInt32, shift: Bool, alt: Bool, ctrl: Bool) {
         dh_share_local_send_key(termId, key, codepoint, shift, alt, ctrl)
-    }
-
-    func sendText(_ text: String) {
-        dh_share_local_send_text(termId, text)
-    }
-
-    func paste(_ text: String) {
-        sendText(text)
     }
 
     func resize(cols: UInt16, rows: UInt16) {

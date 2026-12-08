@@ -7,7 +7,6 @@
 
 #include <cstdio>
 #include <string>
-#include <vector>
 
 #include "deskhubp/diag/Log.h"
 #include "WinPaths.h"
@@ -16,8 +15,6 @@
 #pragma comment(lib, "oleaut32.lib")
 
 namespace {
-
-constexpr wchar_t kRuleName[] = L"Deskhub (host)";
 
 constexpr long kWantProfiles =
     NET_FW_PROFILE2_DOMAIN | NET_FW_PROFILE2_PRIVATE | NET_FW_PROFILE2_PUBLIC;
@@ -58,8 +55,8 @@ void ReleaseRules(INetFwRules* rules, INetFwPolicy2* policy) {
     if (policy) policy->Release();
 }
 
-int InspectOwnRule(INetFwRules* rules, const std::wstring& exe) {
-    BSTR name = SysAllocString(kRuleName);
+int InspectOwnRule(INetFwRules* rules, const wchar_t* ruleName, const std::wstring& exe) {
+    BSTR name = SysAllocString(ruleName);
     if (!name) return 0;
     INetFwRule* rule = nullptr;
     int state = 0;
@@ -80,54 +77,64 @@ int InspectOwnRule(INetFwRules* rules, const std::wstring& exe) {
     return state;
 }
 
-void RemoveOwnRule(INetFwRules* rules) {
-    if (BSTR name = SysAllocString(kRuleName)) {
+void RemoveOwnRule(INetFwRules* rules, const wchar_t* ruleName) {
+    if (BSTR name = SysAllocString(ruleName)) {
         rules->Remove(name);
         SysFreeString(name);
     }
 }
 
-void RemoveConflictingBlockRules(INetFwRules* rules, const std::wstring& exe) {
+bool IsEnabledInboundBlockFor(INetFwRule* rule, const std::wstring& exe) {
+    NET_FW_RULE_DIRECTION dir = NET_FW_RULE_DIR_OUT;
+    NET_FW_ACTION act = NET_FW_ACTION_ALLOW;
+    VARIANT_BOOL enabled = VARIANT_FALSE;
+    if (FAILED(rule->get_Direction(&dir)) || dir != NET_FW_RULE_DIR_IN) return false;
+    if (FAILED(rule->get_Action(&act)) || act != NET_FW_ACTION_BLOCK) return false;
+    if (FAILED(rule->get_Enabled(&enabled)) || enabled != VARIANT_TRUE) return false;
+    BSTR app = nullptr;
+    rule->get_ApplicationName(&app);
+    const bool match = PathEq(app, exe);
+    if (app) SysFreeString(app);
+    return match;
+}
+
+void DisableRule(INetFwRule* rule) {
+    BSTR name = nullptr;
+    rule->get_Name(&name);
+    const HRESULT hr = rule->put_Enabled(VARIANT_FALSE);
+    if (SUCCEEDED(hr))
+        LOGW("[Firewall] Disabled inbound block rule \"%ls\" that targeted Deskhub.",
+            name ? name : L"");
+    else
+        LOGE("[Firewall] Could not disable block rule \"%ls\": hr=0x%08lx", name ? name : L"",
+            (unsigned long)hr);
+    if (name) SysFreeString(name);
+}
+
+void DisableBlockRulesFor(INetFwRules* rules, const std::wstring& exe) {
     IUnknown* unk = nullptr;
     if (FAILED(rules->get__NewEnum(&unk)) || !unk) return;
     IEnumVARIANT* en = nullptr;
     if (SUCCEEDED(unk->QueryInterface(__uuidof(IEnumVARIANT), (void**)&en)) && en) {
-        std::vector<std::wstring> victims;
         VARIANT v;
         VariantInit(&v);
         ULONG got = 0;
         while (en->Next(1, &v, &got) == S_OK && got) {
-            if (v.vt == VT_DISPATCH && v.pdispVal) {
-                INetFwRule* r = nullptr;
-                if (SUCCEEDED(v.pdispVal->QueryInterface(__uuidof(INetFwRule), (void**)&r)) && r) {
-                    NET_FW_RULE_DIRECTION dir = NET_FW_RULE_DIR_IN;
-                    NET_FW_ACTION act = NET_FW_ACTION_ALLOW;
-                    BSTR app = nullptr, nm = nullptr;
-                    r->get_Direction(&dir);
-                    r->get_Action(&act);
-                    r->get_ApplicationName(&app);
-                    r->get_Name(&nm);
-                    if (dir == NET_FW_RULE_DIR_IN && act == NET_FW_ACTION_BLOCK &&
-                        PathEq(app, exe) && nm)
-                        victims.emplace_back(nm);
-                    if (app) SysFreeString(app);
-                    if (nm) SysFreeString(nm);
-                    r->Release();
-                }
+            INetFwRule* rule = nullptr;
+            if (v.vt == VT_DISPATCH && v.pdispVal &&
+                SUCCEEDED(v.pdispVal->QueryInterface(__uuidof(INetFwRule), (void**)&rule)) &&
+                rule) {
+                if (IsEnabledInboundBlockFor(rule, exe)) DisableRule(rule);
+                rule->Release();
             }
             VariantClear(&v);
         }
         en->Release();
-        for (const auto& n : victims)
-            if (BSTR b = SysAllocString(n.c_str())) {
-                rules->Remove(b);
-                SysFreeString(b);
-            }
     }
     unk->Release();
 }
 
-bool AddOwnRule(INetFwRules* rules, const std::wstring& exe) {
+bool AddOwnRule(INetFwRules* rules, const wchar_t* ruleName, const std::wstring& exe) {
     INetFwRule* rule = nullptr;
     if (FAILED(CoCreateInstance(__uuidof(NetFwRule), nullptr, CLSCTX_INPROC_SERVER,
             __uuidof(INetFwRule), (void**)&rule)) ||
@@ -135,7 +142,7 @@ bool AddOwnRule(INetFwRules* rules, const std::wstring& exe) {
         return false;
 
     bool ok = false;
-    BSTR name = SysAllocString(kRuleName);
+    BSTR name = SysAllocString(ruleName);
     BSTR desc = SysAllocString(L"Allow incoming connections for Deskhub host.");
     BSTR app = SysAllocString(exe.c_str());
     if (name && app) {
@@ -161,21 +168,7 @@ bool AddOwnRule(INetFwRules* rules, const std::wstring& exe) {
 
 }
 
-bool HostFirewallRulePresent() {
-    const std::wstring exe = SelfExePath();
-    if (exe.empty()) return false;
-    ComScope com;
-    if (!com.ok()) return false;
-    INetFwPolicy2* policy = nullptr;
-    INetFwRules* rules = OpenRules(&policy);
-    if (!rules) return false;
-    const int state = InspectOwnRule(rules, exe);
-    ReleaseRules(rules, policy);
-    return state == 2;
-}
-
-bool EnsureHostFirewallRule() {
-    const std::wstring exe = SelfExePath();
+bool EnsureFirewallRule(const wchar_t* ruleName, const std::wstring& exe) {
     if (exe.empty()) return false;
 
     ComScope com;
@@ -190,16 +183,21 @@ bool EnsureHostFirewallRule() {
         return false;
     }
 
-    if (InspectOwnRule(rules, exe) == 2) {
+    DisableBlockRulesFor(rules, exe);
+
+    if (InspectOwnRule(rules, ruleName, exe) == 2) {
         ReleaseRules(rules, policy);
         return true;
     }
 
-    RemoveOwnRule(rules);
-    RemoveConflictingBlockRules(rules, exe);
-    AddOwnRule(rules, exe);
+    RemoveOwnRule(rules, ruleName);
+    AddOwnRule(rules, ruleName, exe);
 
-    const bool ok = InspectOwnRule(rules, exe) == 2;
+    const bool ok = InspectOwnRule(rules, ruleName, exe) == 2;
     ReleaseRules(rules, policy);
     return ok;
+}
+
+bool EnsureHostFirewallRule() {
+    return EnsureFirewallRule(kHostFirewallRuleName, SelfExePath());
 }

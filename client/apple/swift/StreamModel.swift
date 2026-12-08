@@ -5,7 +5,6 @@ import Observation
 @MainActor @Observable
 final class StreamModel {
     let address: String
-    let passcode: String
     let control: Bool
     private(set) var sourceId: UInt8
     private(set) var sourceName: String
@@ -13,28 +12,24 @@ final class StreamModel {
     var phase: Phase = .connecting
     var statusLine = ""
     var endReason = ""
-    var linkHealth = DHLinkHealth()
     var videoWidth: UInt32 = 0
     var videoHeight: UInt32 = 0
     var failedToStart = false
 
-    var mouseLocked = false
-
-    var askingTrust = false
-    var trustChanged = false
-    var trustFingerprint = ""
+    var cursorHidden = true
+    let playsSound = dh_play_audio()
+    var soundMuted = false {
+        didSet { session?.setAudioMuted(soundMuted) }
+    }
 
     private var session: ScreenSession?
     private var layer: AVSampleBufferDisplayLayer?
-    private var healthTimer: Timer?
+    private var phaseTimer: Timer?
 
     var reattaching: Bool { phase == .reattaching }
 
-    init(address: String, passcode: String, sourceId: UInt8, sourceName: String,
-         control: Bool = true)
-    {
+    init(address: String, sourceId: UInt8, sourceName: String, control: Bool = true) {
         self.address = address
-        self.passcode = passcode
         self.control = control
         self.sourceId = sourceId
         self.sourceName = sourceName
@@ -43,10 +38,9 @@ final class StreamModel {
     func start() async {
         let addr = address
         let sid = sourceId
-        let code = passcode
         let handlers = makeHandlers()
         let opened = await Task.detached {
-            ScreenSession.start(address: addr, sourceId: sid, passcode: code, handlers: handlers)
+            ScreenSession.start(address: addr, sourceId: sid, handlers: handlers)
         }.value
         guard let opened else {
             failedToStart = true
@@ -57,13 +51,14 @@ final class StreamModel {
         failedToStart = false
         session = opened
         opened.setLayer(layer)
+        opened.setAudioMuted(soundMuted)
         refresh()
-        startHealthPolling()
+        startPhasePolling()
     }
 
     func switchSource(to newSourceId: UInt8, name: String) async {
         guard newSourceId != sourceId else { return }
-        stopHealthPolling()
+        stopPhasePolling()
         session?.stop()
         session = nil
         sourceId = newSourceId
@@ -72,19 +67,16 @@ final class StreamModel {
         statusLine = ""
         videoWidth = 0
         videoHeight = 0
-        linkHealth = DHLinkHealth()
         phase = .connecting
         await start()
     }
 
     func disconnect() {
-        stopHealthPolling()
-        mouseLocked = false
+        stopPhasePolling()
         session?.stop()
         session = nil
         phase = .idle
         statusLine = ""
-        linkHealth = DHLinkHealth()
     }
 
     func setLayer(_ newLayer: AVSampleBufferDisplayLayer?) {
@@ -116,11 +108,6 @@ final class StreamModel {
         session?.mouseMove(nx: nx, ny: ny)
     }
 
-    func mouseMoveRel(dx: Int32, dy: Int32) {
-        guard control else { return }
-        session?.mouseMoveRel(dx: dx, dy: dy)
-    }
-
     func mouseButton(_ button: MouseButton, down: Bool) {
         guard control else { return }
         session?.mouseButton(button, down: down)
@@ -129,15 +116,6 @@ final class StreamModel {
     func mouseWheelNotches(_ notches: Int32) {
         guard control else { return }
         session?.mouseWheelNotches(notches)
-    }
-
-    func answerTrust(_ accept: Bool) {
-        askingTrust = false
-        if accept {
-            session?.acceptKey()
-        } else {
-            session?.rejectKey()
-        }
     }
 
     func offerClipboard(_ text: String) {
@@ -162,34 +140,32 @@ final class StreamModel {
         videoHeight = state.videoHeight
         if phase == .ended {
             endReason = state.endReason
-            mouseLocked = false
         }
     }
 
-    private func startHealthPolling() {
-        healthTimer?.invalidate()
-        healthTimer = Timer.scheduledTimer(
+    private func startPhasePolling() {
+        phaseTimer?.invalidate()
+        phaseTimer = Timer.scheduledTimer(
             withTimeInterval: 1, repeats: true
         ) { [weak self] _ in
-            Task { @MainActor in self?.pollHealth() }
+            Task { @MainActor in self?.pollPhase() }
         }
     }
 
-    private func stopHealthPolling() {
-        healthTimer?.invalidate()
-        healthTimer = nil
+    private func stopPhasePolling() {
+        phaseTimer?.invalidate()
+        phaseTimer = nil
     }
 
-    private func pollHealth() {
+    private func pollPhase() {
         guard let session, phase != .ended else {
-            stopHealthPolling()
+            stopPhasePolling()
             return
         }
         let livePhase = session.phase()
         if livePhase != .ended, livePhase != phase {
             phase = livePhase
         }
-        linkHealth = session.linkHealth()
     }
 
     private func makeHandlers() -> ScreenSessionHandlers {
@@ -212,20 +188,12 @@ final class StreamModel {
             onClosed: { [weak self] reason in
                 Task { @MainActor in
                     guard let self else { return }
-                    self.stopHealthPolling()
+                    self.stopPhasePolling()
                     self.phase = .ended
                     self.endReason = reason
-                    self.mouseLocked = false
                 }
             },
-            onTrustAsked: { [weak self] verdict, fingerprint in
-                Task { @MainActor in
-                    guard let self else { return }
-                    self.trustChanged = verdict == 2
-                    self.trustFingerprint = fingerprint
-                    self.askingTrust = true
-                }
-            }
+            onTrustAsked: { _, _ in }
         )
     }
 }

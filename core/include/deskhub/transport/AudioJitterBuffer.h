@@ -9,7 +9,6 @@
 namespace deskhub {
 
 inline constexpr uint32_t kAudioFrameMs = 20;
-inline constexpr uint64_t kAudioFrameUs = kAudioFrameMs * 1000ull;
 inline constexpr uint32_t kDefaultAudioDelayMs = 60;
 
 class AudioJitterBuffer {
@@ -19,12 +18,14 @@ public:
         uint64_t timestampUs = 0;
         bool concealed = false;
         std::vector<uint8_t> payload;
+        std::vector<uint8_t> recovery;
     };
 
     struct Stats {
         uint64_t framesReceived = 0;
         uint64_t framesPlayed = 0;
         uint64_t framesConcealed = 0;
+        uint64_t framesRecoverable = 0;
         uint64_t framesLate = 0;
         uint64_t framesDuplicate = 0;
         uint64_t framesDropped = 0;
@@ -46,10 +47,6 @@ public:
 
     size_t buffered() const {
         return held_.size();
-    }
-
-    bool playing() const {
-        return playing_;
     }
 
     const Stats& stats() const {

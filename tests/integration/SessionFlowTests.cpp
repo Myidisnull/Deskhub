@@ -5,15 +5,17 @@
 #include "support/TestSupport.h"
 
 #include "deskhub/input/VirtualKeys.h"
-#include "deskhubp/client/HostProbe.h"
 #include "deskhubp/client/SourceQuery.h"
 #include "deskhubp/net/UdpSocket.h"
 #include "deskhubp/client/ScreenViewer.h"
+#include "deskhubp/client/TerminalViewer.h"
+#include "deskhub/ui/Strings.h"
 #include "deskhubp/system/HostIdentity.h"
-#include "deskhubp/system/PairedDevicesFile.h"
+#include "deskhubp/system/AuthorizedKeysFile.h"
 #include "deskhubp/system/TrustStoreFile.h"
 
 #include <cstdio>
+#include <ctime>
 #include <string>
 #include <vector>
 
@@ -38,9 +40,7 @@ deskhubp::ScreenViewerConfig ViewerConfig(uint16_t port, uint8_t sourceId) {
     cfg.sourceId = sourceId;
     cfg.screenW = 1920;
     cfg.screenH = 1080;
-    cfg.desiredFps = 30;
     cfg.alwaysFocused = true;
-    cfg.passcode = kTestPasscode;
     return cfg;
 }
 
@@ -54,7 +54,7 @@ bool StartViewer(Viewer& viewer, deskhubp::ScreenViewerConfig cfg) {
 void ResetObservations() {
     fake::Host().Reset();
     fake::Decoded().Reset();
-    deskhubp::ForgetAllPairedDevices();
+    RevokeAllClientKeys();
 }
 
 bool Streaming(Viewer& v) {
@@ -109,6 +109,48 @@ void TestAViewerConnectsAndSeesTheFramesTheHostEncoded() {
         previous = index;
         first = false;
     }
+
+    viewer.Stop();
+    host.Stop();
+}
+
+void TestAViewerBackFromTheBackgroundGetsAKeyframe() {
+    std::printf("[e2e] a viewer that hands its surface back asks the host for a keyframe...\n");
+    ResetObservations();
+    const uint16_t port = NextTestPort();
+
+    fake::SharingHost host;
+    if (!host.Start({fake::Source("Display 1", 1280, 720, 1)}, port)) {
+        Check(false, "the host could not start");
+        std::printf("  host error: %s\n", host.LastError().c_str());
+        return;
+    }
+
+    Viewer viewer;
+    viewer.SetSurface(kDummySurface);
+    Check(StartViewer(viewer, ViewerConfig(port, 0)), "the viewer opened its socket");
+    Check(WaitFor([&] { return Streaming(viewer); }, kConnectTimeoutMs),
+        "the session reached Streaming");
+    Check(WaitFor([&] { return fake::Decoded().frameCount() >= 3; }, kStreamTimeoutMs),
+        "and video is flowing");
+
+    const uint32_t keyframesBefore = fake::Host().keyframesEncoded.load();
+    const int initsBefore = fake::Decoded().inits.load();
+
+    viewer.SetSurface(nullptr);
+    viewer.SetSurface(kDummySurface);
+
+    Check(WaitFor([&] { return fake::Decoded().inits.load() > initsBefore; }, kStreamTimeoutMs),
+        "the decoder is rebuilt against the surface that came back");
+    Check(WaitFor([&] { return fake::Host().keyframesEncoded.load() > keyframesBefore; },
+              kStreamTimeoutMs),
+        "and the host is asked for a keyframe, because a decoder that has just been opened "
+        "holds no reference frame and shows nothing until one arrives");
+
+    const size_t framesBefore = fake::Decoded().frameCount();
+    Check(WaitFor([&] { return fake::Decoded().frameCount() > framesBefore + 2; },
+              kStreamTimeoutMs),
+        "and the picture keeps coming");
 
     viewer.Stop();
     host.Stop();
@@ -352,8 +394,10 @@ void TestSourceDiscoveryBeforeAnySession() {
         return;
     }
 
-    std::vector<deskhub::SourceInfo> sources;
-    Check(QuerySources(HostAddr(port), sources, kTestPasscode), "LIST_SOURCES was answered");
+    SourceQueryReply reply;
+    Check(QuerySources(HostAddr(port), reply), "LIST_SOURCES was answered");
+    Check(!reply.hostName.empty(), "the answer names the host, so the recent list can show it");
+    const std::vector<deskhub::SourceInfo>& sources = reply.sources;
     Check(sources.size() == 2, "both shared sources come back");
     if (sources.size() == 2) {
         Check(sources[0].name == "Display 1" && sources[1].name == "Display 2",
@@ -373,37 +417,70 @@ void TestAViewerLearnsWhatTheHostCannotDo() {
     const uint16_t port = NextTestPort();
 
     fake::SharingHost host;
-    if (!host.Start({fake::Source("Pixel", 1080, 2400, 1)}, port, 30, 1920, kTestPasscode,
-            false)) {
+    if (!host.Start({fake::Source("Pixel", 1080, 2400, 1)}, port, 30, 1920, false)) {
         Check(false, "the host could not start");
         return;
     }
 
-    std::vector<deskhub::SourceInfo> sources;
-    deskhub::HostCaps caps{};
-    Check(QuerySources(HostAddr(port), sources, kTestPasscode, nullptr, &caps),
-        "the phone answers the query");
-    Check(!caps.acceptsInput,
+    SourceQueryReply phone;
+    Check(QuerySources(HostAddr(port), phone), "the phone answers the query");
+    Check(!phone.caps.acceptsInput,
         "a host that injects no input says so, so the control tick can be called out");
-    Check(!caps.terminal,
+    Check(!phone.caps.terminal,
         "and it offers no shell, so no terminal window is opened against it");
 
     host.Stop();
 
     const uint16_t deskPort = NextTestPort();
     fake::SharingHost desktop;
-    if (!desktop.Start({fake::Source("Display 1", 1280, 720, 1)}, deskPort, 30, 1920,
-            kTestPasscode, true)) {
+    if (!desktop.Start({fake::Source("Display 1", 1280, 720, 1)}, deskPort, 30, 1920, true)) {
         Check(false, "the desktop host could not start");
         return;
     }
-    sources.clear();
-    caps = deskhub::HostCaps{};
-    Check(QuerySources(HostAddr(deskPort), sources, kTestPasscode, nullptr, &caps),
-        "a desktop answers the same query");
-    Check(caps.acceptsInput, "and a host that does take input is not mistaken for a phone");
+    SourceQueryReply desk;
+    Check(QuerySources(HostAddr(deskPort), desk), "a desktop answers the same query");
+    Check(desk.caps.acceptsInput, "and a host that does take input is not mistaken for a phone");
 
     desktop.Stop();
+}
+
+deskhubp::TerminalViewerState ShellOutcomeAgainst(uint16_t port, bool deferOpen) {
+    deskhubp::TerminalViewerConfig cfg;
+    cfg.host = HostAddr(port);
+    cfg.hostLabel = "no-terminal-host";
+    cfg.clientName = "shell-probe";
+    cfg.deferOpen = deferOpen;
+    deskhubp::TerminalViewer viewer;
+    deskhubp::TerminalViewerCallbacks hooks;
+    hooks.onTrustAsked = [&viewer](deskhub::TrustVerdict, std::string_view) {
+        viewer.AcceptFingerprint();
+    };
+    if (!viewer.Start(cfg, std::move(hooks))) return deskhubp::TerminalViewerState::Failed;
+    WaitFor([&viewer] { return viewer.State() == deskhubp::TerminalViewerState::Refused; },
+        kConnectTimeoutMs);
+    const deskhubp::TerminalViewerState state = viewer.State();
+    const bool explained =
+        viewer.Message() == deskhub::ui::TerminalRefusalText(deskhub::TermReason::NotShared);
+    viewer.Stop();
+    return explained ? state : deskhubp::TerminalViewerState::Failed;
+}
+
+void TestAShellAgainstAHostWithoutATerminalIsRefused() {
+    std::printf("[e2e] a host that shares no terminal refuses a shell instead of ignoring it...\n");
+    ResetObservations();
+    const uint16_t port = NextTestPort();
+
+    fake::SharingHost host;
+    if (!host.Start({fake::Source("Display 1", 1280, 720, 1)}, port)) {
+        Check(false, "the host could not start");
+        return;
+    }
+    Check(ShellOutcomeAgainst(port, false) == deskhubp::TerminalViewerState::Refused,
+        "opening a shell is refused with the not-shared explanation");
+    Check(ShellOutcomeAgainst(port, true) == deskhubp::TerminalViewerState::Refused,
+        "and so is asking which shells the host keeps");
+
+    host.Stop();
 }
 
 void TestTwoViewersShareOneSourceAndOneEncoder() {
@@ -517,129 +594,28 @@ void TestTheHostSurvivesAViewerThatVanishes() {
     Check(!host.running(), "and the host shuts down cleanly");
 }
 
-void TestPasscodeGatesTheStream() {
-    std::printf("[e2e] a host with a passcode only streams to viewers that know it...\n");
+void TestRevokedClientCannotReadSources() {
+    std::printf("[e2e] revoking the client key blocks source queries...\n");
     ResetObservations();
     const uint16_t port = NextTestPort();
-
     fake::SharingHost host;
-    if (!host.Start({fake::Source("Display 1", 1280, 720, 1)}, port, 30, 1920, "4726")) {
-        Check(false, "the host could not start");
-        std::printf("  host error: %s\n", host.LastError().c_str());
-        return;
-    }
-
-    {
-        Viewer wrong;
-        wrong.SetSurface(kDummySurface);
-        deskhubp::ScreenViewerConfig cfg = ViewerConfig(port, 0);
-        cfg.passcode = "1111";
-        StartViewer(wrong, cfg);
-
-        Check(WaitFor([&] { return wrong.phase() == deskhubp::ClientPhase::Ended; },
-                  kConnectTimeoutMs),
-            "a viewer with the wrong passcode is turned away instead of hanging");
-        Check(wrong.EndReason().find("passcode") != std::string::npos,
-            "and is told the passcode was the problem");
-        Check(fake::Decoded().frameCount() == 0, "not one frame of the screen leaked to it");
-        wrong.Stop();
-    }
-
-    {
-        Viewer blank;
-        blank.SetSurface(kDummySurface);
-        deskhubp::ScreenViewerConfig cfg = ViewerConfig(port, 0);
-        cfg.passcode.clear();
-        StartViewer(blank, cfg);
-
-        std::vector<uint64_t> asks;
-        Check(WaitFor(
-                  [&] {
-                      const std::vector<uint64_t> got = host.TakePairingRequests();
-                      asks.insert(asks.end(), got.begin(), got.end());
-                      return !asks.empty();
-                  },
-                  kConnectTimeoutMs),
-            "a viewer that sends no passcode is put to the person at the host");
-        if (!asks.empty()) host.AnswerPairing(asks[0], false);
-        Check(WaitFor([&] { return blank.phase() == deskhubp::ClientPhase::Ended; },
-                  kConnectTimeoutMs),
-            "and saying no turns it away");
-        Check(fake::Decoded().frameCount() == 0, "still nothing decoded");
-        blank.Stop();
-    }
-
-    ResetObservations();
-    Viewer right;
-    right.SetSurface(kDummySurface);
-    deskhubp::ScreenViewerConfig cfg = ViewerConfig(port, 0);
-    cfg.passcode = "4726";
-    StartViewer(right, cfg);
-
-    Check(WaitFor([&] { return Streaming(right); }, kConnectTimeoutMs),
-        "the viewer with the right passcode is let in");
-    Check(WaitFor([&] { return fake::Decoded().frameCount() >= 3; }, kStreamTimeoutMs),
-        "and receives real video once past the gate");
-
-    right.Stop();
-    host.Stop();
-}
-
-void TestDiscoveryIsGatedByThePasscode() {
-    std::printf("[e2e] a protected host answers discovery but names no displays...\n");
-    ResetObservations();
-    const uint16_t port = NextTestPort();
-
-    fake::SharingHost host;
-    if (!host.Start({fake::Source("DELL U2723QE", 1280, 720, 1)}, port, 30, 1920, "4726")) {
+    if (!host.Start({fake::Source("DELL U2723QE", 1280, 720, 1)}, port)) {
         Check(false, "the host could not start");
         return;
     }
 
-    Check(deskhubp::ProbeHostRttMs(HostAddr(port), 1000).has_value(),
-        "the host still answers a probe, so it shows as online in the device list");
+    RevokeAllClientKeys();
+    SourceQueryReply reply;
+    Check(!QuerySources(HostAddr(port), reply) && reply.sources.empty(),
+        "a revoked client cannot read display names");
 
-    std::vector<deskhub::SourceInfo> sources;
-    Check(!QuerySources(HostAddr(port), sources),
-        "but a viewer with no passcode is not let far enough to ask what is shared");
-    Check(sources.empty(), "and sees no display names or sizes");
-
-    Check(!QuerySources(HostAddr(port), sources, "1111") && sources.empty(),
-        "a wrong passcode learns nothing either");
-
-    Check(QuerySources(HostAddr(port), sources, "4726"), "the right passcode is answered");
-    Check(sources.size() == 1 && sources[0].name == "DELL U2723QE",
-        "and gets the real display list");
-
-    host.Stop();
-}
-
-void TestAHostWithoutAPasscodeServesNobody() {
-    std::printf("[e2e] a host left without a passcode waits for its owner to say yes...\n");
-    ResetObservations();
-    const uint16_t port = NextTestPort();
-
-    fake::SharingHost host;
-    if (!host.Start({fake::Source("Display 1", 1280, 720, 1)}, port, 30, 1920, "")) {
-        Check(false, "the host could not start");
-        return;
-    }
-
-    Viewer viewer;
-    viewer.SetSurface(kDummySurface);
-    deskhubp::ScreenViewerConfig cfg = ViewerConfig(port, 0);
-    cfg.passcode = "0000";
-    StartViewer(viewer, cfg);
-
-    Check(!WaitFor([&] { return Streaming(viewer); }, kConnectTimeoutMs),
-        "a viewer nobody approved never reaches the stream, whatever it sends");
-    Check(fake::Decoded().frameCount() == 0, "and nothing of the screen leaves the machine");
-
-    std::vector<deskhub::SourceInfo> sources;
-    Check(!QuerySources(HostAddr(port), sources, "0000") && sources.empty(),
-        "and discovery gives up nothing either while the request is unanswered");
-
-    viewer.Stop();
+    const auto client = deskhubp::LoadOrCreateHostIdentity();
+    Check(client.Valid() &&
+              GrantClientKey(client),
+        "the client key can be explicitly granted again");
+    Check(QuerySources(HostAddr(port), reply) && reply.sources.size() == 1 &&
+              reply.sources[0].name == "DELL U2723QE",
+        "a granted client can read sources after authentication");
     host.Stop();
 }
 
@@ -699,11 +675,11 @@ void TestJunkDatagramsDoNotDisturbTheStream() {
 namespace {
 
 struct SavedTrustFiles {
-    std::string paired = deskhubp::ReadAppDataFile(deskhubp::kPairedDevicesFileName);
+    std::string authorizedKeys = deskhubp::ReadAppDataFile(deskhubp::kAuthorizedKeysFileName);
     std::string known = deskhubp::ReadAppDataFile(deskhubp::kTrustStoreFileName);
 
     ~SavedTrustFiles() {
-        Restore(deskhubp::kPairedDevicesFileName, paired);
+        Restore(deskhubp::kAuthorizedKeysFileName, authorizedKeys);
         Restore(deskhubp::kTrustStoreFileName, known);
     }
 
@@ -724,9 +700,8 @@ void RunSessionFlowTests() {
     }
     const SavedTrustFiles guard;
     TestAViewerConnectsAndSeesTheFramesTheHostEncoded();
-    TestPasscodeGatesTheStream();
-    TestDiscoveryIsGatedByThePasscode();
-    TestAHostWithoutAPasscodeServesNobody();
+    TestAViewerBackFromTheBackgroundGetsAKeyframe();
+    TestRevokedClientCannotReadSources();
     TestKeystrokesReachTheHostInjector();
     TestPauseArrivesWithoutAScancode();
     TestTheHostReportsWhoIsWatching();
@@ -735,6 +710,7 @@ void RunSessionFlowTests() {
     TestTwoViewersShareOneSourceAndOneEncoder();
     TestSourceDiscoveryBeforeAnySession();
     TestAViewerLearnsWhatTheHostCannotDo();
+    TestAShellAgainstAHostWithoutATerminalIsRefused();
     TestTheHostSurvivesAViewerThatVanishes();
     TestJunkDatagramsDoNotDisturbTheStream();
 }

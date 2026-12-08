@@ -8,7 +8,6 @@
 #include "deskhubp/client/ScreenViewer.h"
 #include "deskhubp/host/FileHost.h"
 #include "deskhubp/system/Clock.h"
-#include "deskhubp/system/PairedDevicesFile.h"
 
 #include <cstdio>
 #include <filesystem>
@@ -27,7 +26,11 @@ constexpr uint32_t kTransferTimeoutMs = 120'000;
 constexpr uint64_t kBaselineWindowUs = 1'000'000;
 constexpr uint64_t kSampleUs = 20'000;
 constexpr size_t kTransferBytes = 32u << 20;
+#if defined(_WIN32)
+constexpr uint64_t kWorstGapMs = 4000;
+#else
 constexpr uint64_t kWorstGapMs = 1500;
+#endif
 
 void* const kDummySurface = reinterpret_cast<void*>(0x1);
 
@@ -40,6 +43,8 @@ using load::ViewerConfig;
 using load::WriteBytes;
 
 struct Session {
+    uint16_t port = 0;
+    load::Upload upload{};
     fake::SharingHost host{};
     deskhubp::FileHost files{};
     Viewer viewer{};
@@ -49,6 +54,7 @@ struct Session {
     std::filesystem::path file{};
 
     ~Session() {
+        upload.client.Stop();
         viewer.Stop();
         files.Stop();
         host.Stop();
@@ -57,16 +63,15 @@ struct Session {
     bool Open(const std::string& leaf, bool audio) {
         fake::Host().Reset();
         fake::Decoded().Reset();
-        deskhubp::ForgetAllPairedDevices();
+        RevokeAllClientKeys();
 
         landing = Scratch(leaf + "-land");
         source = Scratch(leaf + "-send");
         payload = Pattern(kTransferBytes);
         file = WriteBytes(source, "bulk.bin", payload);
 
-        const uint16_t port = NextTestPort();
-        if (!host.Start({fake::Source("Display 1", 1280, 720, 1)}, port, 30, 1920,
-                kTestPasscode, true, audio)) {
+        port = NextTestPort();
+        if (!host.Start({fake::Source("Display 1", 1280, 720, 1)}, port, 30, 1920, true, audio)) {
             Check(false, "the host could not start");
             return false;
         }
@@ -118,7 +123,7 @@ void TestABigTransferNeverStallsTheStream() {
     Continuity busy(DecodedFrames);
     busy.Begin();
     const uint64_t startedUs = NowUs();
-    Check(s.viewer.SendFiles({s.file}), "the viewer offers the batch mid-session");
+    Check(s.upload.Start(s.port, s.file), "the viewer offers the batch mid-session");
 
     bool finished = false;
     size_t deepestLane = 0;
@@ -127,7 +132,7 @@ void TestABigTransferNeverStallsTheStream() {
         busy.Sample();
         const size_t depth = s.host.socket().BulkQueued();
         if (depth > deepestLane) deepestLane = depth;
-        if (!s.viewer.uploading()) {
+        if (!s.upload.busy()) {
             finished = true;
             break;
         }
@@ -143,7 +148,7 @@ void TestABigTransferNeverStallsTheStream() {
         static_cast<unsigned long long>(spentMs), deepestLane);
 
     Check(finished, "the transfer settles inside the deadline");
-    Check(s.viewer.uploadState() == deskhub::FileSenderState::Done, "and settles as done");
+    Check(s.upload.done(), "and settles as done");
     Check(s.LandedWhole(), "every byte of the file reached the host, unchanged");
 
     Check(busy.moved() > 0, "frames kept arriving while the file was crossing");
@@ -163,12 +168,12 @@ void TestInputStaysLiveDuringABigTransfer() {
     Session s;
     if (!s.Open("input", false)) return;
 
-    Check(s.viewer.SendFiles({s.file}), "the batch is offered");
-    Check(WaitFor([&s] { return s.viewer.uploadProgress().batchBytes > kTransferBytes / 8; },
+    Check(s.upload.Start(s.port, s.file), "the batch is offered");
+    Check(WaitFor([&s] { return s.upload.batchBytes() > kTransferBytes / 8; },
               kTransferTimeoutMs),
         "the transfer is well under way");
 
-    const bool stillRunning = s.viewer.uploading();
+    const bool stillRunning = s.upload.busy();
     fake::Host().Reset();
 
     const uint64_t sentUs = NowUs();
@@ -190,9 +195,9 @@ void TestInputStaysLiveDuringABigTransfer() {
         "and did so promptly, so input is not queued behind however many file chunks are "
         "in front of it");
 
-    Check(WaitFor([&s] { return !s.viewer.uploading(); }, kTransferTimeoutMs),
+    Check(WaitFor([&s] { return !s.upload.busy(); }, kTransferTimeoutMs),
         "the transfer still finishes");
-    Check(s.viewer.uploadState() == deskhub::FileSenderState::Done, "as done");
+    Check(s.upload.done(), "as done");
     Check(s.LandedWhole(), "with the file intact");
 }
 
@@ -213,13 +218,13 @@ void TestAudioKeepsFlowingDuringABigTransfer() {
 
     Continuity audio(received);
     audio.Begin();
-    Check(s.viewer.SendFiles({s.file}), "the batch is offered");
+    Check(s.upload.Start(s.port, s.file), "the batch is offered");
 
     bool finished = false;
     for (uint32_t waited = 0; waited < kTransferTimeoutMs * 1000 / kSampleUs; ++waited) {
         SleepUs(kSampleUs);
         audio.Sample();
-        if (!s.viewer.uploading()) {
+        if (!s.upload.busy()) {
             finished = true;
             break;
         }

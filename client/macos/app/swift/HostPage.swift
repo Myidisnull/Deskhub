@@ -22,59 +22,57 @@ struct HostPage: View {
                     }
                 }
                 .labelsHidden()
-                .frame(width: 260)
-                .disabled(sharing.isScreenSharing || sharing.isStarting)
+                .frame(width: DeskhubControlMetrics.addressFieldWidth)
+                .disabled(live)
             }
 
-            HostAddressList(
-                addresses: shownAddresses,
-                staleIp: staleBindIp ? sharing.bindIp : nil
-            )
+            HStack(alignment: .top, spacing: 14) {
+                HostAddressList(
+                    addresses: shownAddresses,
+                    staleIp: staleBindIp ? sharing.bindIp : nil
+                )
+                if live {
+                    Spacer(minLength: 0)
+                    PairingQrShowButton(sharing: sharing)
+                        .disabled(!sharing.isSharing)
+                }
+            }
 
-            HostStatusBanner(state: shareState, detail: sharing.statusLine)
+            if shareState != .idle {
+                HostStatusBanner(state: shareState, detail: sharing.statusLine)
+            }
 
-            if sharing.isScreenSharing {
+            if live {
+                PortCard(port: sharing.shownPort)
+                AccessRequestsSection(model: sharing.accessRequests)
                 HostSourceTable(
                     rows: sharing.rows,
                     onAction: { sharing.runRowAction($0) },
-                    onAttach: { attachShell($0) }
+                    onAttach: { attachShell($0) },
+                    onOpenFolder: { sharing.openFilesFolder($0) }
                 )
-                .frame(minHeight: 170)
+                .frame(minHeight: DeskhubPrimaryMetrics.pickerHeight)
             } else {
-                SharePickerTable(
+                SharePickerList(
                     sources: sharing.shareSources,
-                    filesFolder: sharing.filesFolder,
                     ticked: $sharing.tickedSources,
                     terminal: $sharing.shareTerminal,
                     files: $sharing.shareFiles
                 )
-                .frame(minHeight: 170)
                 deskhubHint(DeskhubClient.string(DHStrPickSourcesHint))
-                if sharing.shareFiles, !sharing.filesFolder.isEmpty {
-                    deskhubHint(DeskhubClient.string(DHStrTransferFolderLabel)
-                        + " " + sharing.filesFolder)
-                }
             }
 
-            Button {
-                onShare()
-            } label: {
-                HStack(spacing: 8) {
-                    if sharing.isStarting {
-                        ProgressView().controlSize(.small)
-                    }
-                    Text(shareState.action)
-                }
-                .deskhubPrimaryLabel()
+            Button(action: onShare) {
+                Text(shareState.action)
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .tint(sharing.isScreenSharing ? DeskhubPalette.offline : DeskhubPalette.accent)
+            .buttonStyle(DeskhubPrimaryButtonStyle(fill: shareState.buttonFill))
             .disabled(sharing.isStarting)
         }
         .task { await sharing.refreshShareSources() }
         .onAppear { sharing.loadAddresses() }
         .onChange(of: sharing.bindIp) { _, _ in sharing.save() }
+        .onChange(of: sharing.shareTerminal) { _, on in dh_set_share_terminal(on) }
+        .onChange(of: sharing.shareFiles) { _, on in dh_set_share_files(on) }
     }
 
     private func attachShell(_ row: HostRow) {
@@ -82,9 +80,13 @@ struct HostPage: View {
         openWindow(id: "localShell", value: row.termId)
     }
 
+    private var live: Bool {
+        sharing.isSharing || sharing.isStarting
+    }
+
     private var shareState: HostShareState {
         if sharing.isStarting { return .starting }
-        return sharing.isScreenSharing ? .sharing : .idle
+        return sharing.isSharing ? .sharing : .idle
     }
 
     private var shownAddresses: [LocalAddress] {
@@ -100,7 +102,7 @@ struct HostPage: View {
     }
 }
 
-enum HostShareState {
+enum HostShareState: Equatable {
     case idle
     case starting
     case sharing
@@ -115,16 +117,39 @@ enum HostShareState {
 
     var action: String {
         switch self {
-        case .idle, .starting: DeskhubClient.string(DHStrStartSharing)
-        case .sharing: DeskhubClient.string(DHStrStopSharing)
+        case .idle: DeskhubClient.string(DHStrStartSharing)
+        case .starting, .sharing: DeskhubClient.string(DHStrStopSharing)
         }
     }
 
-    var tint: Color {
+    var buttonFill: Color {
+        switch self {
+        case .idle, .starting: DeskhubPalette.accent
+        case .sharing: DeskhubPalette.offline
+        }
+    }
+
+    var textColor: Color {
+        switch self {
+        case .idle: DeskhubPalette.muted
+        case .starting: DeskhubPalette.accentPressed
+        case .sharing: DeskhubPalette.onlineText
+        }
+    }
+
+    var barColor: Color {
         switch self {
         case .idle: DeskhubPalette.muted
         case .starting: DeskhubPalette.accent
         case .sharing: DeskhubPalette.online
+        }
+    }
+
+    var background: Color {
+        switch self {
+        case .idle: DeskhubPalette.panelIdle
+        case .starting: DeskhubPalette.panelBusy
+        case .sharing: DeskhubPalette.panelLive
         }
     }
 }
@@ -134,30 +159,21 @@ struct HostStatusBanner: View {
     let detail: String
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(state.label)
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundStyle(state.tint)
-                Text(detail)
-                    .foregroundStyle(DeskhubPalette.muted)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Spacer(minLength: 0)
+        VStack(alignment: .leading, spacing: 4) {
+            Text(state.label)
+                .font(.system(size: 15, weight: .bold))
+                .foregroundStyle(state.textColor)
+            Text(detail)
+                .foregroundStyle(DeskhubPalette.muted)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(12)
+        .padding(10)
         .padding(.leading, 4)
-        .background(
-            RoundedRectangle(cornerRadius: 10).fill(state.tint.opacity(0.12))
-        )
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(state.background)
         .overlay(alignment: .leading) {
-            Rectangle().fill(state.tint).frame(width: 4)
+            Rectangle().fill(state.barColor).frame(width: 4)
         }
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10).stroke(state.tint.opacity(0.35), lineWidth: 1)
-        )
     }
 }
 
@@ -165,113 +181,163 @@ struct HostSourceTable: View {
     let rows: [HostRow]
     let onAction: (HostRow) -> Void
     let onAttach: (HostRow) -> Void
+    let onOpenFolder: (HostRow) -> Void
+
+    private struct Column {
+        let title: String
+        let width: CGFloat
+        let alignment: Alignment
+        let mono: Bool
+    }
+
+    private static let metrics = dh_host_table_metrics()
+    private static let cellGap = CGFloat(metrics.cellGap)
+    private static let barWidth = CGFloat(metrics.barWidth)
+    private static let rowHeight = CGFloat(metrics.rowHeight)
+    private static let headerHeight = CGFloat(metrics.headerHeight)
+    private static let ruleMargin = CGFloat(metrics.ruleMargin)
+
+    private static let columns = DeskhubClient.ffiList(
+        16, DHHostColumn(), { dh_host_columns($0, $1) },
+        { raw in
+            Column(
+                title: DeskhubClient.cString(raw.title),
+                width: CGFloat(raw.width),
+                alignment: raw.trailing ? .trailing : .leading,
+                mono: raw.mono
+            )
+        }
+    )
 
     var body: some View {
-        Table(rows) {
-            TableColumn("Source") { cell($0, $0.source) }.width(min: 96, ideal: 120)
-            TableColumn("Size") { cell($0, $0.size) }.width(min: 60, ideal: 70)
-            TableColumn("Viewers") { cell($0, $0.viewers) }.width(min: 44, ideal: 50)
-            TableColumn("Client") { cell($0, $0.client) }.width(min: 80, ideal: 100)
-            TableColumn("Capture") { cell($0, $0.capture) }.width(min: 46, ideal: 50)
-            TableColumn("Send") { cell($0, $0.send) }.width(min: 42, ideal: 44)
-            TableColumn("Mbps") { cell($0, $0.mbps) }.width(min: 44, ideal: 48)
-            TableColumn("RTT") { cell($0, $0.rtt) }.width(min: 42, ideal: 48)
-            TableColumn("") { action($0) }.width(92)
-            TableColumn("") { attach($0) }.width(110)
+        VStack(spacing: 0) {
+            header
+            Rectangle().fill(DeskhubPalette.rowLine).frame(height: 1)
+            ScrollView([.vertical, .horizontal]) {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                        if !row.viewer, index > 0 {
+                            Rectangle().fill(DeskhubPalette.rowLine).frame(height: 1)
+                                .padding(.vertical, HostSourceTable.ruleMargin)
+                        }
+                        rowView(row)
+                    }
+                }
+            }
         }
+        .overlay(Rectangle().stroke(DeskhubPalette.rowLine, lineWidth: 1))
     }
 
-    private func cell(_ row: HostRow, _ text: String) -> some View {
-        Text(text).foregroundStyle(row.online ? DeskhubPalette.online : DeskhubPalette.heading)
+    private var header: some View {
+        HStack(spacing: HostSourceTable.cellGap) {
+            Color.clear.frame(width: HostSourceTable.barWidth)
+            ForEach(HostSourceTable.columns, id: \.title) { column in
+                Text(column.title)
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(DeskhubPalette.muted)
+                    .frame(width: column.width, alignment: column.alignment)
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(height: HostSourceTable.headerHeight)
+        .background(DeskhubPalette.panelIdle)
     }
 
+    private func rowView(_ row: HostRow) -> some View {
+        let texts = [row.source, row.size, row.viewers, row.client, row.capture, row.send,
+                     row.mbps, row.rtt]
+        return HStack(spacing: HostSourceTable.cellGap) {
+            Rectangle()
+                .fill(row.online ? DeskhubPalette.online : DeskhubPalette.rowLine)
+                .frame(width: HostSourceTable.barWidth)
+            ForEach(Array(HostSourceTable.columns.enumerated()), id: \.offset) { index, column in
+                cell(texts[index], column: column, bold: index == 0 && !row.viewer,
+                     online: row.online)
+            }
+            action(row)
+            attach(row)
+            Spacer(minLength: 0)
+        }
+        .frame(height: HostSourceTable.rowHeight)
+        .background(row.viewer ? DeskhubPalette.viewerRow : Color.clear)
+    }
+
+    private func cell(_ text: String, column: Column, bold: Bool, online: Bool) -> some View {
+        Text(text)
+            .font(column.mono ? .system(.body, design: .monospaced) : .body)
+            .fontWeight(bold ? .bold : .regular)
+            .foregroundStyle(online ? DeskhubPalette.heading : DeskhubPalette.muted)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .frame(width: column.width, alignment: column.alignment)
+    }
+
+    @ViewBuilder
     private func action(_ row: HostRow) -> some View {
-        let remoteRow = row.viewer && !row.attachedLocally
-        return Button(
-            DeskhubClient.string(
-                remoteRow ? DHStrDisconnectViewerAction : DHStrStopDisplayAction
-            )
-        ) {
-            onAction(row)
+        if row.files, row.viewer {
+            Color.clear.frame(width: DeskhubListMetrics.actionWidth)
+        } else {
+            let remoteRow = row.viewer && !row.attachedLocally
+            let title = remoteRow ? DHStrDisconnectViewerAction : DHStrStopDisplayAction
+            DeskhubRowActionButton(
+                title: DeskhubClient.string(title),
+                tint: remoteRow ? DeskhubPalette.warning : DeskhubPalette.offline
+            ) { onAction(row) }
         }
-        .buttonStyle(.borderedProminent)
-        .controlSize(.small)
-        .tint(remoteRow ? DeskhubPalette.warning : DeskhubPalette.offline)
     }
 
     @ViewBuilder
     private func attach(_ row: HostRow) -> some View {
         if row.canAttachLocally {
-            Button(DeskhubClient.string(DHStrAttachShellAction)) { onAttach(row) }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .tint(DeskhubPalette.offline)
+            DeskhubRowActionButton(
+                title: DeskhubClient.string(DHStrAttachShellAction), tint: DeskhubPalette.offline
+            ) { onAttach(row) }
+        } else if row.files, !row.viewer {
+            DeskhubRowActionButton(
+                title: DeskhubClient.string(DHStrOpenFolderAction), tint: DeskhubPalette.accent
+            ) { onOpenFolder(row) }
         }
     }
 }
 
-struct SharePickerTable: View {
+extension ShareSource {
+    func pickerLabel(index: Int) -> String {
+        let shownName = name.isEmpty ? "Source \(index)" : name
+        return "\(shownName) (\(width)x\(height))"
+    }
+}
+
+struct SharePickerList: View {
     let sources: [ShareSource]
-    let filesFolder: String
     @Binding var ticked: Set<UInt32>
     @Binding var terminal: Bool
     @Binding var files: Bool
 
-    private enum Kind {
-        case display(UInt32)
-        case terminal
-        case files
-    }
-
-    private struct Row: Identifiable {
-        let id: String
-        let name: String
-        let size: String
-        let kind: Kind
-    }
-
-    private var rows: [Row] {
-        var all = sources.map { source in
-            Row(id: "source-\(source.id)", name: source.name,
-                size: "\(source.width)x\(source.height)", kind: .display(source.id))
-        }
-        all.append(Row(id: "terminal",
-                       name: DeskhubClient.string(DHStrTerminalPickerLabel),
-                       size: "", kind: .terminal))
-        all.append(Row(id: "files",
-                       name: DeskhubClient.string(DHStrFilesPickerLabel),
-                       size: "", kind: .files))
-        return all
-    }
-
     var body: some View {
-        Table(rows) {
-            TableColumn("") { row in
-                Toggle("", isOn: tick(row)).labelsHidden()
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(sources.enumerated()), id: \.element.id) { index, source in
+                Toggle(source.pickerLabel(index: index), isOn: tick(source.id))
+                    .toggleStyle(.checkbox)
             }
-            .width(24)
-            TableColumn("Source") { Text($0.name) }.width(220)
-            TableColumn("Size") { Text($0.size) }.width(110)
+            Toggle(DeskhubClient.string(DHStrTerminalPickerLabel), isOn: $terminal)
+                .toggleStyle(.checkbox)
+            Toggle(DeskhubClient.string(DHStrFilesPickerLabel), isOn: $files)
+                .toggleStyle(.checkbox)
         }
+        .padding(8)
+        .deskhubBorderedBox(minHeight: DeskhubPrimaryMetrics.pickerHeight)
     }
 
-    private func tick(_ row: Row) -> Binding<Bool> {
-        switch row.kind {
-        case .terminal:
-            $terminal
-        case .files:
-            $files
-        case let .display(sourceId):
-            Binding(
-                get: { ticked.contains(sourceId) },
-                set: { on in
-                    if on {
-                        ticked.insert(sourceId)
-                    } else {
-                        ticked.remove(sourceId)
-                    }
+    private func tick(_ sourceId: UInt32) -> Binding<Bool> {
+        Binding(
+            get: { ticked.contains(sourceId) },
+            set: { on in
+                if on {
+                    ticked.insert(sourceId)
+                } else {
+                    ticked.remove(sourceId)
                 }
-            )
-        }
+            }
+        )
     }
 }

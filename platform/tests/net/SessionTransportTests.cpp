@@ -9,24 +9,23 @@
 
 #include <cstdio>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
 
 constexpr uint16_t kTestPort = 47793;
 constexpr int kMaxRounds = 600;
+constexpr uint64_t kAuthStartWaitUs = 5'000'000;
 
 struct SavedIdentity {
-    std::string cert{};
     std::string key{};
 
     SavedIdentity() {
-        cert = deskhubp::ReadAppDataFile(deskhubp::kHostCertFileName);
         key = deskhubp::ReadAppDataFile(deskhubp::kHostKeyFileName);
     }
 
     ~SavedIdentity() {
-        if (!cert.empty()) deskhubp::WriteAppDataFile(deskhubp::kHostCertFileName, cert);
         if (!key.empty()) deskhubp::WriteAppDataFile(deskhubp::kHostKeyFileName, key);
     }
 };
@@ -43,6 +42,15 @@ int PumpFor(deskhubp::SessionTransport& reader, deskhubp::SessionTransport& othe
     return 0;
 }
 
+int WaitForAuthStart(deskhubp::SessionTransport& host, uint8_t* buf, size_t cap, NetAddr& from) {
+    const uint64_t deadline = NowUs() + kAuthStartWaitUs;
+    while (NowUs() < deadline) {
+        const int got = host.RecvFrom(buf, cap, from);
+        if (got > 0) return got;
+    }
+    return 0;
+}
+
 void TestControlTravelsOnAStream() {
     std::printf("[transport] control messages cross as whole messages over QUIC...\n");
     if (!deskhubp::QuicAvailable()) {
@@ -51,8 +59,8 @@ void TestControlTravelsOnAStream() {
     }
 
     const SavedIdentity guard;
-    deskhubp::ForgetHostIdentity();
-    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity("deskhub-test");
+    ForgetHostIdentity();
+    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity();
     Check(identity.Valid(), "the host has an identity to present");
     if (!identity.Valid()) return;
 
@@ -62,7 +70,7 @@ void TestControlTravelsOnAStream() {
     viewer.SetRecvTimeout(1);
 
     deskhubp::QuicSettings hostSettings;
-    hostSettings.certPemPath = identity.certPath;
+    hostSettings.certPem = deskhubp::TransportCertificatePem(identity);
     hostSettings.keyPemPath = identity.keyPath;
     const bool listening = host.Listen(hostSettings, kTestPort, "127.0.0.1");
     Check(listening, "the host binds the shared port");
@@ -100,6 +108,112 @@ void TestControlTravelsOnAStream() {
     viewer.Close();
 }
 
+void TestClientRejectsAnOldAuthChallenge() {
+    std::printf("[transport] an old auth challenge reports a version mismatch...\n");
+    if (!deskhubp::QuicAvailable()) return;
+
+    const SavedIdentity guard;
+    ForgetHostIdentity();
+    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity();
+    Check(identity.Valid(), "the test host has a TLS identity");
+    if (!identity.Valid()) return;
+
+    deskhubp::SessionTransport host;
+    deskhubp::SessionTransport viewer;
+    host.SetRecvTimeout(1);
+    viewer.SetRecvTimeout(1);
+    deskhubp::QuicSettings settings;
+    settings.certPem = deskhubp::TransportCertificatePem(identity);
+    settings.keyPemPath = identity.keyPath;
+    const bool listening = host.Listen(settings, kTestPort, "127.0.0.1");
+    Check(listening, "the test host listens");
+    if (!listening) return;
+    const NetAddr target{0x7F000001u, kTestPort};
+    const bool connected = viewer.Connect(deskhubp::QuicSettings{}, target, "deskhub-test");
+    Check(connected,
+        "the viewer connects to the old host");
+    if (!connected) return;
+    uint8_t buf[deskhub::kMaxDatagram];
+    NetAddr from;
+    for (int i = 0; i < kMaxRounds && !viewer.Established(target); ++i) {
+        viewer.RecvFrom(buf, sizeof(buf), from);
+        host.RecvFrom(buf, sizeof(buf), from);
+    }
+    Check(viewer.Established(target), "the TLS connection is established");
+    if (!viewer.Established(target)) return;
+
+    deskhubp::ClientAuthConfig config;
+    config.identity.publicKey.assign(32, 0x41);
+    config.hostFingerprint = identity.fingerprint;
+    deskhub::AuthResultCode code = deskhub::AuthResultCode::NotPaired;
+    bool admitted = false;
+    std::thread auth([&] { admitted = viewer.RunClientAuth(target, config, 2000, code); });
+    const int got = WaitForAuthStart(host, buf, sizeof(buf), from);
+    Check(got > 0, "the new client sends an auth start");
+    if (got > 0) {
+        deskhub::AuthChallenge challenge;
+        challenge.mode = deskhub::AuthMode::Signature;
+        std::vector<uint8_t> message(deskhub::kMaxDatagram);
+        message.resize(deskhub::BuildAuthChallenge(message, challenge));
+        message[deskhub::kCommonHeaderSize] = uint8_t(deskhub::AuthMode::Signature);
+        Check(host.SendRecord(from, message), "the old challenge reaches the client");
+    }
+    auth.join();
+    Check(!admitted && code == deskhub::AuthResultCode::VersionMismatch,
+        "the client reports the incompatible auth version");
+}
+
+void TestClientRejectsAcceptedBeforeSigning() {
+    std::printf("[transport] an acceptance before the signature cannot authorize a client...\n");
+    if (!deskhubp::QuicAvailable()) return;
+
+    const SavedIdentity guard;
+    ForgetHostIdentity();
+    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity();
+    Check(identity.Valid(), "the test host has a TLS identity");
+    if (!identity.Valid()) return;
+
+    deskhubp::SessionTransport host;
+    deskhubp::SessionTransport viewer;
+    host.SetRecvTimeout(1);
+    viewer.SetRecvTimeout(1);
+    deskhubp::QuicSettings settings;
+    settings.certPem = deskhubp::TransportCertificatePem(identity);
+    settings.keyPemPath = identity.keyPath;
+    Check(host.Listen(settings, kTestPort, "127.0.0.1"), "the test host listens");
+    const NetAddr target{0x7F000001u, kTestPort};
+    Check(viewer.Connect(deskhubp::QuicSettings{}, target, "deskhub-test"),
+        "the viewer connects");
+
+    uint8_t buf[deskhub::kMaxDatagram];
+    NetAddr from;
+    for (int i = 0; i < kMaxRounds && !viewer.Established(target); ++i) {
+        viewer.RecvFrom(buf, sizeof(buf), from);
+        host.RecvFrom(buf, sizeof(buf), from);
+    }
+    Check(viewer.Established(target), "the TLS connection is established");
+    if (!viewer.Established(target)) return;
+
+    deskhubp::ClientAuthConfig config;
+    config.identity.publicKey.assign(32, 0x41);
+    config.hostFingerprint = identity.fingerprint;
+    deskhub::AuthResultCode code = deskhub::AuthResultCode::NotPaired;
+    bool admitted = false;
+    std::thread auth([&] { admitted = viewer.RunClientAuth(target, config, 2000, code); });
+    const int got = WaitForAuthStart(host, buf, sizeof(buf), from);
+    Check(got > 0, "the client sent its auth start");
+    if (got > 0) {
+        deskhub::AuthResult result;
+        result.code = deskhub::AuthResultCode::Accepted;
+        std::vector<uint8_t> message(deskhub::kMaxDatagram);
+        message.resize(deskhub::BuildAuthResult(message, result));
+        Check(host.SendRecord(from, message), "the premature acceptance reaches the client");
+    }
+    auth.join();
+    Check(!admitted && code == deskhub::AuthResultCode::Refused,
+        "the client rejects acceptance without signing");
+}
+
 void TestVideoRidesEncryptedDatagrams() {
     std::printf("[transport] video rides QUIC datagrams by default, and raw video is refused...\n");
     if (!deskhubp::QuicAvailable()) {
@@ -108,8 +222,8 @@ void TestVideoRidesEncryptedDatagrams() {
     }
 
     const SavedIdentity guard;
-    deskhubp::ForgetHostIdentity();
-    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity("deskhub-test");
+    ForgetHostIdentity();
+    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity();
     if (!identity.Valid()) return;
 
     deskhubp::SessionTransport host;
@@ -118,7 +232,7 @@ void TestVideoRidesEncryptedDatagrams() {
     viewer.SetRecvTimeout(1);
 
     deskhubp::QuicSettings hostSettings;
-    hostSettings.certPemPath = identity.certPath;
+    hostSettings.certPem = deskhubp::TransportCertificatePem(identity);
     hostSettings.keyPemPath = identity.keyPath;
     if (!host.Listen(hostSettings, uint16_t(kTestPort + 1), "127.0.0.1")) return;
 
@@ -133,8 +247,6 @@ void TestVideoRidesEncryptedDatagrams() {
     }
     if (!viewer.Established(target)) return;
 
-    Check(viewer.videoPath() == deskhubp::VideoPath::QuicDatagram,
-        "video takes the encrypted datagram path out of the box");
     Check(viewer.MaxDatagramSize(target) >= deskhub::kMaxDatagram,
         "and a QUIC datagram fits a whole video packet");
 
@@ -153,40 +265,34 @@ void TestVideoRidesEncryptedDatagrams() {
     Check(got == int(videoSize), "it arrives whole");
     Check(std::equal(video, video + videoSize, buf), "and unchanged");
 
-    viewer.SetVideoPath(deskhubp::VideoPath::RawUdp);
-    Check(viewer.SendTo(target, video, videoSize),
-        "a sender forced onto the old raw path still transmits");
+    UdpSocket plain;
+    Check(plain.Open(0, "127.0.0.1"), "a plain UDP sender opens a socket");
+    Check(plain.SendTo(target, video, videoSize), "and sends the same video packet unencrypted");
     const int refused = PumpFor(host, viewer, buf, sizeof(buf), from);
-    Check(refused == 0, "but the receiver refuses plaintext video now that the stream is encrypted");
-
-    host.SetVideoPath(deskhubp::VideoPath::RawUdp);
-    Check(viewer.SendTo(target, video, videoSize), "with both ends forced raw, in a test rig,");
-    const int legacy = PumpFor(host, viewer, buf, sizeof(buf), from);
-    Check(legacy == int(videoSize) && std::equal(video, video + videoSize, buf),
-        "the legacy path still works for A/B measurements");
+    Check(refused == 0, "the receiver refuses plaintext video");
 
     host.Close();
     viewer.Close();
 }
 
-void TestAStrangerIsStillAnsweredInThePlain() {
-    std::printf("[transport] a scanner with no connection is answered as plain UDP...\n");
+void TestPlaintextDiscoveryIsIgnored() {
+    std::printf("[transport] plaintext discovery receives no reply...\n");
     if (!deskhubp::QuicAvailable()) return;
 
     const SavedIdentity guard;
-    deskhubp::ForgetHostIdentity();
-    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity("deskhub-test");
+    ForgetHostIdentity();
+    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity();
     if (!identity.Valid()) return;
 
     deskhubp::SessionTransport host;
     host.SetRecvTimeout(1);
     deskhubp::QuicSettings hostSettings;
-    hostSettings.certPemPath = identity.certPath;
+    hostSettings.certPem = deskhubp::TransportCertificatePem(identity);
     hostSettings.keyPemPath = identity.keyPath;
     if (!host.Listen(hostSettings, uint16_t(kTestPort + 2), "127.0.0.1")) return;
 
     UdpSocket scanner;
-    Check(scanner.Open(0, "127.0.0.1"), "a plain 4.x-style scanner opens a socket");
+    Check(scanner.Open(0, "127.0.0.1"), "a legacy scanner opens a socket");
     scanner.SetRecvTimeout(50);
 
     uint8_t probe[deskhub::kMaxDatagram];
@@ -197,15 +303,12 @@ void TestAStrangerIsStillAnsweredInThePlain() {
     uint8_t buf[deskhub::kMaxDatagram];
     NetAddr from;
     int got = 0;
-    for (int i = 0; i < kMaxRounds && got == 0; ++i) got = host.RecvFrom(buf, sizeof(buf), from);
-    Check(got == int(probeSize), "the beacon still reaches the host through the QUIC port");
-
-    Check(host.SendTo(from, buf, size_t(got)),
-        "and the reply goes back out as plain UDP, because the stranger has no connection");
+    for (int i = 0; i < 100 && got == 0; ++i) got = host.RecvFrom(buf, sizeof(buf), from);
+    Check(got == 0, "the transport drops plaintext LIST_SOURCES");
     uint8_t back[deskhub::kMaxDatagram];
     NetAddr replyFrom;
     const int returned = scanner.RecvFrom(back, sizeof(back), replyFrom);
-    Check(returned == int(probeSize), "so a scanner that speaks no QUIC still gets an answer");
+    Check(returned == 0, "the legacy scanner receives no response");
 
     uint8_t bye[deskhub::kMaxDatagram];
     const size_t byeSize = deskhub::BuildBye(bye, 1234);
@@ -214,7 +317,7 @@ void TestAStrangerIsStillAnsweredInThePlain() {
     NetAddr byeFrom;
     int leaked = 0;
     for (int i = 0; i < 200 && leaked == 0; ++i) leaked = host.RecvFrom(buf, sizeof(buf), byeFrom);
-    Check(leaked == 0, "and the transport drops it: only beacon traffic crosses in the plain");
+    Check(leaked == 0, "the transport drops other plaintext session messages too");
 
     scanner.Close();
     host.Close();
@@ -229,7 +332,7 @@ struct Link {
         host.SetRecvTimeout(1);
         viewer.SetRecvTimeout(1);
         deskhubp::QuicSettings hostSettings;
-        hostSettings.certPemPath = identity.certPath;
+        hostSettings.certPem = deskhubp::TransportCertificatePem(identity);
         hostSettings.keyPemPath = identity.keyPath;
         if (!host.Listen(hostSettings, port, "127.0.0.1")) return false;
         target = NetAddr{0x7F000001u, port};
@@ -281,8 +384,8 @@ void TestAFileBacklogNeverDelaysTheStream() {
     bool diskBusy = true;
 
     const SavedIdentity guard;
-    deskhubp::ForgetHostIdentity();
-    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity("deskhub-test");
+    ForgetHostIdentity();
+    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity();
     if (!identity.Valid()) return;
 
     Link link;
@@ -339,8 +442,8 @@ void TestTheFileLaneNeverGrowsPastItsCap() {
     }
 
     const SavedIdentity guard;
-    deskhubp::ForgetHostIdentity();
-    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity("deskhub-test");
+    ForgetHostIdentity();
+    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity();
     if (!identity.Valid()) return;
 
     Link link;
@@ -380,8 +483,8 @@ void TestSendBurstsStayBounded() {
     }
 
     const SavedIdentity guard;
-    deskhubp::ForgetHostIdentity();
-    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity("deskhub-test");
+    ForgetHostIdentity();
+    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity();
     if (!identity.Valid()) return;
 
     Link link;
@@ -421,8 +524,8 @@ void TestAudioRidesDatagramsNotTheControlStream() {
     }
 
     const SavedIdentity guard;
-    deskhubp::ForgetHostIdentity();
-    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity("deskhub-test");
+    ForgetHostIdentity();
+    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity();
     if (!identity.Valid()) return;
 
     Link link;
@@ -484,13 +587,13 @@ void TestAnIdleTransportWaitsInsteadOfSpinning() {
     }
 
     const SavedIdentity guard;
-    deskhubp::ForgetHostIdentity();
-    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity("deskhub-test");
+    ForgetHostIdentity();
+    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity();
     if (!identity.Valid()) return;
 
     deskhubp::SessionTransport host;
     deskhubp::QuicSettings settings;
-    settings.certPemPath = identity.certPath;
+    settings.certPem = deskhubp::TransportCertificatePem(identity);
     settings.keyPemPath = identity.keyPath;
     const bool listening = host.Listen(settings, kTestPort, "127.0.0.1");
     Check(listening, "the host binds the shared port");
@@ -516,8 +619,10 @@ void TestAnIdleTransportWaitsInsteadOfSpinning() {
 
 void RunSessionTransportTests() {
     TestControlTravelsOnAStream();
+    TestClientRejectsAnOldAuthChallenge();
+    TestClientRejectsAcceptedBeforeSigning();
     TestVideoRidesEncryptedDatagrams();
-    TestAStrangerIsStillAnsweredInThePlain();
+    TestPlaintextDiscoveryIsIgnored();
     TestAFileBacklogNeverDelaysTheStream();
     TestTheFileLaneNeverGrowsPastItsCap();
     TestSendBurstsStayBounded();

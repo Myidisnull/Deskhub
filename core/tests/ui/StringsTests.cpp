@@ -18,41 +18,82 @@ bool Contains(const std::string& haystack, std::string_view needle) {
 void TestEveryLabelSaysSomething() {
     std::printf("[strings] no screen can end up showing an empty label...\n");
     const char* const labels[] = {ui::kAppTitle, ui::kHostIpIntro, ui::kNoNetworkAddress,
-        ui::kClientIpPrompt, ui::kPickerTitle, ui::kPickerEachWindow, ui::kShareButton,
-        ui::kSharingTitle, ui::kSharingSourcesIntro, ui::kSharingConnectHint, ui::kNothingShared,
+        ui::kClientIpPrompt, ui::kPickerTitle, ui::kPickerEachWindow,
+        ui::kSharingTitle, ui::kSharingConnectHint, ui::kNothingShared,
         ui::kStopSharing, ui::kShareStartFailed, ui::kQueryingSources, ui::kViewerOpenFailed,
         ui::kConnectionEndedTitle, ui::kDisconnected, ui::kSessionEnded, ui::kSidebarHost,
         ui::kSidebarClient, ui::kSidebarSettings, ui::kHostHeading, ui::kClientHeading,
-        ui::kSettingsHeading, ui::kSettingsHint, ui::kClientSettingsHeading,
-        ui::kClientSettingsHint, ui::kRecentDevicesHeading,
-        ui::kRecentDevicesHint, ui::kRecentDevicesEmpty, ui::kStatusOnline, ui::kStatusOffline,
-        ui::kStatusChecking, ui::kNotSharing, ui::kStartingShare, ui::kShareStateOn,
-        ui::kShareStateOff, ui::kStartSharing, ui::kPickDisplaysHint,
+        ui::kSettingsHint, ui::kSettingsGeneralArea, ui::kClientSettingsHeading,
+        ui::kClientSettingsHint,
+        ui::kNotSharing, ui::kStartingShare, ui::kShareStateOn,
+        ui::kShareStateOff, ui::kReceivingFilesState, ui::kMobileTakesFilesNote,
+        ui::kStartSharing,
         ui::kNoDisplayTicked, ui::kNoDisplayFound, ui::kWaitingForDisplays,
-        ui::kStopSelectedDisplay, ui::kDisconnectSelectedViewer,
         ui::kStopDisplayAction, ui::kDisconnectViewerAction,
         ui::kAllowControlLabel, ui::kViewOnlyNote, ui::kRequestControlLabel,
-        ui::kPasscodeLabel, ui::kClientPasscodePrompt, ui::kClientPasscodeHint,
-        ui::kClientIpPlaceholder, ui::kUdpPortLabel, ui::kPasscodeInvalid, ui::kLanDevicesHeading,
-        ui::kLanDevicesEmpty, ui::kLanDevicesHint, ui::kLanDevicesNoneSharing,
-        ui::kScanRescanNote, ui::kScanNoLocalNetwork,
-        ui::kConnectPromptTitle, ui::kAppVersion, ui::kProjectUrl, ui::kProjectLinkLabel,
-        ui::kRefreshNow, ui::kBindInterfaceLabel, ui::kBindAllInterfaces,
+        ui::kUnattendedLabel, ui::kUnattendedHintWindows, ui::kUnattendedHintMac,
+        ui::kUnattendedHintLinux, ui::kUnattendedNeedsAdminGroup,
+        ui::kUnattendedServiceMissingNote, ui::kUnattendedPushFailedNote,
+        ui::kUnattendedApprovalNote, ui::kUnattendedHostPermissionsHint,
+        ui::kUnattendedHostScreenLabel, ui::kUnattendedHostInputLabel,
+        ui::kUnattendedPermissionUnknown, ui::kUnattendedOpenLoginItems,
+        ui::kUnattendedSyncFailedNote, ui::kUnattendedNeedsAdminTerminal,
+        ui::kUnattendedAppOnlyNote,
+        ui::kClientIpPlaceholder, ui::kUdpPortLabel,
+        ui::kLanDevicesEmpty,
+        ui::kAppVersion, ui::kProjectUrl, ui::kProjectLinkLabel,
+        ui::kBindInterfaceLabel, ui::kBindAllInterfaces,
         ui::kBindNotConnectedNote, ui::kAutostartLabel,
         ui::kAutoShareLabel, ui::kClipboardSyncLabel, ui::kCloseToTrayLabel,
         ui::kTrayShowWindow, ui::kTrayHideWindow, ui::kTrayQuit,
         ui::kSettingsSectionVideo, ui::kSettingsSectionConnection, ui::kSettingsSectionSecurity,
         ui::kSettingsSectionSession, ui::kSettingsSectionLaunch,
-        ui::kPairingRequestTitle, ui::kPairingAllow, ui::kPairingDeny, ui::kAuthLocked};
+        ui::kAuthVersionMismatch, ui::kSavedHostsHeading, ui::kSavedHostsHint,
+        ui::kSavedHostsEmpty, ui::kHostNameLabel, ui::kHostAddressLabel, ui::kHostKeyLabel,
+        ui::kRemoveHostAction, ui::kHostLastAddressLabel, ui::kAllowClientPlaceholder,
+        ui::kAllowClientAction, ui::kAllowClientInvalid,
+        ui::kCopyPublicKeyAction, ui::kShowQrAction, ui::kHideQrAction, ui::kScanQrAction,
+        ui::kQrHint, ui::kQrUnavailable, ui::kUnnamedClient, ui::kAccessRequestNotificationTitle, ui::kAccessRequestsHeading, ui::kAccessRequestsEmpty, ui::kApproveAction,
+        ui::kDenyAction, ui::kCameraDenied, ui::kInviteHostMismatch, ui::kInviteInvalid,
+        ui::kAuthAwaitingApproval, ui::kTrustNewHostTitle, ui::kTrustNewHostAction,
+        ui::kCancelAction, ui::kDeviceNameHint, ui::kAuthNotPairedCliHint,
+        ui::kAuthDeclined, ui::kAuthDeviceRemoved, ui::kAuthRateLimited, ui::kMuteSoundButton,
+        ui::kUnmuteSoundButton};
+    const std::string prompt = ui::TrustNewHostPrompt("192.168.1.10:47777", "SHA256:abc");
+    Check(Contains(prompt, "192.168.1.10:47777") && Contains(prompt, "SHA256:abc"),
+        "the first-connection prompt names the host and shows its whole fingerprint");
+    const std::string warning =
+        ui::PreviousOwnerWarning("192.168.1.10:47777", "office", "SHA256:old");
+    Check(Contains(warning, "office") && Contains(warning, "SHA256:old"),
+        "the warning names the machine that used to answer at that address");
+    Check(ui::PreviousOwnerWarning("192.168.1.10:47777", "", "").empty(),
+        "and says nothing when the address is new");
+    Check(Contains(ui::TrustNewHostPrompt("1.2.3.4:1", "SHA256:new", warning), "office"),
+        "the prompt carries the warning when there is one");
+    Check(Contains(ui::AwaitingApprovalLine("office"), "office"),
+        "the waiting line names the host being waited on");
+    const std::string cliLine = ui::AccessRequestCliLine("phone", "SHA256:abc", "10.0.0.2:1");
+    Check(Contains(cliLine, "phone") && Contains(cliLine, "access approve --fingerprint SHA256:abc"),
+        "the CLI line names the device and gives the exact command to approve it");
+    Check(Contains(ui::AccessRequestCliLine("", "SHA256:abc", "10.0.0.2:1"), "unnamed"),
+        "a device with no name is still described");
+    Check(Contains(ui::AccessRequestNotificationBody("phone", "10.0.0.2:1"), "phone") &&
+              Contains(ui::AccessRequestNotificationBody("", "10.0.0.2:1"), "unnamed"),
+        "the notification names the device, or says it is unnamed");
+    Check(ui::AuthRefusalText(AuthResultCode::AwaitingApproval) == ui::kAuthAwaitingApproval,
+        "the waiting verdict has its own explanation");
+    Check(ui::AuthRefusalText(AuthResultCode::RateLimited) == ui::kAuthRateLimited,
+        "a host pausing attempts is explained as a pause, not a refusal");
+    Check(!IsWireAuthResultCode(uint8_t(AuthResultCode::RateLimited)),
+        "the pause is only ever read from the host's close code, never sent as a result");
+    Check(Contains(ui::kAuthDeviceRemoved, ui::kPairedHeading),
+        "the removal text names the Devices section by its real title");
     for (const char* s : labels) Check(s && *s, "every shared UI string is non-empty");
-    Check(Contains(ui::PasscodeNote("0417"), "0417"),
-        "the sharing status quotes the passcode viewers must enter");
-    Check(Contains(ui::PasscodeNote("0417"), "approval"),
-        "and says a machine offering no code falls back to the owner's approval");
-    Check(Contains(ui::PasscodeNote(""), "asked here"),
-        "with no code set, it promises the owner will be asked instead");
-    Check(Contains(ui::kClientPasscodeHint, "empty"),
-        "the client hint says the field may be left empty");
+    Check(Contains(ui::kAuthNotPaired, ui::kPairedHeading) &&
+              Contains(ui::kAuthRefused, ui::kPairedHeading),
+        "the refusal texts name the Devices section by its real title");
+    Check(!Contains(ui::kClientSettingsHint, "scan"),
+        "the settings hint does not promise a device scan the app does not do");
 }
 
 void TestBindFallbackNamesTheMissingNetwork() {
@@ -76,14 +117,12 @@ void TestQueryFailureExplainsWhatToCheck() {
     const std::string msg = ui::SourceQueryFailed("192.168.1.10:47777");
     Check(Contains(msg, "192.168.1.10:47777"), "the user can see which machine stayed silent");
     Check(Contains(msg, "sharing"), "a host that is not sharing is the most likely cause");
-    Check(Contains(msg, "passcode"), "a wrong passcode fails the exact same way");
+    Check(Contains(msg, "authorized"), "an unauthorized key fails the exact same way");
     Check(Contains(ui::SourceQueryFailed(""), "No reply"),
         "an empty address still produces a sentence, not a crash");
 
     const std::string empty = ui::SourceQueryEmpty("192.168.1.10:47777");
     Check(Contains(empty, "192.168.1.10:47777"), "the user can see which machine held back");
-    Check(Contains(empty, "passcode"),
-        "a host that answers with nothing is guarding against a wrong passcode");
     Check(Contains(empty, "sharing"), "or it simply stopped sharing in the meantime");
 }
 
@@ -112,8 +151,6 @@ void TestThePortIsNeverHardcodedTwice() {
         "a terminal-only share reads the same way");
     Check(ui::ShareSummaryLine(false, false, 50123).empty(),
         "and nothing shared is nothing said");
-    Check(Contains(ui::SharingStatusLine(50123), "50123"),
-        "the sharing banner quotes the port actually bound");
     Check(Contains(ui::InvalidAddressHint(), port), "so does the bad-address hint");
     Check(Contains(ui::InvalidAddressHint(), "192.168.1.10"),
         "the hint shows an example, so the user knows what shape to type");
@@ -181,15 +218,6 @@ void TestTrimStripsOnlyTheEdges() {
     Check(ui::TrimAscii("").empty(), "empty stays empty");
 }
 
-void TestParsePositiveUintIsStrict() {
-    std::printf("[strings] numeric entry fields fall back instead of guessing...\n");
-    Check(ui::ParsePositiveUint("60", 30) == 60, "a plain number parses");
-    Check(ui::ParsePositiveUint("0", 30) == 30, "zero is not a usable fps/bitrate");
-    Check(ui::ParsePositiveUint("", 30) == 30, "empty falls back");
-    Check(ui::ParsePositiveUint("6x", 30) == 30, "trailing junk falls back, not truncates");
-    Check(ui::ParsePositiveUint("99999999999", 30) == 30, "overflow falls back");
-}
-
 void TestPingLabelQuotesTheMeasurement() {
     std::printf("[strings] the ping label shows the measured number with its unit...\n");
     Check(ui::PingMs(12) == "12 ms", "a normal rtt renders as-is");
@@ -202,53 +230,6 @@ void TestTheAboutLineNamesTheBuild() {
         "the version line quotes the version the build was stamped with");
     Check(std::string(ui::kProjectUrl).rfind("https://github.com/", 0) == 0,
         "the project link points at GitHub over https");
-}
-
-void TestScanStatusCountsWhatWasChecked() {
-    std::printf("[strings] the scan status says how far it got and on which port...\n");
-    const std::string running = ui::ScanningStatus(64, 253, 50123);
-    Check(Contains(running, "64") && Contains(running, "253"),
-        "the user can see the sweep is progressing");
-    Check(Contains(running, "50123"), "and which port is being knocked on");
-    Check(Contains(ui::ScanFinishedStatus(1, 253), "1 device"),
-        "a single hit is not reported as devices");
-    Check(Contains(ui::ScanFinishedStatus(0, 253), "0 devices"),
-        "an empty network still reports how much was checked");
-}
-
-void TestRecheckNotesQuoteTheRealInterval() {
-    std::printf("[strings] the user is told how often a list refreshes itself...\n");
-    Check(Contains(ui::ScanRecheckNote(45), "45"), "the rescan note quotes the caller's delay");
-    Check(Contains(ui::StatusRecheckNote(30), "30"),
-        "the status note quotes the poller's own round gap");
-    Check(!Contains(ui::ScanRecheckNote(45), "shortly"),
-        "no vague wording survives where a number is available");
-}
-
-void TestDeviceListNotesReadTheSameOnEveryClient() {
-    std::printf("[strings] the two device lists explain themselves the same way everywhere...\n");
-    Check(ui::LanDevicesNote(0, 0, 45) == ui::kScanNoLocalNetwork,
-        "a machine with no local network says so instead of reporting 0 of 0");
-
-    const std::string empty = ui::LanDevicesNote(0, 253, 45);
-    Check(Contains(empty, "0 devices") && Contains(empty, "45"),
-        "an empty sweep still says how much was checked and when it retries");
-    Check(!Contains(empty, ui::kLanDevicesHint),
-        "there is nothing to click, so no click hint is offered");
-    Check(Contains(empty, ui::kLanDevicesNoneSharing),
-        "an empty sweep says why a machine would be missing, not just that none was found");
-
-    const std::string found = ui::LanDevicesNote(2, 253, 45);
-    Check(Contains(found, ui::kLanDevicesHint) && Contains(found, "45"),
-        "once devices are listed the user is told to click one, and when the list refreshes");
-    Check(!Contains(found, ui::kLanDevicesNoneSharing),
-        "the missing-machine explanation is dropped once the list has something in it");
-
-    Check(ui::RecentDevicesNote(0, 30) == ui::kRecentDevicesEmpty,
-        "an empty history explains what will fill it");
-    const std::string recent = ui::RecentDevicesNote(3, 30);
-    Check(Contains(recent, ui::kRecentDevicesHint) && Contains(recent, "30"),
-        "a populated history says it is clickable and how often status is rechecked");
 }
 
 void TestTerminalRefusalsNameTheirOwnCause() {
@@ -264,17 +245,18 @@ void TestTerminalRefusalsNameTheirOwnCause() {
 }
 
 void TestEveryAuthVerdictReadsAsItsOwnMessage() {
-    std::printf("[strings] each auth verdict has its own words, and lockout names itself...\n");
+    std::printf("[strings] each auth verdict has its own words, including version mismatch...\n");
     std::vector<std::string> seen;
-    for (uint8_t c = 0; c <= uint8_t(AuthResultCode::Locked); ++c) {
+    for (uint8_t c = 0; c <= uint8_t(AuthResultCode::LocalKeyUnavailable); ++c) {
         const std::string text = ui::AuthRefusalText(AuthResultCode(c));
         Check(!text.empty(), "every verdict has words to show");
         for (const std::string& other : seen)
             Check(text != other, "and no two verdicts share them");
         seen.push_back(text);
     }
-    Check(ui::AuthRefusalText(AuthResultCode::Locked) == std::string(ui::kAuthLocked),
-        "a lockout shows the lockout text, not the generic refusal");
+    Check(ui::AuthRefusalText(AuthResultCode::VersionMismatch) ==
+              std::string(ui::kAuthVersionMismatch),
+        "an incompatible version shows the version message");
 }
 
 void TestClampWarningQuotesTheProtocolLimit() {
@@ -302,8 +284,17 @@ void TestOneHostIsOneAddressHoweverItIsSpelled() {
 
 }
 
+void TestQrExpiryCountsDownToZero() {
+    std::printf("[strings] the QR window counts the five minutes down and stops at zero...\n");
+    Check(ui::QrExpiryLine(300) == "Expires in 5:00", "a fresh code shows the full five minutes");
+    Check(ui::QrExpiryLine(65) == "Expires in 1:05", "seconds under ten keep their leading zero");
+    Check(ui::QrExpiryLine(0) == "Expires in 0:00", "the last second reads as zero");
+    Check(ui::QrExpiryLine(-7) == "Expires in 0:00", "an overdue clock never goes negative");
+}
+
 void RunStringsTests() {
     TestEveryLabelSaysSomething();
+    TestQrExpiryCountsDownToZero();
     TestConnectingMentionsTheAddress();
     TestQueryFailureExplainsWhatToCheck();
     TestHostTitleOnlyShowsAKnownSize();
@@ -312,12 +303,8 @@ void RunStringsTests() {
     TestThePortFieldFallsBackToTheDefault();
     TestTheAddressAndPortFieldsComposeOneAddress();
     TestTrimStripsOnlyTheEdges();
-    TestParsePositiveUintIsStrict();
     TestPingLabelQuotesTheMeasurement();
     TestTheAboutLineNamesTheBuild();
-    TestScanStatusCountsWhatWasChecked();
-    TestRecheckNotesQuoteTheRealInterval();
-    TestDeviceListNotesReadTheSameOnEveryClient();
     TestTerminalRefusalsNameTheirOwnCause();
     TestEveryAuthVerdictReadsAsItsOwnMessage();
     TestClampWarningQuotesTheProtocolLimit();

@@ -3,7 +3,14 @@ import SwiftUI
 @main
 struct DeskhubApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @State private var sharing = SharingModel()
+    @State private var sharing: SharingModel
+    @State private var tray = TrayPresence()
+
+    init() {
+        let sharing = SharingModel()
+        _sharing = State(initialValue: sharing)
+        Task { @MainActor in await sharing.launch() }
+    }
 
     var body: some Scene {
         Window("Deskhub", id: "main") {
@@ -11,19 +18,25 @@ struct DeskhubApp: App {
                 .onAppear {
                     NSApp.setActivationPolicy(.regular)
                 }
-                .onDisappear {
-                    if sharing.startHidden { NSApp.setActivationPolicy(.accessory) }
+                .onDisappear(perform: mainWindowClosed)
+                .onChange(of: sharing.startHidden) { _, on in
+                    if !on { tray.attachedForSession = false }
                 }
         }
         .windowResizability(.contentMinSize)
-        .defaultSize(width: 1040, height: 700)
+        .defaultSize(width: 1240, height: 780)
+
+        Window(DeskhubClient.string(DHStrQrWindowTitle), id: PairingQrShowButton.windowId) {
+            PairingQrWindow(sharing: sharing)
+        }
+        .windowResizability(.contentSize)
 
         WindowGroup(id: "connection", for: ConnectionRequest.self) { $request in
             if let request {
                 ConnectionWindow(request: request)
             }
         }
-        .windowResizability(.contentMinSize)
+        .windowResizability(.contentSize)
         .defaultSize(width: 460, height: 300)
 
         WindowGroup(id: "viewer", for: ViewerRequest.self) { $request in
@@ -61,10 +74,35 @@ struct DeskhubApp: App {
         MenuBarExtra(
             "Deskhub",
             systemImage: "rectangle.on.rectangle",
-            isInserted: Bindable(sharing).startHidden
+            isInserted: trayInserted
         ) {
             TrayMenu(sharing: sharing)
         }
+    }
+
+    private var trayInserted: Binding<Bool> {
+        Binding(
+            get: { sharing.startHidden || tray.attachedForSession },
+            set: { inserted in
+                guard !inserted else { return }
+                tray.attachedForSession = false
+                sharing.startHidden = false
+            }
+        )
+    }
+
+    private var keepsRunningWithoutMainWindow: Bool {
+        sharing.startHidden || sharing.isSharing || tray.attachedForSession
+    }
+
+    private func mainWindowClosed() {
+        guard !appDelegate.isTerminating else { return }
+        guard keepsRunningWithoutMainWindow else {
+            Task { @MainActor in NSApp.terminate(nil) }
+            return
+        }
+        if sharing.isSharing { tray.attachedForSession = true }
+        NSApp.setActivationPolicy(.accessory)
     }
 }
 
@@ -74,19 +112,16 @@ private struct TerminalWindow: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        TerminalScreen(
-            model: model,
-            title: DeskhubClient.addressHost(request.address)
-        )
-        .navigationTitle(DeskhubClient.addressHost(request.address))
-        .frame(minWidth: 640, idealWidth: 900, maxWidth: .infinity,
-               minHeight: 400, idealHeight: 560, maxHeight: .infinity)
-        .task {
-            if !model.open(address: request.address, passcode: request.passcode) {
-                dismiss()
+        TerminalScreen(model: model)
+            .navigationTitle(DeskhubClient.addressHost(request.address))
+            .frame(minWidth: 640, idealWidth: 900, maxWidth: .infinity,
+                   minHeight: 400, idealHeight: 560, maxHeight: .infinity)
+            .task {
+                if !model.open(address: request.address) {
+                    dismiss()
+                }
             }
-        }
-        .onDisappear { model.stop() }
+            .onDisappear { model.stop() }
     }
 }
 
@@ -98,7 +133,7 @@ private struct LocalShellWindow: View {
     private var title: String { DeskhubClient.string(DHStrTerminalLocalWindowTitle) }
 
     var body: some View {
-        TerminalScreen(model: model, title: title)
+        TerminalScreen(model: model)
             .navigationTitle(title)
             .frame(minWidth: 640, idealWidth: 900, maxWidth: .infinity,
                    minHeight: 400, idealHeight: 560, maxHeight: .infinity)
@@ -134,16 +169,12 @@ private struct TrayMenu: View {
         Button(DeskhubClient.string(DHStrTrayQuit)) { NSApp.terminate(nil) }
     }
 
-    private var mainWindow: NSWindow? {
-        NSApp.windows.first { $0.identifier?.rawValue.hasPrefix("main") == true }
-    }
-
     private var mainWindowShown: Bool {
-        mainWindow?.isVisible == true
+        NSApp.deskhubMainWindow?.isVisible == true
     }
 
     private func hideMainWindow() {
-        mainWindow?.close()
+        NSApp.deskhubMainWindow?.close()
     }
 
     private func showMainWindow() {

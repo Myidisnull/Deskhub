@@ -20,6 +20,7 @@ namespace {
 
 constexpr uint16_t kPerfPort = 47897;
 constexpr int kHandshakeRounds = 400;
+constexpr uint32_t kServiceTickMs = 1;
 constexpr size_t kPumpRoundsCap = 200'000;
 constexpr size_t kTerminalRecordBytes = 512;
 constexpr size_t kThroughputChunkBytes = 16 * 1024;
@@ -60,7 +61,7 @@ struct LoopbackPair {
 
     bool Start(const HostIdentity& identity, uint16_t port) {
         QuicSettings serverSettings;
-        serverSettings.certPemPath = identity.certPath;
+        serverSettings.certPem = deskhubp::TransportCertificatePem(identity);
         serverSettings.keyPemPath = identity.keyPath;
         if (!server.Listen(serverSettings, "127.0.0.1", port, HooksFor(serverSink)))
             return false;
@@ -75,8 +76,8 @@ struct LoopbackPair {
     }
 
     void Pump() {
-        client.Poll(NowUs(), 0);
-        server.Poll(NowUs(), 0);
+        client.Poll(NowUs(), kServiceTickMs);
+        server.Poll(NowUs(), kServiceTickMs);
     }
 
     void PumpUntilStreamed(uint64_t targetBytes) {
@@ -86,7 +87,7 @@ struct LoopbackPair {
 };
 
 uint64_t SendOnTerminalStream(LoopbackPair& pair, std::span<const uint8_t> bytes) {
-    pair.client.SendStream(pair.clientSink.conn, kQuicFirstTerminalStream, bytes);
+    pair.client.SendStream(pair.clientSink.conn, kQuicControlStream, bytes);
     return bytes.size();
 }
 
@@ -100,12 +101,10 @@ void RunQuicPerf() {
         return;
     }
 
-    const std::string savedCert = ReadAppDataFile(kHostCertFileName);
     const std::string savedKey = ReadAppDataFile(kHostKeyFileName);
-    ForgetHostIdentity();
-    const HostIdentity identity = LoadOrCreateHostIdentity("deskhub-perf");
+    RemoveAppDataFile(kHostKeyFileName);
+    const HostIdentity identity = LoadOrCreateHostIdentity();
     const auto restoreIdentity = [&] {
-        if (!savedCert.empty()) WriteAppDataFile(kHostCertFileName, savedCert);
         if (!savedKey.empty()) WriteAppDataFile(kHostKeyFileName, savedKey);
     };
     if (!identity.Valid()) {
@@ -128,14 +127,14 @@ void RunQuicPerf() {
                          fresh.Connect(QuicSettings{}, target, "deskhub-perf",
                              HooksFor(freshSink));
                          for (int i = 0; i < kHandshakeRounds && !freshSink.connected; ++i) {
-                             fresh.Poll(NowUs(), 0);
-                             pair.server.Poll(NowUs(), 0);
+                             fresh.Poll(NowUs(), kServiceTickMs);
+                             pair.server.Poll(NowUs(), kServiceTickMs);
                          }
                          Consume(freshSink.connected ? 1 : 0);
                          fresh.CloseConnection(freshSink.conn, 0, "perf done");
                          for (int i = 0; i < 10; ++i) {
-                             fresh.Poll(NowUs(), 0);
-                             pair.server.Poll(NowUs(), 0);
+                             fresh.Poll(NowUs(), kServiceTickMs);
+                             pair.server.Poll(NowUs(), kServiceTickMs);
                          }
                          fresh.Close();
                      }});
@@ -176,7 +175,7 @@ void RunQuicPerf() {
                          pair.Pump();
                      }});
 
-    MeasureScaling(ScalingWorkload{"quic/stream-drain-scaling", "KB", 64, 256, 8.0,
+    MeasureScaling(ScalingWorkload{"quic/stream-drain-scaling", "KB", 256, 1024, 8.0,
         [&](uint64_t units) {
             uint64_t sent = 0;
             while (sent < units * kBytesPerKilobyte) {

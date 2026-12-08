@@ -2,24 +2,16 @@
 
 #include <algorithm>
 
-#include "deskhub/ui/SecretText.h"
 #include "deskhub/ui/Strings.h"
+#include "deskhub/ui/UiSettings.h"
+
+#include "../net/RecordText.h"
 
 namespace deskhub::ui {
 
 namespace {
 
-bool ParseUnixTime(std::string_view s, int64_t& out) {
-    if (s.empty()) return false;
-    int64_t v = 0;
-    for (char c : s) {
-        if (c < '0' || c > '9') return false;
-        if (v > (INT64_MAX - 9) / 10) return false;
-        v = v * 10 + (c - '0');
-    }
-    out = v;
-    return true;
-}
+using detail::ParseUnixTime;
 
 bool ParseLine(std::string_view line, RecentDevice& out) {
     const std::string trimmed = TrimAscii(line);
@@ -33,17 +25,16 @@ bool ParseLine(std::string_view line, RecentDevice& out) {
     const size_t next = rest.find(' ');
 
     std::string addr = rest;
-    std::string passcode;
+    std::string name;
     if (next != std::string::npos) {
-        const std::string tail = DecodeSecret(TrimAscii(std::string_view(rest).substr(next + 1)));
-        if (IsValidPasscode(tail)) passcode = tail;
         addr = TrimAscii(std::string_view(rest).substr(0, next));
+        name = TruncateDeviceName(TrimAscii(std::string_view(rest).substr(next + 1)));
     }
     if (addr.empty()) return false;
 
     out.addr = std::move(addr);
+    out.name = std::move(name);
     out.lastConnectedUnix = stamp;
-    out.passcode = std::move(passcode);
     return true;
 }
 
@@ -79,9 +70,10 @@ std::string SerializeRecentDevices(const std::vector<RecentDevice>& devices) {
         out += std::to_string(d.lastConnectedUnix);
         out += ' ';
         out += d.addr;
-        if (IsValidPasscode(d.passcode)) {
+        const std::string name = TruncateDeviceName(d.name);
+        if (!name.empty()) {
             out += ' ';
-            out += EncodeSecret(d.passcode);
+            out += name;
         }
         out += '\n';
         ++count;
@@ -89,24 +81,14 @@ std::string SerializeRecentDevices(const std::vector<RecentDevice>& devices) {
     return out;
 }
 
-void TouchRecentDevice(std::vector<RecentDevice>& devices, std::string_view addr,
-    int64_t nowUnix, std::string_view passcode) {
+void TouchRecentDevice(std::vector<RecentDevice>& devices, std::string_view addr, int64_t nowUnix,
+    std::string_view name) {
     const std::string trimmed = TrimAscii(addr);
     if (trimmed.empty()) return;
 
-    std::string kept = IsValidPasscode(passcode) ? std::string(passcode)
-                                                 : PasscodeForDevice(devices, trimmed);
     RemoveRecentDevice(devices, trimmed);
-    devices.insert(devices.begin(), RecentDevice{trimmed, nowUnix, std::move(kept)});
+    devices.insert(devices.begin(), RecentDevice{trimmed, nowUnix, TruncateDeviceName(name)});
     if (devices.size() > kMaxRecentDevices) devices.resize(kMaxRecentDevices);
-}
-
-std::string PasscodeForDevice(const std::vector<RecentDevice>& devices, std::string_view addr) {
-    const std::string wanted = NormalizedDeviceAddr(addr);
-    if (wanted.empty()) return {};
-    for (const RecentDevice& d : devices)
-        if (NormalizedDeviceAddr(d.addr) == wanted) return d.passcode;
-    return {};
 }
 
 void RemoveRecentDevice(std::vector<RecentDevice>& devices, std::string_view addr) {

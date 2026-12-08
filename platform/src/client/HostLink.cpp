@@ -2,6 +2,7 @@
 
 #include "deskhub/session/LinkRecovery.h"
 #include "deskhub/ui/Strings.h"
+#include "deskhubp/client/HostProfiles.h"
 #include "deskhubp/diag/Log.h"
 #include "deskhubp/system/Clock.h"
 #include "deskhubp/system/HostIdentity.h"
@@ -74,7 +75,6 @@ bool HostLink::Start(const HostLinkConfig& config, HostLinkCallbacks callbacks) 
     stop_.store(false, std::memory_order_release);
     peerGone_.store(false, std::memory_order_release);
     trustDecision_.store(int(TrustDecision::Pending), std::memory_order_release);
-    authCode_.store(deskhub::AuthResultCode::NotPaired, std::memory_order_release);
     autoTrustPending_.store(false, std::memory_order_release);
     redial_.store(false, std::memory_order_release);
     pulse_.Reset();
@@ -83,11 +83,12 @@ bool HostLink::Start(const HostLinkConfig& config, HostLinkCallbacks callbacks) 
         fingerprint_ = deskhub::Fingerprint{};
         verdict_ = deskhub::TrustVerdict::Unknown;
         message_.clear();
-        pulseView_ = deskhub::LinkPulseView{};
     }
     keepaliveIntervalUs_ = deskhub::KeepaliveIntervalUs(QuicSettings{}.idleTimeoutMs);
     linkLostAtUs_ = 0;
     redialAttempts_ = 0;
+    approvalStartedUs_ = 0;
+    approvalAttempts_ = 0;
 
     sock_.SetRecvTimeout(config_.recvWaitMs);
     sock_.SetOnPeerGone([this](const NetAddr& peer) {
@@ -126,11 +127,6 @@ void HostLink::RejectFingerprint() {
 
 void HostLink::RequestRedial() {
     redial_.store(true, std::memory_order_release);
-}
-
-deskhub::LinkPulseView HostLink::Pulse() const {
-    const std::lock_guard<std::mutex> lock(mutex_);
-    return pulseView_;
 }
 
 bool HostLink::Send(std::span<const uint8_t> message) {
@@ -189,16 +185,6 @@ void HostLink::SendLinkPing(uint64_t nowUs) {
     uint8_t buf[deskhub::kMaxDatagram];
     const size_t n = deskhub::BuildPing(buf, 0, pulse_.MakePing(nowUs));
     if (n) Send(std::span<const uint8_t>(buf, n));
-    PublishPulse(nowUs);
-}
-
-void HostLink::PublishPulse(uint64_t nowUs) {
-    const deskhub::LinkPulseView view = pulse_.View(nowUs);
-    {
-        const std::lock_guard<std::mutex> lock(mutex_);
-        pulseView_ = view;
-    }
-    if (cb_.onPulse) cb_.onPulse(view);
 }
 
 void HostLink::Loop() {
@@ -210,14 +196,21 @@ void HostLink::Loop() {
             resumed ? deskhub::ui::kTerminalReattached : std::string_view{});
         linkLostAtUs_ = 0;
         redialAttempts_ = 0;
+        approvalStartedUs_ = 0;
+        approvalAttempts_ = 0;
         redial_.store(false, std::memory_order_release);
         pulse_.Reset();
-        PublishPulse(NowUs());
         if (cb_.onReady) cb_.onReady(resumed);
 
         PumpReady();
         if (stop_.load(std::memory_order_acquire)) break;
 
+        if (sock_.PeerForgotThisDevice(config_.host)) {
+            LOGW("link: %s removed this device from its allowed devices",
+                config_.host.ToString().c_str());
+            Fail(HostLinkState::Refused, deskhub::ui::kAuthDeviceRemoved);
+            break;
+        }
         if (!config_.recoverLink) {
             Fail(HostLinkState::Failed, deskhub::ui::kTerminalUnreachable);
             break;
@@ -236,7 +229,11 @@ void HostLink::Loop() {
 bool HostLink::DialAndAdmit() {
     while (!stop_.load(std::memory_order_acquire)) {
         const bool recovering = linkLostAtUs_ != 0;
-        if (recovering) {
+        const bool awaitingApproval = State() == HostLinkState::AwaitingApproval;
+        if (awaitingApproval) {
+            sock_.Close();
+            if (!WaitBeforeRedial(approvalAttempts_++)) return false;
+        } else if (recovering) {
             if (!deskhub::ReconnectStillWorthTrying(NowUs() - linkLostAtUs_,
                     config_.recoverGraceUs)) {
                 LOGW("link: gave up reconnecting to %s after %u attempts",
@@ -244,16 +241,14 @@ bool HostLink::DialAndAdmit() {
                 Fail(HostLinkState::Failed, deskhub::ui::kTerminalUnreachable);
                 return false;
             }
-            const uint64_t waitUntil = NowUs() + deskhub::ReconnectDelayUs(redialAttempts_);
-            while (!stop_.load(std::memory_order_acquire) && NowUs() < waitUntil)
-                SleepUs(kDecisionPollUs);
-            if (stop_.load(std::memory_order_acquire)) return false;
+            if (!WaitBeforeRedial(redialAttempts_)) return false;
             ++redialAttempts_;
         }
 
         peerGone_.store(false, std::memory_order_release);
         sock_.Close();
-        if (!recovering) SetState(HostLinkState::Connecting, deskhub::ui::kTransferConnecting);
+        if (!recovering && !awaitingApproval)
+            SetState(HostLinkState::Connecting, deskhub::ui::kTransferConnecting);
         if (!sock_.Connect(QuicSettings{}, config_.host, config_.hostLabel)) {
             Fail(HostLinkState::Failed, deskhub::ui::kTerminalUnreachable);
             return false;
@@ -266,8 +261,44 @@ bool HostLink::DialAndAdmit() {
         if (!SettleTrust()) return false;
         if (RunAuth()) return true;
         if (Settled() || stop_.load(std::memory_order_acquire)) return false;
+        if (State() == HostLinkState::AwaitingApproval && !KeepWaitingForApproval()) return false;
     }
     return false;
+}
+
+bool HostLink::WaitBeforeRedial(uint32_t attempt) {
+    const uint64_t waitUntil = NowUs() + deskhub::ReconnectDelayUs(attempt);
+    while (!stop_.load(std::memory_order_acquire) && NowUs() < waitUntil) SleepUs(kDecisionPollUs);
+    return !stop_.load(std::memory_order_acquire);
+}
+
+bool HostLink::KeepWaitingForApproval() {
+    if (NowUs() - approvalStartedUs_ < config_.approvalWaitUs) return true;
+    LOGW("link: %s did not approve this device within the wait",
+        config_.host.ToString().c_str());
+    Fail(HostLinkState::Refused,
+        deskhub::ui::AuthRefusalText(deskhub::AuthResultCode::AwaitingApproval));
+    return false;
+}
+
+bool HostLink::PinExpectedHostKey(const deskhub::Fingerprint& expected,
+    const deskhub::Fingerprint& peer, const std::string& endpoint) {
+    if (expected != peer) {
+        LOGW("[Link] %s answered with %s, not the key the invite named",
+            endpoint.c_str(), deskhub::FormatFingerprint(peer).c_str());
+        Fail(HostLinkState::Failed, deskhub::ui::kInviteHostMismatch);
+        return false;
+    }
+    if (TrustNewHost(endpoint, peer) != deskhub::ui::HostProfileError::None) {
+        Fail(HostLinkState::Failed,
+            deskhub::ui::AuthRefusalText(deskhub::AuthResultCode::ConfigError));
+        return false;
+    }
+    LOGI("[Link] Trusted %s from its invite: %s", endpoint.c_str(),
+        deskhub::FormatFingerprint(peer).c_str());
+    const std::lock_guard<std::mutex> lock(mutex_);
+    verdict_ = deskhub::TrustVerdict::Trusted;
+    return true;
 }
 
 bool HostLink::AwaitEstablished() {
@@ -286,57 +317,40 @@ bool HostLink::SettleTrust() {
     }
 
     const std::string endpoint = config_.host.ToString();
-    const deskhub::TrustVerdict verdict = CheckTrustedHost(endpoint, *peer);
+    const auto trustedHosts = TryLoadTrustStore();
+    if (!trustedHosts) {
+        Fail(HostLinkState::Failed, deskhub::ui::AuthRefusalText(deskhub::AuthResultCode::ConfigError));
+        return false;
+    }
+    const deskhub::TrustVerdict verdict = trustedHosts->Check(*peer);
     {
         const std::lock_guard<std::mutex> lock(mutex_);
         fingerprint_ = *peer;
         verdict_ = verdict;
     }
 
-    if (verdict != deskhub::TrustVerdict::Changed) {
-        autoTrustPending_.store(verdict == deskhub::TrustVerdict::Unknown,
-            std::memory_order_release);
+    if (config_.expectedHostKey) return PinExpectedHostKey(*config_.expectedHostKey, *peer, endpoint);
+    if (verdict == deskhub::TrustVerdict::Trusted) {
+        TouchTrustedHost(*peer, endpoint, NowUnixSeconds());
         return true;
     }
-    if (!config_.trustGate) {
-        autoTrustPending_.store(false, std::memory_order_release);
+    if (config_.acceptNewHostKey &&
+        TrustNewHost(endpoint, *peer) == deskhub::ui::HostProfileError::None) {
+        LOGI("[Link] Trusted the new host key of %s: %s", endpoint.c_str(),
+            deskhub::FormatFingerprint(*peer).c_str());
+        const std::lock_guard<std::mutex> lock(mutex_);
+        verdict_ = deskhub::TrustVerdict::Trusted;
         return true;
     }
-
-    trustDecision_.store(int(TrustDecision::Pending), std::memory_order_release);
-    SetState(HostLinkState::Deciding, deskhub::ui::kTrustChangedBody);
-    if (cb_.onTrustAsked) cb_.onTrustAsked(verdict, FormatFingerprint(*peer));
-
-    uint8_t buf[deskhub::kMaxRecordSize];
-    uint64_t lastKeepaliveUs = NowUs();
-    while (!stop_.load(std::memory_order_acquire)) {
-        const auto decision = TrustDecision(trustDecision_.load(std::memory_order_acquire));
-        if (decision == TrustDecision::Rejected) {
-            Fail(HostLinkState::Ended, deskhub::ui::kTrustReject);
-            return false;
-        }
-        if (decision == TrustDecision::Accepted) {
-            RememberTrustedHost(endpoint, config_.hostLabel, *peer, NowUnixSeconds());
-            {
-                const std::lock_guard<std::mutex> lock(mutex_);
-                verdict_ = deskhub::TrustVerdict::Trusted;
-            }
-            return true;
-        }
-        NetAddr from;
-        if (sock_.RecvFrom(buf, sizeof(buf), from) < 0) SleepUs(kDecisionPollUs);
-        const uint64_t nowUs = NowUs();
-        if (deskhub::KeepaliveDue(nowUs, lastKeepaliveUs, keepaliveIntervalUs_)) {
-            sock_.SendKeepalive(config_.host);
-            lastKeepaliveUs = nowUs;
-        }
-    }
+    Fail(HostLinkState::Failed, deskhub::ui::AuthRefusalText(deskhub::AuthResultCode::UntrustedHost));
     return false;
 }
 
 bool HostLink::RunAuth() {
     const bool recovering = linkLostAtUs_ != 0;
-    if (!recovering) SetState(HostLinkState::Authing, deskhub::ui::kTransferConnecting);
+    const bool awaitingApproval = State() == HostLinkState::AwaitingApproval;
+    if (!recovering && !awaitingApproval)
+        SetState(HostLinkState::Authing, deskhub::ui::kTransferConnecting);
 
     deskhub::Fingerprint peer;
     {
@@ -345,34 +359,37 @@ bool HostLink::RunAuth() {
     }
 
     ClientAuthConfig auth;
-    auth.identity = LoadOrCreateHostIdentity(config_.clientName);
-    auth.passcode = config_.passcode;
-    auth.hostFingerprint = peer;
-    auth.clientName = config_.clientName;
-
-    deskhub::AuthResultCode code = deskhub::AuthResultCode::NotPaired;
-    bool hostProved = false;
-    const bool allowed = sock_.RunClientAuth(config_.host, std::move(auth), config_.authTimeoutMs,
-        code, hostProved, &stop_);
-    authCode_.store(code, std::memory_order_release);
-    if (!allowed) {
-        if (stop_.load(std::memory_order_acquire)) return false;
-        if (recovering && code == deskhub::AuthResultCode::TimedOut) return false;
-        Fail(HostLinkState::Refused, deskhub::ui::AuthRefusalText(code));
+    auth.identity = LoadOrCreateHostIdentity();
+    if (!auth.identity.Valid()) {
+        Fail(HostLinkState::Failed,
+            deskhub::ui::AuthRefusalText(deskhub::AuthResultCode::LocalKeyUnavailable));
         return false;
     }
+    auth.hostFingerprint = peer;
+    auth.clientName = config_.clientName;
+    auth.pairingToken = config_.pairingToken;
 
-    if (hostProved && autoTrustPending_.exchange(false, std::memory_order_acq_rel) &&
-        !deskhub::IsZero(peer)) {
-        {
-            const std::lock_guard<std::mutex> lock(mutex_);
-            verdict_ = deskhub::TrustVerdict::Trusted;
-        }
-        RememberTrustedHost(config_.host.ToString(), config_.hostLabel, peer, NowUnixSeconds());
-        LOGI("link: passcode accepted \xE2\x80\x94 remembering %s as %s",
-            config_.host.ToString().c_str(), FormatFingerprint(peer).c_str());
+    deskhub::AuthResultCode code = deskhub::AuthResultCode::NotPaired;
+    const bool allowed = sock_.RunClientAuth(config_.host, std::move(auth), config_.authTimeoutMs,
+        code, &stop_);
+    if (allowed) return true;
+    if (stop_.load(std::memory_order_acquire)) return false;
+    if (recovering && code == deskhub::AuthResultCode::TimedOut) return false;
+    if (code == deskhub::AuthResultCode::AwaitingApproval) {
+        config_.pairingToken.clear();
+        if (approvalStartedUs_ == 0) approvalStartedUs_ = NowUs();
+        if (!awaitingApproval)
+            SetState(HostLinkState::AwaitingApproval,
+                deskhub::ui::AwaitingApprovalLine(config_.hostLabel));
+        return false;
     }
-    return true;
+    if (awaitingApproval && code == deskhub::AuthResultCode::NotPaired) {
+        LOGW("link: %s declined this device's request", config_.host.ToString().c_str());
+        Fail(HostLinkState::Refused, deskhub::ui::kAuthDeclined);
+        return false;
+    }
+    Fail(HostLinkState::Refused, deskhub::ui::AuthRefusalText(code));
+    return false;
 }
 
 void HostLink::PumpReady() {
@@ -391,6 +408,7 @@ void HostLink::PumpReady() {
         }
 
         const uint64_t nowUs = NowUs();
+        pulse_.Tick(nowUs);
         if (pulse_.PingDue(nowUs)) SendLinkPing(nowUs);
         if (config_.recoverLink && pulse_.Stalled(nowUs)) {
             LOGW("link: no pong from %s for %llu ms \xE2\x80\x94 treating the link as lost",
@@ -413,7 +431,7 @@ void HostLink::Route(std::span<const uint8_t> message) {
     if (!header || size_t(header->chan) >= deskhub::kChanCount) return;
     if (header->type == deskhub::MsgType::Pong && header->sessionId == 0) {
         const auto pong = deskhub::ParsePingPong(deskhub::PayloadOf(message));
-        if (pong && pulse_.OnPong(*pong, NowUs())) PublishPulse(NowUs());
+        if (pong) pulse_.OnPong(*pong, NowUs());
         return;
     }
     const std::lock_guard<std::mutex> lock(routeMutex_);

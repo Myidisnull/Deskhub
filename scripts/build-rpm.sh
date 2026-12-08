@@ -19,10 +19,9 @@ RPM="$DIST/deskhub-${VERSION}-1.${ARCH}.rpm"
 rm -rf "$PKGROOT" "$TOP" "$RPM"
 scripts/stage-linux-pkgroot.sh "$PKGROOT"
 
-CLI_FILES=""
-if [ -f "$PKGROOT/usr/bin/deskhub-cli" ]; then
-    CLI_FILES="/usr/bin/deskhub-cli"
-fi
+license_files_of() {
+    (cd "$1" && find "usr/share/doc/$2/licenses" -type f | sort | sed 's|^|%license /|')
+}
 
 mkdir -p "$TOP/SPECS"
 cat > "$TOP/SPECS/deskhub.spec" <<EOF
@@ -35,16 +34,20 @@ Version: $VERSION
 Release: 1
 Summary: LAN remote desktop - share and control screens
 License: MIT
-URL: https://github.com/manhpham90vn/Deskhub
+URL: https://github.com/Bitfaring/Deskhub
 Recommends: xdg-desktop-portal
+Provides: deskhub-cli = $VERSION
+Obsoletes: deskhub-cli < $VERSION
 
 %description
 Deskhub shares the screen of one machine and controls it from another
 over UDP on the local network.
 
-This package contains the Linux app (host + viewer role) and the udev
-rule that grants access to /dev/uinput, so remote mouse and keyboard
-input works without any manual permission setup.
+This package contains the Linux app (host + viewer role), the deskhub-cli
+command for scripts and SSH sessions, the deskhubd service that shares the
+sign-in screen once access before sign-in is switched on, and the udev rule
+that grants access to /dev/uinput, so remote mouse and keyboard input works
+without any manual permission setup.
 
 %install
 cp -a %{pkgroot}/. %{buildroot}/
@@ -55,15 +58,33 @@ if command -v udevadm >/dev/null 2>&1; then
     modprobe uinput 2>/dev/null || :
     udevadm trigger --name-match=uinput || :
 fi
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || :
+    systemctl enable deskhubd.service || :
+    systemctl restart deskhubd.service || :
+fi
+
+%preun
+if [ "\$1" = 0 ] && [ -d /run/systemd/system ]; then
+    systemctl disable --now deskhubd.service || :
+fi
 
 %postun
-if [ "\$1" = 0 ] && command -v udevadm >/dev/null 2>&1; then
-    udevadm control --reload-rules || :
+if [ "\$1" = 0 ]; then
+    rm -rf /var/lib/deskhub
+    if command -v udevadm >/dev/null 2>&1; then
+        udevadm control --reload-rules || :
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || :
+    fi
 fi
 
 %files
 /usr/bin/deskhub
-$CLI_FILES
+/usr/bin/deskhub-cli
+/usr/libexec/deskhub/deskhubd
+/usr/lib/systemd/system/deskhubd.service
 /usr/share/applications/deskhub.desktop
 /usr/share/icons/hicolor/256x256/apps/deskhub.png
 /usr/share/icons/hicolor/512x512/apps/deskhub.png
@@ -71,7 +92,7 @@ $CLI_FILES
 /usr/lib/modules-load.d/deskhub.conf
 %doc /usr/share/doc/deskhub/copyright
 %doc /usr/share/doc/deskhub/THIRD_PARTY_NOTICES.md
-%license /usr/share/doc/deskhub/LGPL-2.1.txt
+$(license_files_of "$PKGROOT" deskhub)
 EOF
 
 rpmbuild -bb "$TOP/SPECS/deskhub.spec" \

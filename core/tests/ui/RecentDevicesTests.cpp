@@ -14,59 +14,34 @@ namespace {
 void TestRoundTrip() {
     std::printf("[recent] a saved list comes back exactly as it was...\n");
     std::vector<ui::RecentDevice> devices{
-        {"192.168.1.10", 1754300000, "0417"},
-        {"192.168.1.20:5000", 1754200000, ""},
+        {"192.168.1.10", 1754300000},
+        {"192.168.1.20:5000", 1754200000},
     };
     const std::string text = ui::SerializeRecentDevices(devices);
     Check(ui::ParseRecentDevices(text) == devices, "serialize then parse is identity");
 }
 
-void TestPasscodePerDevice() {
-    std::printf("[recent] each device remembers its own passcode, or none...\n");
-    std::vector<ui::RecentDevice> devices;
-    ui::TouchRecentDevice(devices, "192.168.1.10", 100, "0417");
-    ui::TouchRecentDevice(devices, "192.168.1.20", 110, "");
-    ui::TouchRecentDevice(devices, "192.168.1.30", 120, "12ab");
-
-    Check(ui::PasscodeForDevice(devices, "192.168.1.10") == "0417",
-        "the code typed for a device is what comes back for it");
-    Check(ui::PasscodeForDevice(devices, "192.168.1.20").empty(),
-        "a device connected without a code keeps none");
-    Check(ui::PasscodeForDevice(devices, "192.168.1.30").empty(),
-        "an invalid code is never stored");
-    Check(ui::PasscodeForDevice(devices, "10.0.0.1").empty(),
-        "an address we have never seen has no code");
-
-    ui::TouchRecentDevice(devices, "192.168.1.10", 200, "");
-    Check(ui::PasscodeForDevice(devices, "192.168.1.10") == "0417",
-        "reconnecting without a code keeps the remembered one");
-    ui::TouchRecentDevice(devices, "192.168.1.10", 300, "5150");
-    Check(ui::PasscodeForDevice(devices, "192.168.1.10") == "5150",
-        "and a newly typed code replaces it");
-    ui::TouchRecentDevice(devices, "192.168.1.10", 400, "12ab");
-    Check(ui::PasscodeForDevice(devices, "192.168.1.10") == "5150",
-        "a mistyped code does not wipe the remembered one");
-
-    const std::vector<ui::RecentDevice> saved{{"192.168.1.50", 1754300000, "0417"}};
+void TestHostNamesAreKept() {
+    std::printf("[recent] each address keeps the name its host reported...\n");
+    const std::vector<ui::RecentDevice> saved{{"192.168.1.50", 1754300000, "Office PC"},
+        {"192.168.1.51", 1754200000, ""}};
     const std::string text = ui::SerializeRecentDevices(saved);
-    Check(text.find("0417") == std::string::npos,
-        "the file never carries the digits in the clear");
-    Check(ui::ParseRecentDevices(text) == saved, "but the app reads its own file back");
+    Check(text == "1754300000 192.168.1.50 Office PC\n1754200000 192.168.1.51\n",
+        "the name follows the address, and a host without one writes nothing extra");
+    Check(ui::ParseRecentDevices(text) == saved, "names with spaces read back exactly");
 
-    const auto reloaded = ui::ParseRecentDevices(
-        "1754300000 192.168.1.40 9182\n"
-        "1754200000 192.168.1.41 999\n"
-        "1754100000 192.168.1.42\n"
-        "  1754000000   192.168.1.43   5150  \n");
-    Check(reloaded.size() == 4, "all four lines parse");
-    if (reloaded.size() == 4) {
-        Check(reloaded[0].passcode == "9182", "a 4-digit code on the line is read back");
-        Check(reloaded[1].addr == "192.168.1.41" && reloaded[1].passcode.empty(),
-            "a malformed code is dropped but the device is kept");
-        Check(reloaded[2].passcode.empty(), "an old line without a code still parses");
-        Check(reloaded[3].addr == "192.168.1.43" && reloaded[3].passcode == "5150",
-            "runs of spaces around the fields do not swallow the address");
-    }
+    const auto reloaded = ui::ParseRecentDevices("  1754000000   192.168.1.43   Lab  box  \n");
+    Check(reloaded.size() == 1 && reloaded[0].addr == "192.168.1.43" &&
+              reloaded[0].name == "Lab  box",
+        "runs of spaces around the fields do not swallow the address or the name");
+
+    std::vector<ui::RecentDevice> devices;
+    ui::TouchRecentDevice(devices, "192.168.1.60", 100, "Laptop\tA");
+    Check(devices.size() == 1 && devices[0].name == "LaptopA",
+        "a name with control characters is cleaned before it is kept");
+    ui::TouchRecentDevice(devices, "192.168.1.60", 200, "Laptop B");
+    Check(devices.size() == 1 && devices[0].name == "Laptop B",
+        "connecting again records the name the host reports now");
 }
 
 void TestParseSkipsGarbage() {
@@ -101,16 +76,16 @@ void TestTouchMovesToFront() {
         {"192.168.1.10", 100},
         {"192.168.1.20", 90},
     };
-    ui::TouchRecentDevice(devices, "192.168.1.20", 200);
+    ui::TouchRecentDevice(devices, "192.168.1.20", 200, "");
     Check(devices.size() == 2, "no duplicate is created");
     Check(devices[0].addr == "192.168.1.20" && devices[0].lastConnectedUnix == 200,
         "the touched device is first with the new timestamp");
 
-    ui::TouchRecentDevice(devices, "  192.168.1.30 ", 300);
+    ui::TouchRecentDevice(devices, "  192.168.1.30 ", 300, "");
     Check(devices.size() == 3 && devices[0].addr == "192.168.1.30",
         "a new address is trimmed and inserted at the top");
 
-    ui::TouchRecentDevice(devices, "   ", 400);
+    ui::TouchRecentDevice(devices, "   ", 400, "");
     Check(devices.size() == 3, "a blank address is ignored");
 }
 
@@ -118,7 +93,7 @@ void TestCapKeepsNewest() {
     std::printf("[recent] the list never grows past the cap...\n");
     std::vector<ui::RecentDevice> devices;
     for (int i = 0; i < 25; ++i)
-        ui::TouchRecentDevice(devices, "10.0.0." + std::to_string(i), 1000 + i);
+        ui::TouchRecentDevice(devices, "10.0.0." + std::to_string(i), 1000 + i, "");
     Check(devices.size() == ui::kMaxRecentDevices, "touch enforces the cap");
     Check(devices[0].addr == "10.0.0.24", "the newest device stays");
 
@@ -139,28 +114,15 @@ void TestRemove() {
     Check(devices.size() == 1 && devices[0].addr == "192.168.1.20", "the other entry stays");
     ui::RemoveRecentDevice(devices, "192.168.1.99");
     Check(devices.size() == 1, "removing an unknown address is a no-op");
-
-    std::vector<ui::RecentDevice> forgotten{{"192.168.1.10", 100, "0417"}};
-    ui::RemoveRecentDevice(forgotten, "192.168.1.10");
-    ui::TouchRecentDevice(forgotten, "192.168.1.10", 110, "");
-    Check(ui::PasscodeForDevice(forgotten, "192.168.1.10").empty(),
-        "a forgotten device does not come back with its old code");
 }
 
 void TestDefaultPortSpellingsAreOneDevice() {
     std::printf("[recent] a bare address and one with the default port are the same device...\n");
     std::vector<ui::RecentDevice> devices;
-    ui::TouchRecentDevice(devices, "192.168.1.60:47777", 100, "0417");
-
-    Check(ui::PasscodeForDevice(devices, "192.168.1.60") == "0417",
-        "the scanned spelling finds the code saved for the typed one");
-    Check(ui::PasscodeForDevice(devices, "192.168.1.60:5000").empty(),
-        "another port is a different device");
+    ui::TouchRecentDevice(devices, "192.168.1.60:47777", 100, "");
 
     ui::TouchRecentDevice(devices, "192.168.1.60", 200, "");
     Check(devices.size() == 1, "touching the other spelling replaces the entry");
-    Check(ui::PasscodeForDevice(devices, "192.168.1.60:47777") == "0417",
-        "the code carries over to the entry that replaced it");
 
     ui::RemoveRecentDevice(devices, "192.168.1.60:47777");
     Check(devices.empty(), "removing either spelling removes the device");
@@ -170,7 +132,7 @@ void TestDefaultPortSpellingsAreOneDevice() {
 
 void RunRecentDevicesTests() {
     TestRoundTrip();
-    TestPasscodePerDevice();
+    TestHostNamesAreKept();
     TestParseSkipsGarbage();
     TestParseDropsDuplicates();
     TestTouchMovesToFront();

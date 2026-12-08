@@ -10,18 +10,22 @@ import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -32,12 +36,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -58,19 +64,26 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -78,6 +91,8 @@ private const val TAG = "Deskhub"
 
 class MainActivity : ComponentActivity() {
     private var pendingShare: HostService.ShareRequest? = null
+    private var pendingInvite by mutableStateOf<String?>(null)
+    private var pendingSection by mutableStateOf<Section?>(null)
 
     private val projectionConsent =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -110,30 +125,30 @@ class MainActivity : ComponentActivity() {
         FilesHost.bind(application)
         askForNotifications()
         val prefs = getSharedPreferences("deskhub", Context.MODE_PRIVATE)
-        prefs.edit().remove("passcode").apply()
         val lastAddress = prefs.getString("addr", "").orEmpty()
 
         val debuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
-        var startSection = Section.CLIENT
+        val startSection = sectionExtra(intent)
         if (debuggable) {
-            startSection = sectionExtra(intent)
             intent?.getStringExtra("addr")?.let { addr ->
-                val passcode = intent.getStringExtra("passcode").orEmpty()
                 intent.removeExtra("addr")
-                openStream(addr, passcode, 0)
+                openStream(addr, 0)
             }
         }
+        pendingInvite = pairingInviteFrom(intent)
 
         setContent {
             MaterialTheme(colorScheme = DeskhubDarkColors) {
                 Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                    PairingPrompt()
                     Column(modifier = Modifier.safeDrawingPadding()) {
                         MainScreen(
                             initialSection = startSection,
                             initialAddress = lastAddress,
-                            initialPasscode = NativeClient.recentPasscode(lastAddress),
-                            onRemember = { addr, _ ->
+                            invite = pendingInvite,
+                            onInviteConsumed = { pendingInvite = null },
+                            requestedSection = pendingSection,
+                            onSectionConsumed = { pendingSection = null },
+                            onRemember = { addr ->
                                 prefs.edit().putString("addr", addr).apply()
                             },
                             onOpenStream = ::openStream,
@@ -145,6 +160,13 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        pairingInviteFrom(intent)?.let { pendingInvite = it }
+        if (intent.hasExtra(AccessRequestNotifier.EXTRA_SECTION)) pendingSection = sectionExtra(intent)
     }
 
     private fun askForNotifications() {
@@ -175,14 +197,12 @@ class MainActivity : ComponentActivity() {
 
     private fun openStream(
         addr: String,
-        passcode: String,
         sourceId: Int,
         sources: List<NativeClient.Source> = emptyList(),
     ) {
         startActivity(
             Intent(this, StreamActivity::class.java)
                 .putExtra("addr", addr)
-                .putExtra("passcode", passcode)
                 .putExtra("source", sourceId)
                 .putExtra("srcIds", sources.map { it.id }.toIntArray())
                 .putExtra("srcDisplayNames", sources.map { it.displayName }.toTypedArray())
@@ -190,33 +210,38 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private fun openShell(
-        addr: String,
-        passcode: String,
-    ) {
+    private fun openShell(addr: String) {
         startActivity(
             Intent(this, TerminalActivity::class.java)
-                .putExtra("addr", addr)
-                .putExtra("passcode", passcode),
+                .putExtra("addr", addr),
         )
     }
 }
 
 private const val POLL_INTERVAL_MS = 1000L
 private const val PORT_SETTLE_MS = 600L
+private const val UNSEEN_GENERATION = -1L
+private const val QR_QUIET_ZONE_MODULES = 4
+private const val QR_CELL_OVERLAP_PX = 0.5f
+private const val QR_WIDTH_FRACTION = 0.7f
+private const val MILLIS_PER_SECOND = 1000L
 
-private val AccentColor = Color(0xFF2563EB)
-private val HeadingColor = Color(0xFFE5E7EB)
-private val MutedColor = Color(0xFF9CA3AF)
-private val OnlineColor = Color(0xFF4ADE80)
-private val OfflineColor = Color(0xFFF87171)
+private const val OPAQUE_ALPHA = 0xFF000000.toInt()
+
+private fun darkThemeColor(id: Int) = Color(OPAQUE_ALPHA or NativeClient.themeColor(id, dark = true))
+
+private val AccentColor = darkThemeColor(NativeClient.THEME_ACCENT)
+private val HeadingColor = darkThemeColor(NativeClient.THEME_HEADING)
+private val MutedColor = darkThemeColor(NativeClient.THEME_MUTED)
+private val OnlineColor = darkThemeColor(NativeClient.THEME_ONLINE)
+private val PageColor = darkThemeColor(NativeClient.THEME_PAGE)
 
 private val DeskhubDarkColors =
     darkColorScheme(
         primary = AccentColor,
         onPrimary = Color.White,
-        background = Color.Black,
-        surface = Color.Black,
+        background = PageColor,
+        surface = PageColor,
     )
 
 private fun tabIcon(pathData: String): ImageVector =
@@ -288,23 +313,6 @@ private fun SectionLabel(text: String) {
     )
 }
 
-@Composable
-private fun HeadingRow(
-    text: String,
-    onRefresh: () -> Unit,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Heading(text, modifier = Modifier.weight(1f))
-        TextButton(onClick = onRefresh) {
-            Text(NativeClient.string(NativeClient.STR_REFRESH_NOW))
-        }
-    }
-}
-
 private enum class Section(
     val labelId: Int,
     val icon: ImageVector,
@@ -316,8 +324,13 @@ private enum class Section(
 }
 
 private fun sectionExtra(intent: Intent?): Section {
-    val name = intent?.getStringExtra("section") ?: return Section.CLIENT
+    val name = intent?.getStringExtra(AccessRequestNotifier.EXTRA_SECTION) ?: return Section.CLIENT
     return Section.entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: Section.CLIENT
+}
+
+private fun pairingInviteFrom(intent: Intent?): String? {
+    if (intent?.action != Intent.ACTION_VIEW) return null
+    return intent.dataString?.takeIf { NativeClient.isPairingInvite(it) }
 }
 
 private sealed interface Step {
@@ -336,99 +349,131 @@ private sealed interface Step {
 private fun MainScreen(
     initialSection: Section,
     initialAddress: String,
-    initialPasscode: String,
-    onRemember: (String, String) -> Unit,
-    onOpenStream: (String, String, Int, List<NativeClient.Source>) -> Unit,
-    onOpenShell: (String, String) -> Unit,
+    invite: String?,
+    onInviteConsumed: () -> Unit,
+    requestedSection: Section?,
+    onSectionConsumed: () -> Unit,
+    onRemember: (String) -> Unit,
+    onOpenStream: (String, Int, List<NativeClient.Source>) -> Unit,
+    onOpenShell: (String) -> Unit,
     onStartSharing: (HostService.ShareRequest) -> Unit,
     onStopSharing: () -> Unit,
 ) {
     var step by remember { mutableStateOf<Step>(Step.Address) }
     var address by remember { mutableStateOf(NativeClient.addressHost(initialAddress)) }
     var connectPort by remember { mutableStateOf(portFieldText(initialAddress)) }
-    var passcode by remember { mutableStateOf(initialPasscode) }
-    var deviceName by remember {
-        mutableStateOf(NativeClient.deviceName().ifBlank { Build.MODEL.orEmpty() })
-    }
     var connectError by remember { mutableStateOf("") }
+    var pendingTrust by remember { mutableStateOf<TrustRequest?>(null) }
     var authed by remember { mutableStateOf<NativeClient.HostQuery?>(null) }
     var authedAddr by remember { mutableStateOf("") }
-    var authedCode by remember { mutableStateOf("") }
     var querySeq by remember { mutableStateOf(0L) }
     var deviceRows by remember { mutableStateOf(emptyList<NativeClient.DeviceRow>()) }
-    var scanStatus by remember { mutableStateOf("") }
-    var pendingPick by remember { mutableStateOf<PendingPick?>(null) }
     var sendingTo by remember { mutableStateOf<FileSendDriver?>(null) }
     var section by remember { mutableStateOf(initialSection) }
     var port by remember { mutableStateOf(NativeClient.settingsPort()) }
+    var scanning by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    val rescanTicks = remember { NativeClient.rescanSeconds() }
-
     BackHandler(enabled = step != Step.Address) { step = Step.Address }
 
-    DisposableEffect(Unit) {
-        onDispose { NativeClient.scanCancel() }
-    }
-
     LaunchedEffect(port) {
-        NativeClient.watchRecent()
-        NativeClient.scanRestart(port)
-        var idleTicks = 0
         while (true) {
             deviceRows = NativeClient.deviceRows()
-            scanStatus = NativeClient.scanStatusText(port)
-            if (NativeClient.scanRunning()) {
-                idleTicks = 0
-            } else {
-                idleTicks++
-                if (idleTicks >= rescanTicks) {
-                    idleTicks = 0
-                    NativeClient.scanStart(port)
-                }
-            }
             delay(POLL_INTERVAL_MS)
         }
     }
 
-    val connect: (String) -> Unit = connectLambda@{ addr ->
-        if (!NativeClient.parseAddress(addr)) {
-            connectError = NativeClient.string(NativeClient.STR_INVALID_ADDRESS_HINT)
-            return@connectLambda
+    val adoptAddress: (String) -> Unit = { addr ->
+        if (addr.isNotBlank()) {
+            address = NativeClient.addressHost(addr)
+            connectPort = portFieldText(addr)
         }
-        val code = passcode.trim()
-        if (code.isNotEmpty() && !NativeClient.isValidPasscode(code)) {
-            connectError = NativeClient.string(NativeClient.STR_PASSCODE_INVALID)
-            return@connectLambda
+    }
+
+    val settle: suspend (NativeClient.QueryOutcome, String) -> Unit = { outcome, fallback ->
+        val answered = outcome.answeredAddress.ifBlank { fallback }
+        when (outcome) {
+            is NativeClient.QueryOutcome.Failed -> {
+                if (outcome.awaitingApproval) adoptAddress(answered)
+                connectError = outcome.reason
+            }
+
+            is NativeClient.QueryOutcome.UnknownHost -> pendingTrust = TrustRequest(answered, outcome.fingerprint)
+            is NativeClient.QueryOutcome.Reached -> {
+                adoptAddress(answered)
+                onRemember(answered)
+                deviceRows = NativeClient.deviceRows()
+                authed = outcome.query
+                authedAddr = answered
+            }
         }
+    }
+
+    val startQuery: (String, suspend () -> NativeClient.QueryOutcome) -> Unit = { fallback, query ->
         connectError = ""
         authed = null
-        deviceName = deviceName.trim().ifBlank { Build.MODEL.orEmpty() }
-        NativeClient.setDeviceName(deviceName)
+        NativeClient.setDeviceName(NativeClient.sessionDeviceName())
         val mine = Step.Querying(++querySeq)
         step = mine
         scope.launch {
-            val queried = NativeClient.queryHost(addr, code)
+            val outcome = query()
             if (step != mine) return@launch
             step = Step.Address
-            if (queried == null) {
-                connectError = NativeClient.sourceQueryFailed(addr)
-                return@launch
-            }
-            onRemember(addr, code)
-            NativeClient.recentTouch(addr, code)
-            NativeClient.watchRecent()
-            deviceRows = NativeClient.deviceRows()
-            authed = queried
-            authedAddr = addr
-            authedCode = code
+            settle(outcome, fallback)
         }
+    }
+
+    val connectByInvite: (String) -> Unit = inviteLambda@{ invite ->
+        val first = NativeClient.pairingInviteAddress(invite)
+        if (first.isEmpty()) {
+            connectError = NativeClient.string(NativeClient.STR_INVITE_INVALID)
+            return@inviteLambda
+        }
+        adoptAddress(first)
+        startQuery(first) { NativeClient.queryHostByInvite(invite) }
+    }
+
+    val connect: (String) -> Unit = connectLambda@{ text ->
+        val trimmed = text.trim()
+        if (NativeClient.isPairingInvite(trimmed)) {
+            connectByInvite(trimmed)
+            return@connectLambda
+        }
+        if (!NativeClient.parseAddress(trimmed)) {
+            connectError = NativeClient.string(NativeClient.STR_INVALID_ADDRESS_HINT)
+            return@connectLambda
+        }
+        startQuery(trimmed) { NativeClient.queryHost(trimmed) }
+    }
+
+    val confirmOutsideInvite: (String) -> Unit = { text ->
+        val trimmed = text.trim()
+        val newHostKey = NativeClient.pairingInviteNewHostKey(trimmed)
+        if (newHostKey.isEmpty()) {
+            connect(trimmed)
+        } else {
+            pendingTrust = TrustRequest(NativeClient.pairingInviteAddress(trimmed), newHostKey, trimmed)
+        }
+    }
+
+    LaunchedEffect(invite) {
+        if (invite == null) return@LaunchedEffect
+        onInviteConsumed()
+        scanning = false
+        section = Section.CLIENT
+        confirmOutsideInvite(invite)
+    }
+
+    LaunchedEffect(requestedSection) {
+        if (requestedSection == null) return@LaunchedEffect
+        onSectionConsumed()
+        section = requestedSection
     }
 
     val openDesktop: () -> Unit = {
         authed?.takeIf { it.sources.isNotEmpty() }?.let { query ->
             val decision = NativeClient.connectDecision(query.sources)
             if (decision >= 0) {
-                onOpenStream(authedAddr, authedCode, decision, query.sources)
+                onOpenStream(authedAddr, decision, query.sources)
             } else {
                 step = Step.Picking(query.sources)
             }
@@ -436,12 +481,12 @@ private fun MainScreen(
     }
 
     val openShell: () -> Unit = {
-        if (authed?.terminal == true) onOpenShell(authedAddr, authedCode)
+        if (authed?.terminal == true) onOpenShell(authedAddr)
     }
 
     val openFileSend: () -> Unit = {
         if (authed?.files == true) {
-            sendingTo = StandaloneFileSendDriver(authedAddr, authedCode, deviceName)
+            sendingTo = StandaloneFileSendDriver(authedAddr, NativeClient.sessionDeviceName())
         }
     }
 
@@ -450,26 +495,36 @@ private fun MainScreen(
         connectError = ""
     }
 
-    val pickDevice: (String, String) -> Unit = { addr, code ->
-        connectError = ""
-        pendingPick = PendingPick(addr, code)
+    val pickDevice: (String) -> Unit = { addr ->
+        address = NativeClient.addressHost(addr)
+        connectPort = portFieldText(addr)
+        connect(NativeClient.composeAddress(address, connectPort))
     }
 
-    if (step is Step.Querying) {
-        AlertDialog(
-            onDismissRequest = { step = Step.Address },
-            text = {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
-                    Text(NativeClient.string(NativeClient.STR_QUERYING_SOURCES))
+    val trust = pendingTrust
+    if (trust != null) {
+        TrustNewHostDialog(
+            request = trust,
+            onCancel = { pendingTrust = null },
+            onTrust = trustLambda@{
+                pendingTrust = null
+                if (trust.invite != null) {
+                    connectByInvite(trust.invite)
+                    return@trustLambda
+                }
+                val failure = NativeClient.trustNewHost(trust.address, trust.fingerprint)
+                if (failure != null) {
+                    connectError = failure
+                } else {
+                    connect(trust.address)
                 }
             },
-            confirmButton = {},
-            dismissButton = {
-                TextButton(onClick = { step = Step.Address }) { Text("Cancel") }
+        )
+    } else if (step is Step.Querying) {
+        QueryingDialog(
+            onCancel = {
+                NativeClient.cancelListSources()
+                step = Step.Address
             },
         )
     } else if (connectError.isNotEmpty()) {
@@ -493,6 +548,19 @@ private fun MainScreen(
         return
     }
 
+    if (scanning) {
+        QrScanScreen(
+            hint = NativeClient.string(NativeClient.STR_QR_HINT),
+            accepts = { NativeClient.isPairingInvite(it) },
+            onDecoded = { decoded ->
+                scanning = false
+                connect(decoded)
+            },
+            onClose = { scanning = false },
+        )
+        return
+    }
+
     when (val s = step) {
         is Step.Address, is Step.Querying ->
             HomeScreen(
@@ -508,26 +576,17 @@ private fun MainScreen(
                     connectPort = it
                     authed = null
                 },
-                passcode = passcode,
-                onPasscodeChange = {
-                    passcode = it
-                    authed = null
-                },
-                deviceName = deviceName,
-                onDeviceNameChange = { deviceName = it },
                 busy = step is Step.Querying,
                 authed = authed,
                 authedAddr = authedAddr,
                 onConnect = connect,
+                onScanQr = { scanning = true },
                 onDisconnect = disconnect,
                 onOpenDesktop = openDesktop,
                 onOpenShell = openShell,
                 onOpenFileSend = openFileSend,
                 deviceRows = deviceRows,
-                scanStatus = scanStatus,
                 onPickDevice = pickDevice,
-                onRescan = { scope.launch { NativeClient.scanRestart(port) } },
-                onRefreshStatus = { scope.launch { NativeClient.statusRefreshNow() } },
                 port = port,
                 onPortChange = { chosen ->
                     NativeClient.setSettingsPort(chosen)
@@ -543,31 +602,72 @@ private fun MainScreen(
                 sources = s.sources,
                 onPick = { source ->
                     step = Step.Address
-                    onOpenStream(authedAddr, authedCode, source.id, s.sources)
+                    onOpenStream(authedAddr, source.id, s.sources)
                 },
             )
     }
-
-    pendingPick?.let { pick ->
-        PasscodeDialog(
-            addr = pick.addr,
-            initial = pick.passcode,
-            onDismiss = { pendingPick = null },
-            onConfirm = { chosenAddr, code ->
-                pendingPick = null
-                address = NativeClient.addressHost(chosenAddr)
-                connectPort = portFieldText(chosenAddr)
-                passcode = code
-                connect(chosenAddr)
-            },
-        )
-    }
 }
 
-private data class PendingPick(
-    val addr: String,
-    val passcode: String,
+private data class TrustRequest(
+    val address: String,
+    val fingerprint: String,
+    val invite: String? = null,
 )
+
+@Composable
+private fun QueryingDialog(onCancel: () -> Unit) {
+    var status by remember { mutableStateOf(NativeClient.sourceQueryStatus()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(POLL_INTERVAL_MS)
+            status = NativeClient.sourceQueryStatus()
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onCancel,
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                    Text(NativeClient.string(NativeClient.STR_QUERYING_SOURCES))
+                }
+                if (status.isNotEmpty()) {
+                    Text(status, style = MaterialTheme.typography.bodyMedium, color = MutedColor)
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onCancel) {
+                Text(NativeClient.string(NativeClient.STR_CANCEL_ACTION))
+            }
+        },
+    )
+}
+
+@Composable
+private fun TrustNewHostDialog(
+    request: TrustRequest,
+    onCancel: () -> Unit,
+    onTrust: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onCancel,
+        title = { Text(NativeClient.string(NativeClient.STR_TRUST_NEW_HOST_TITLE)) },
+        text = { Text(NativeClient.trustNewHostPrompt(request.address, request.fingerprint)) },
+        confirmButton = {
+            TextButton(onClick = onTrust) {
+                Text(NativeClient.string(NativeClient.STR_TRUST_NEW_HOST_ACTION))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onCancel) { Text(NativeClient.string(NativeClient.STR_CANCEL_ACTION)) }
+        },
+    )
+}
 
 private fun portFieldText(addr: String): String {
     val explicit = NativeClient.addressPort(addr)
@@ -588,65 +688,6 @@ private fun copyToClipboard(
 }
 
 @Composable
-private fun PasscodeDialog(
-    addr: String,
-    initial: String,
-    onDismiss: () -> Unit,
-    onConfirm: (String, String) -> Unit,
-) {
-    val host = NativeClient.addressHost(addr)
-    var typed by remember(addr, initial) { mutableStateOf(initial) }
-    var typedPort by remember(addr) { mutableStateOf(portFieldText(addr)) }
-    val ready = typed.trim().isEmpty() || NativeClient.isValidPasscode(typed.trim())
-    val confirm = {
-        if (ready) onConfirm(NativeClient.composeAddress(host, typedPort), typed.trim())
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(NativeClient.string(NativeClient.STR_CONNECT_PROMPT_TITLE)) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(host, style = MaterialTheme.typography.titleMedium)
-                OutlinedTextField(
-                    value = typedPort,
-                    onValueChange = { entered ->
-                        typedPort = entered.filter { it.isDigit() }.take(5)
-                    },
-                    label = { Text(NativeClient.string(NativeClient.STR_UDP_PORT_LABEL)) },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                )
-                OutlinedTextField(
-                    value = typed,
-                    onValueChange = { entered ->
-                        typed =
-                            entered.filter { it.isDigit() }.take(NativeClient.passcodeDigits())
-                    },
-                    label = { Text(NativeClient.string(NativeClient.STR_CLIENT_PASSCODE_PROMPT)) },
-                    supportingText = {
-                        Text(NativeClient.string(NativeClient.STR_CLIENT_PASSCODE_HINT))
-                    },
-                    singleLine = true,
-                    keyboardOptions =
-                        KeyboardOptions(
-                            keyboardType = KeyboardType.NumberPassword,
-                            imeAction = ImeAction.Go,
-                        ),
-                    keyboardActions = KeyboardActions(onGo = { confirm() }),
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = confirm, enabled = ready) {
-                Text(NativeClient.string(NativeClient.STR_CONNECT_BUTTON))
-            }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
-}
-
-@Composable
 private fun HomeScreen(
     section: Section,
     onSectionChange: (Section) -> Unit,
@@ -654,23 +695,17 @@ private fun HomeScreen(
     onAddressChange: (String) -> Unit,
     connectPort: String,
     onConnectPortChange: (String) -> Unit,
-    passcode: String,
-    onPasscodeChange: (String) -> Unit,
-    deviceName: String,
-    onDeviceNameChange: (String) -> Unit,
     busy: Boolean,
     authed: NativeClient.HostQuery?,
     authedAddr: String,
     onConnect: (String) -> Unit,
+    onScanQr: () -> Unit,
     onDisconnect: () -> Unit,
     onOpenDesktop: () -> Unit,
     onOpenShell: () -> Unit,
     onOpenFileSend: () -> Unit,
     deviceRows: List<NativeClient.DeviceRow>,
-    scanStatus: String,
-    onPickDevice: (String, String) -> Unit,
-    onRescan: () -> Unit,
-    onRefreshStatus: () -> Unit,
+    onPickDevice: (String) -> Unit,
     port: Int,
     onPortChange: (Int) -> Unit,
     onStartSharing: (HostService.ShareRequest) -> Unit,
@@ -685,23 +720,17 @@ private fun HomeScreen(
                         onAddressChange = onAddressChange,
                         connectPort = connectPort,
                         onConnectPortChange = onConnectPortChange,
-                        passcode = passcode,
-                        onPasscodeChange = onPasscodeChange,
-                        deviceName = deviceName,
-                        onDeviceNameChange = onDeviceNameChange,
                         busy = busy,
                         authed = authed,
                         authedAddr = authedAddr,
                         onConnect = onConnect,
+                        onScanQr = onScanQr,
                         onDisconnect = onDisconnect,
                         onOpenDesktop = onOpenDesktop,
                         onOpenShell = onOpenShell,
                         onOpenFileSend = onOpenFileSend,
                         deviceRows = deviceRows,
-                        scanStatus = scanStatus,
                         onPickDevice = onPickDevice,
-                        onRescan = onRescan,
-                        onRefreshStatus = onRefreshStatus,
                     )
 
                 Section.HOST ->
@@ -711,7 +740,13 @@ private fun HomeScreen(
                         onStopSharing = onStopSharing,
                     )
 
-                Section.DEVICES -> DevicesScreen()
+                Section.DEVICES ->
+                    DevicesScreen(
+                        onConnectHost = { addr ->
+                            onSectionChange(Section.CLIENT)
+                            onPickDevice(addr)
+                        },
+                    )
 
                 Section.SETTINGS -> SettingsScreen(port = port, onPortChange = onPortChange)
             }
@@ -744,11 +779,37 @@ private fun HostScreen(
     onStartSharing: (HostService.ShareRequest) -> Unit,
     onStopSharing: () -> Unit,
 ) {
-    var passcode by remember { mutableStateOf(NativeHost.passcode()) }
     var state by remember { mutableStateOf(NativeHost.shareState) }
     var error by remember { mutableStateOf(NativeHost.shareError) }
     var rows by remember { mutableStateOf(emptyList<NativeHost.HostRow>()) }
     var addresses by remember { mutableStateOf(NativeHost.localAddresses()) }
+    var requests by remember { mutableStateOf(emptyList<NativeClient.AccessRequest>()) }
+    var requestsGeneration by remember { mutableStateOf(UNSEEN_GENERATION) }
+    var qrInvite by remember { mutableStateOf<String?>(null) }
+    var qrExpiresAtMs by remember { mutableStateOf(0L) }
+    var qrExpired by remember { mutableStateOf(false) }
+    var qrUnavailable by remember { mutableStateOf(false) }
+    var nowMs by remember { mutableStateOf(SystemClock.elapsedRealtime()) }
+    val context = LocalContext.current
+    val refreshRequests = {
+        requestsGeneration = NativeClient.accessRequestsGeneration()
+        requests = NativeClient.accessRequests()
+        AccessRequestNotifier.announce(context, requests)
+    }
+    val hideQr = {
+        if (qrInvite != null || qrExpired) NativeClient.pairingRevoke()
+        qrInvite = null
+        qrExpired = false
+        qrUnavailable = false
+    }
+    val showQr = { bindIp: String ->
+        val invite = NativeClient.pairingInvite(port, bindIp)
+        nowMs = SystemClock.elapsedRealtime()
+        qrExpired = false
+        qrUnavailable = invite.isEmpty()
+        qrInvite = invite.ifEmpty { null }
+        qrExpiresAtMs = nowMs + NativeClient.pairingTokenTtlSeconds() * MILLIS_PER_SECOND
+    }
 
     LaunchedEffect(Unit) {
         while (true) {
@@ -756,15 +817,22 @@ private fun HostScreen(
             error = NativeHost.shareError
             rows = if (state == NativeHost.ShareState.SHARING) NativeHost.hostRows() else emptyList()
             addresses = NativeHost.localAddresses()
+            if (NativeClient.accessRequestsGeneration() != requestsGeneration) refreshRequests()
             if (state == NativeHost.ShareState.SHARING && !NativeHost.isRunning()) onStopSharing()
+            nowMs = SystemClock.elapsedRealtime()
+            if (qrInvite != null && nowMs >= qrExpiresAtMs) {
+                qrInvite = null
+                qrExpired = true
+            }
             delay(POLL_INTERVAL_MS)
         }
     }
 
     val sharing = state == NativeHost.ShareState.SHARING
     val starting = state == NativeHost.ShareState.STARTING
-    val trimmedCode = passcode.trim()
-    val ready = trimmedCode.isEmpty() || NativeClient.isValidPasscode(trimmedCode)
+    LaunchedEffect(sharing) { if (!sharing) hideQr() }
+    val latestHideQr by rememberUpdatedState(hideQr)
+    DisposableEffect(Unit) { onDispose { latestHideQr() } }
 
     Column(
         modifier =
@@ -774,7 +842,7 @@ private fun HostScreen(
                 .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Heading(NativeClient.string(NativeClient.STR_HOST_HEADING))
+        Heading(NativeClient.string(NativeClient.STR_SIDEBAR_HOST))
 
         if (!NativeHost.isSupported) {
             Text(
@@ -791,27 +859,6 @@ private fun HostScreen(
                 delay(POLL_INTERVAL_MS)
             }
         }
-        val live = sharing || receiving
-
-        Text(
-            NativeClient.string(
-                if (live) NativeClient.STR_SHARE_STATE_ON else NativeClient.STR_SHARE_STATE_OFF,
-            ),
-            style = MaterialTheme.typography.titleMedium,
-            color = if (live) OnlineColor else MutedColor,
-        )
-
-        OutlinedTextField(
-            value = passcode,
-            onValueChange = { typed ->
-                passcode = typed.filter { it.isDigit() }.take(NativeClient.passcodeDigits())
-            },
-            label = { Text(NativeClient.string(NativeClient.STR_PASSCODE_LABEL)) },
-            singleLine = true,
-            enabled = !sharing && !starting,
-            modifier = Modifier.fillMaxWidth(),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-        )
 
         var bindIp by remember { mutableStateOf(NativeHost.bindIp()) }
         var bindMenuOpen by remember { mutableStateOf(false) }
@@ -865,60 +912,6 @@ private fun HostScreen(
             }
         }
 
-        Button(
-            onClick = {
-                if (sharing) {
-                    onStopSharing()
-                    return@Button
-                }
-                val trimmed = passcode.trim()
-                NativeHost.savePasscode(trimmed)
-                val defaults = NativeHost.shareDefaults()
-                onStartSharing(
-                    HostService.ShareRequest(
-                        fps = defaults.fps,
-                        bitrateMbps = defaults.bitrateMbps,
-                        maxDim = defaults.maxDim,
-                        port = port,
-                        passcode = trimmed,
-                    ),
-                )
-            },
-            enabled = sharing || (ready && !starting),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Text(
-                NativeClient.string(
-                    when {
-                        sharing -> NativeClient.STR_STOP_SHARING
-                        starting -> NativeClient.STR_STARTING_SHARE
-                        else -> NativeClient.STR_START_SHARING
-                    },
-                ),
-            )
-        }
-
-        Text(
-            if (sharing || receiving) {
-                NativeHost.sharingStatus(port, passcode.trim(), sharing)
-            } else {
-                NativeHost.idleStatus(port)
-            },
-            style = MaterialTheme.typography.bodyMedium,
-            color = MutedColor,
-        )
-
-        if (!ready) {
-            Text(
-                NativeClient.string(NativeClient.STR_PASSCODE_INVALID),
-                color = MaterialTheme.colorScheme.error,
-            )
-        }
-
-        if (error.isNotEmpty()) {
-            Text(error, color = MaterialTheme.colorScheme.error)
-        }
-
         Heading(NativeClient.string(NativeClient.STR_HOST_IP_INTRO))
         if (addresses.isEmpty()) {
             Text(
@@ -949,7 +942,247 @@ private fun HostScreen(
             color = MutedColor,
         )
 
+        if (sharing) {
+            OutlinedButton(
+                onClick = {
+                    if (qrInvite != null || qrExpired) {
+                        hideQr()
+                    } else {
+                        showQr(bindIp)
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    NativeClient.string(
+                        if (qrInvite != null || qrExpired) {
+                            NativeClient.STR_HIDE_QR_ACTION
+                        } else {
+                            NativeClient.STR_SHOW_QR_ACTION
+                        },
+                    ),
+                )
+            }
+            if (qrUnavailable) {
+                Text(
+                    NativeClient.string(NativeClient.STR_QR_UNAVAILABLE),
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            if (qrExpired) {
+                Text(
+                    NativeClient.string(NativeClient.STR_QR_EXPIRED_NOTE),
+                    color = MaterialTheme.colorScheme.error,
+                )
+                Button(
+                    onClick = {
+                        NativeClient.pairingRevoke()
+                        showQr(bindIp)
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(NativeClient.string(NativeClient.STR_NEW_QR_ACTION))
+                }
+            }
+            qrInvite?.let {
+                QrInvitePanel(
+                    invite = it,
+                    secondsLeft = (qrExpiresAtMs - nowMs + MILLIS_PER_SECOND - 1) / MILLIS_PER_SECOND,
+                )
+            }
+        }
+
+        SectionLabel(NativeClient.string(NativeClient.STR_HOST_HEADING))
+
+        Text(
+            NativeClient.string(
+                if (sharing) {
+                    NativeClient.STR_SHARE_STATE_ON
+                } else {
+                    NativeClient.STR_SHARE_STATE_OFF
+                },
+            ),
+            style = MaterialTheme.typography.titleMedium,
+            color = if (sharing) OnlineColor else MutedColor,
+        )
+
+        Button(
+            onClick = {
+                if (sharing) {
+                    hideQr()
+                    onStopSharing()
+                    return@Button
+                }
+                val defaults = NativeHost.shareDefaults()
+                onStartSharing(
+                    HostService.ShareRequest(
+                        fps = defaults.fps,
+                        bitrateMbps = defaults.bitrateMbps,
+                        maxDim = defaults.maxDim,
+                        port = port,
+                    ),
+                )
+            },
+            enabled = sharing || !starting,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                NativeClient.string(
+                    when {
+                        sharing -> NativeClient.STR_STOP_SHARING
+                        starting -> NativeClient.STR_STARTING_SHARE
+                        else -> NativeClient.STR_START_SHARING
+                    },
+                ),
+            )
+        }
+
+        Text(
+            if (sharing) {
+                NativeHost.sharingStatus(port, true, false)
+            } else {
+                NativeHost.idleStatus(port)
+            },
+            style = MaterialTheme.typography.bodyMedium,
+            color = MutedColor,
+        )
+
+        if (error.isNotEmpty()) {
+            Text(error, color = MaterialTheme.colorScheme.error)
+        }
+
+        AccessRequestsSection(requests = requests, onDecided = refreshRequests)
+
         HostRowList(rows = rows, sharing = sharing)
+
+        HorizontalDivider()
+
+        SectionLabel(NativeClient.string(NativeClient.STR_FILES_PICKER_LABEL))
+
+        if (receiving) {
+            Text(
+                NativeClient.string(NativeClient.STR_RECEIVING_FILES_STATE),
+                style = MaterialTheme.typography.titleMedium,
+                color = OnlineColor,
+            )
+            Text(
+                NativeHost.sharingStatus(port, false, true),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MutedColor,
+            )
+        }
+
+        Text(
+            NativeClient.string(NativeClient.STR_MOBILE_TAKES_FILES_NOTE),
+            style = MaterialTheme.typography.bodySmall,
+            color = MutedColor,
+        )
+    }
+}
+
+@Composable
+private fun QrInvitePanel(
+    invite: String,
+    secondsLeft: Long,
+) {
+    val code = remember(invite) { NativeClient.qrEncode(invite) }
+    if (code != null) {
+        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            QrCodeImage(code = code, modifier = Modifier.fillMaxWidth(QR_WIDTH_FRACTION))
+        }
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        SelectionContainer(modifier = Modifier.weight(1f)) {
+            Text(
+                invite,
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
+                color = HeadingColor,
+            )
+        }
+        CopyTextButton(NativeClient.string(NativeClient.STR_COPY_BUTTON)) { invite }
+    }
+    Text(
+        NativeClient.qrExpiryLine(secondsLeft),
+        style = MaterialTheme.typography.bodySmall,
+        color = MutedColor,
+    )
+    Hint(NativeClient.string(NativeClient.STR_QR_HINT))
+}
+
+@Composable
+private fun QrCodeImage(
+    code: NativeClient.QrCode,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(
+        modifier =
+            modifier
+                .aspectRatio(1f)
+                .background(Color.White),
+    ) {
+        val cells = code.size + 2 * QR_QUIET_ZONE_MODULES
+        val cell = size.minDimension / cells
+        val square = Size(cell + QR_CELL_OVERLAP_PX, cell + QR_CELL_OVERLAP_PX)
+        for (y in 0 until code.size) {
+            for (x in 0 until code.size) {
+                if (!code.dark(x, y)) continue
+                val left = (x + QR_QUIET_ZONE_MODULES) * cell
+                val top = (y + QR_QUIET_ZONE_MODULES) * cell
+                drawRect(Color.Black, topLeft = Offset(left, top), size = square)
+            }
+        }
+    }
+}
+
+@Composable
+private fun AccessRequestsSection(
+    requests: List<NativeClient.AccessRequest>,
+    onDecided: () -> Unit,
+) {
+    SectionLabel(NativeClient.string(NativeClient.STR_ACCESS_REQUESTS_HEADING))
+    if (requests.isEmpty()) {
+        Text(
+            NativeClient.string(NativeClient.STR_ACCESS_REQUESTS_EMPTY),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MutedColor,
+        )
+        return
+    }
+    for (request in requests) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    request.name.ifBlank { NativeClient.string(NativeClient.STR_UNNAMED_CLIENT) },
+                    color = HeadingColor,
+                )
+                Text(
+                    "${request.shortKey}  ·  ${request.address}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MutedColor,
+                )
+            }
+            TextButton(
+                onClick = {
+                    NativeClient.accessApprove(request.fingerprint)
+                    onDecided()
+                },
+            ) { Text(NativeClient.string(NativeClient.STR_APPROVE_ACTION)) }
+            TextButton(
+                onClick = {
+                    NativeClient.accessDeny(request.fingerprint)
+                    onDecided()
+                },
+            ) { Text(NativeClient.string(NativeClient.STR_DENY_ACTION), color = MaterialTheme.colorScheme.error) }
+        }
     }
 }
 
@@ -995,20 +1228,131 @@ private fun HostRowList(
     }
 }
 
+private const val COPIED_FEEDBACK_MS = 1500L
+
 @Composable
-private fun DevicesScreen() {
-    var devices by remember { mutableStateOf(NativeClient.pairedDevices()) }
-    var allowPairing by remember { mutableStateOf(NativeClient.allowPairing()) }
-    var confirmForgetAll by remember { mutableStateOf(false) }
-    val dateText: (Long) -> String = { unix ->
-        if (unix <= 0) {
-            "-"
-        } else {
-            java.text
-                .SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US)
-                .format(java.util.Date(unix * 1000))
+private fun Hint(text: String) {
+    Text(text, style = MaterialTheme.typography.bodySmall, color = MutedColor)
+}
+
+@Composable
+private fun CopyTextButton(
+    label: String,
+    text: () -> String,
+) {
+    val context = LocalContext.current
+    var copied by remember { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (!copied) return@LaunchedEffect
+        delay(COPIED_FEEDBACK_MS)
+        copied = false
+    }
+    TextButton(
+        onClick = {
+            copyToClipboard(context, text())
+            copied = true
+        },
+    ) {
+        Text(if (copied) NativeClient.string(NativeClient.STR_COPIED_BUTTON) else label)
+    }
+}
+
+@Composable
+private fun DevicesScreen(onConnectHost: (String) -> Unit) {
+    var allowedRevision by remember { mutableStateOf(0) }
+    Column(
+        modifier =
+            Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        ThisMachineSection()
+        DevicesAccessRequests(onDecided = { allowedRevision += 1 })
+        AllowedClientsSection(revision = allowedRevision)
+        SavedHostsSection(onConnectHost = onConnectHost)
+    }
+}
+
+@Composable
+private fun DevicesAccessRequests(onDecided: () -> Unit) {
+    val context = LocalContext.current
+    var requests by remember { mutableStateOf(emptyList<NativeClient.AccessRequest>()) }
+    var requestsGeneration by remember { mutableStateOf(UNSEEN_GENERATION) }
+    val refreshRequests = {
+        requestsGeneration = NativeClient.accessRequestsGeneration()
+        requests = NativeClient.accessRequests()
+        AccessRequestNotifier.announce(context, requests)
+    }
+    LaunchedEffect(Unit) {
+        while (true) {
+            if (NativeClient.accessRequestsGeneration() != requestsGeneration) refreshRequests()
+            delay(POLL_INTERVAL_MS)
         }
     }
+    AccessRequestsSection(
+        requests = requests,
+        onDecided = {
+            refreshRequests()
+            onDecided()
+        },
+    )
+}
+
+@Composable
+private fun ThisMachineSection() {
+    val context = LocalContext.current
+    val fingerprint = remember { NativeClient.hostFingerprint() }
+    val deviceName = remember { NativeClient.sessionDeviceName() }
+    SectionLabel(NativeClient.string(NativeClient.STR_THIS_MACHINE_HEADING))
+    Text(
+        NativeClient.string(NativeClient.STR_THIS_MACHINE_HINT),
+        style = MaterialTheme.typography.bodyMedium,
+        color = MutedColor,
+    )
+    LabeledValue(NativeClient.string(NativeClient.STR_DEVICE_NAME_LABEL), deviceName)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        SelectionContainer(modifier = Modifier.weight(1f)) {
+            Text(
+                fingerprint,
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
+                color = HeadingColor,
+            )
+        }
+        CopyTextButton(NativeClient.string(NativeClient.STR_COPY_BUTTON)) { fingerprint }
+    }
+    OutlinedButton(onClick = { copyToClipboard(context, NativeClient.hostPublicKey()) }) {
+        Text(NativeClient.string(NativeClient.STR_COPY_PUBLIC_KEY_ACTION))
+    }
+}
+
+@Composable
+private fun LabeledValue(
+    label: String,
+    value: String,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(label, style = MaterialTheme.typography.bodySmall, color = MutedColor)
+        Text(value, modifier = Modifier.weight(1f), color = HeadingColor)
+    }
+}
+
+@Composable
+private fun AllowedClientsSection(revision: Int) {
+    var devices by remember { mutableStateOf(NativeClient.pairedDevices()) }
+    var confirmForgetAll by remember { mutableStateOf(false) }
+    val refresh: () -> Unit = { devices = NativeClient.pairedDevices() }
+    LaunchedEffect(revision) { refresh() }
 
     if (confirmForgetAll) {
         AlertDialog(
@@ -1019,96 +1363,181 @@ private fun DevicesScreen() {
                 TextButton(
                     onClick = {
                         NativeClient.pairedForgetAll()
-                        devices = NativeClient.pairedDevices()
+                        refresh()
                         confirmForgetAll = false
                     },
                 ) { Text(NativeClient.string(NativeClient.STR_PAIRED_FORGET_ALL)) }
             },
             dismissButton = {
-                TextButton(onClick = { confirmForgetAll = false }) { Text("Cancel") }
+                TextButton(onClick = { confirmForgetAll = false }) {
+                    Text(NativeClient.string(NativeClient.STR_CANCEL_ACTION))
+                }
             },
         )
     }
 
-    Column(
-        modifier =
-            Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
-        Heading(NativeClient.string(NativeClient.STR_PAIRED_HEADING))
+    SectionLabel(NativeClient.string(NativeClient.STR_PAIRED_HEADING))
+    Text(
+        NativeClient.string(NativeClient.STR_PAIRED_HINT),
+        style = MaterialTheme.typography.bodyMedium,
+        color = MutedColor,
+    )
+    AllowClientForm(onAllowed = refresh)
+
+    if (devices.isEmpty()) {
         Text(
-            NativeClient.string(NativeClient.STR_PAIRED_HINT),
+            NativeClient.string(NativeClient.STR_PAIRED_EMPTY),
             style = MaterialTheme.typography.bodyMedium,
             color = MutedColor,
         )
+    }
+    for (device in devices) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    device.name.ifBlank { NativeClient.string(NativeClient.STR_UNNAMED_CLIENT) },
+                    color = HeadingColor,
+                )
+                Text(
+                    device.shortKey,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MutedColor,
+                )
+            }
+            TextButton(
+                onClick = {
+                    NativeClient.pairedForget(device.fingerprint)
+                    refresh()
+                },
+            ) { Text(NativeClient.string(NativeClient.STR_PAIRED_FORGET)) }
+        }
+    }
 
-        if (devices.isEmpty()) {
-            Text(
-                NativeClient.string(NativeClient.STR_PAIRED_EMPTY),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MutedColor,
-            )
-        } else {
-            for (device in devices) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            device.name.ifBlank { "(unnamed)" },
-                            color = HeadingColor,
-                        )
-                        Text(
-                            "${device.shortKey}  ·  ${dateText(device.pairedUnix)}  ·  " +
-                                dateText(device.lastSeenUnix),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MutedColor,
-                        )
-                    }
-                    TextButton(
-                        onClick = {
-                            NativeClient.pairedForget(device.fingerprint)
-                            devices = NativeClient.pairedDevices()
-                        },
-                    ) { Text(NativeClient.string(NativeClient.STR_PAIRED_FORGET)) }
+    TextButton(
+        onClick = { confirmForgetAll = true },
+        enabled = devices.isNotEmpty(),
+    ) { Text(NativeClient.string(NativeClient.STR_PAIRED_FORGET_ALL)) }
+    Hint(NativeClient.string(NativeClient.STR_PAIRED_FORGET_NOTE))
+}
+
+@Composable
+private fun AllowClientForm(onAllowed: () -> Unit) {
+    var publicKey by remember { mutableStateOf("") }
+    var invalid by remember { mutableStateOf(false) }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        OutlinedTextField(
+            value = publicKey,
+            onValueChange = {
+                publicKey = it
+                invalid = false
+            },
+            placeholder = { Text(NativeClient.string(NativeClient.STR_ALLOW_CLIENT_PLACEHOLDER)) },
+            singleLine = true,
+            modifier = Modifier.weight(1f),
+        )
+        Button(
+            onClick = {
+                if (!NativeClient.pairedAddPublicKey(publicKey.trim())) {
+                    invalid = true
+                    return@Button
                 }
+                publicKey = ""
+                invalid = false
+                onAllowed()
+            },
+            enabled = publicKey.isNotBlank(),
+        ) { Text(NativeClient.string(NativeClient.STR_ALLOW_CLIENT_ACTION)) }
+    }
+    if (invalid) {
+        Text(
+            NativeClient.string(NativeClient.STR_ALLOW_CLIENT_INVALID),
+            color = MaterialTheme.colorScheme.error,
+        )
+    }
+}
+
+@Composable
+private fun SavedHostsSection(onConnectHost: (String) -> Unit) {
+    var profiles by remember { mutableStateOf(NativeClient.hostProfiles()) }
+    var rowError by remember { mutableStateOf("") }
+    val refresh: () -> Unit = { profiles = NativeClient.hostProfiles() }
+
+    SectionLabel(NativeClient.string(NativeClient.STR_SAVED_HOSTS_HEADING))
+    Text(
+        NativeClient.string(NativeClient.STR_SAVED_HOSTS_HINT),
+        style = MaterialTheme.typography.bodyMedium,
+        color = MutedColor,
+    )
+
+    when (val loaded = profiles) {
+        is NativeClient.HostProfiles.Unreadable ->
+            Text(loaded.message, color = MaterialTheme.colorScheme.error)
+
+        is NativeClient.HostProfiles.Loaded ->
+            SavedHostRows(
+                hosts = loaded.hosts,
+                onConnectHost = onConnectHost,
+                onRemove = { alias ->
+                    rowError = NativeClient.removeHostProfile(alias).orEmpty()
+                    refresh()
+                },
+            )
+    }
+
+    if (rowError.isNotEmpty()) {
+        Text(rowError, color = MaterialTheme.colorScheme.error)
+    }
+}
+
+@Composable
+private fun SavedHostRows(
+    hosts: List<NativeClient.HostProfile>,
+    onConnectHost: (String) -> Unit,
+    onRemove: (String) -> Unit,
+) {
+    if (hosts.isEmpty()) {
+        Text(
+            NativeClient.string(NativeClient.STR_SAVED_HOSTS_EMPTY),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MutedColor,
+        )
+        return
+    }
+
+    for (host in hosts) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(host.alias.ifBlank { host.endpoint }, color = HeadingColor)
+                Text(
+                    "${NativeClient.string(NativeClient.STR_HOST_LAST_ADDRESS_LABEL)}: ${host.endpoint}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MutedColor,
+                )
+                Text(
+                    host.fingerprint,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MutedColor,
+                )
+            }
+            TextButton(onClick = { onConnectHost(host.endpoint) }) {
+                Text(NativeClient.string(NativeClient.STR_CONNECT_BUTTON))
+            }
+            TextButton(onClick = { onRemove(host.alias) }) {
+                Text(NativeClient.string(NativeClient.STR_REMOVE_HOST_ACTION))
             }
         }
-
-        TextButton(
-            onClick = { confirmForgetAll = true },
-            enabled = devices.isNotEmpty(),
-        ) { Text(NativeClient.string(NativeClient.STR_PAIRED_FORGET_ALL)) }
-
-        SwitchRow(
-            label = NativeClient.string(NativeClient.STR_ALLOW_PAIRING_LABEL),
-            checked = allowPairing,
-        ) {
-            allowPairing = it
-            NativeClient.setAllowPairing(it)
-        }
-        Text(
-            NativeClient.string(NativeClient.STR_ALLOW_PAIRING_HINT),
-            style = MaterialTheme.typography.bodySmall,
-            color = MutedColor,
-        )
-
-        SectionLabel(NativeClient.string(NativeClient.STR_THIS_MACHINE_HEADING))
-        Text(
-            NativeClient.ownFingerprint(),
-            style = MaterialTheme.typography.bodySmall,
-            color = HeadingColor,
-        )
-        Text(
-            NativeClient.string(NativeClient.STR_THIS_MACHINE_HINT),
-            style = MaterialTheme.typography.bodySmall,
-            color = MutedColor,
-        )
     }
 }
 
@@ -1140,6 +1569,8 @@ private fun SettingsScreen(
             style = MaterialTheme.typography.bodyMedium,
             color = MutedColor,
         )
+
+        DeviceNameField()
 
         SectionLabel(NativeClient.string(NativeClient.STR_SECTION_CONNECTION))
         OutlinedTextField(
@@ -1191,32 +1622,57 @@ private fun SettingsScreen(
 }
 
 @Composable
+private fun DeviceNameField() {
+    var name by remember { mutableStateOf(NativeClient.deviceName()) }
+    val focusManager = LocalFocusManager.current
+    val commit = {
+        if (name.trim() != NativeClient.deviceName()) {
+            NativeClient.setDeviceName(name.trim())
+            name = NativeClient.deviceName()
+        }
+    }
+    val latestCommit by rememberUpdatedState(commit)
+    DisposableEffect(Unit) { onDispose { latestCommit() } }
+
+    OutlinedTextField(
+        value = name,
+        onValueChange = { name = it },
+        label = { Text(NativeClient.string(NativeClient.STR_DEVICE_NAME_LABEL)) },
+        placeholder = { Text(Build.MODEL.orEmpty()) },
+        supportingText = { Text(NativeClient.string(NativeClient.STR_DEVICE_NAME_HINT)) },
+        singleLine = true,
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .onFocusChanged { if (!it.isFocused) commit() },
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+        keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
+    )
+}
+
+@Composable
 private fun AddressScreen(
     address: String,
     onAddressChange: (String) -> Unit,
     connectPort: String,
     onConnectPortChange: (String) -> Unit,
-    passcode: String,
-    onPasscodeChange: (String) -> Unit,
-    deviceName: String,
-    onDeviceNameChange: (String) -> Unit,
     busy: Boolean,
     authed: NativeClient.HostQuery?,
     authedAddr: String,
     onConnect: (String) -> Unit,
+    onScanQr: () -> Unit,
     onDisconnect: () -> Unit,
     onOpenDesktop: () -> Unit,
     onOpenShell: () -> Unit,
     onOpenFileSend: () -> Unit,
     deviceRows: List<NativeClient.DeviceRow>,
-    scanStatus: String,
-    onPickDevice: (String, String) -> Unit,
-    onRescan: () -> Unit,
-    onRefreshStatus: () -> Unit,
+    onPickDevice: (String) -> Unit,
 ) {
     val trimmed = address.trim()
     val ready = trimmed.isNotEmpty() && !busy
-    val go = { if (ready) onConnect(NativeClient.composeAddress(trimmed, connectPort)) }
+    val target =
+        if (NativeClient.isPairingInvite(trimmed)) trimmed else NativeClient.composeAddress(trimmed, connectPort)
+    val go = { if (ready) onConnect(target) }
 
     Column(
         modifier =
@@ -1262,44 +1718,7 @@ private fun AddressScreen(
                 )
             }
 
-            OutlinedTextField(
-                value = passcode,
-                onValueChange = { typed ->
-                    onPasscodeChange(
-                        typed.filter { it.isDigit() }.take(NativeClient.passcodeDigits()),
-                    )
-                },
-                label = { Text(NativeClient.string(NativeClient.STR_CLIENT_PASSCODE_PROMPT)) },
-                supportingText = {
-                    Text(NativeClient.string(NativeClient.STR_CLIENT_PASSCODE_HINT))
-                },
-                singleLine = true,
-                enabled = !busy,
-                modifier = Modifier.fillMaxWidth(),
-                keyboardOptions =
-                    KeyboardOptions(
-                        keyboardType = KeyboardType.NumberPassword,
-                        imeAction = ImeAction.Go,
-                    ),
-                keyboardActions = KeyboardActions(onGo = { go() }),
-            )
-
-            OutlinedTextField(
-                value = deviceName,
-                onValueChange = onDeviceNameChange,
-                label = { Text("Your name") },
-                singleLine = true,
-                enabled = !busy,
-                modifier = Modifier.fillMaxWidth(),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                keyboardActions = KeyboardActions(onGo = { go() }),
-            )
-
-            Button(
-                onClick = go,
-                enabled = ready,
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text(NativeClient.string(NativeClient.STR_CONNECT_BUTTON)) }
+            ConnectButtons(ready = ready, busy = busy, onConnect = go, onScanQr = onScanQr)
         } else {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1317,9 +1736,6 @@ private fun AddressScreen(
                 }
             }
 
-            val connectedRow =
-                deviceRows.firstOrNull { NativeClient.sameDeviceAddr(it.addr, authedAddr) }
-            val liveColor = if (connectedRow?.online == false) OfflineColor else OnlineColor
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1329,17 +1745,14 @@ private fun AddressScreen(
                     modifier =
                         Modifier
                             .size(10.dp)
-                            .background(liveColor, CircleShape),
+                            .background(OnlineColor, CircleShape),
                 )
                 Text(
                     NativeClient.string(NativeClient.STR_CONNECTED_PICK_SESSION),
-                    color = liveColor,
+                    color = OnlineColor,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.weight(1f),
                 )
-                if (connectedRow != null && connectedRow.ping.isNotEmpty()) {
-                    Text(connectedRow.ping, color = liveColor, fontWeight = FontWeight.SemiBold)
-                }
             }
 
             OutlinedButton(
@@ -1357,45 +1770,68 @@ private fun AddressScreen(
                 NativeClient.setClientControl(it)
             }
 
-            OutlinedButton(
-                onClick = onOpenShell,
-                enabled = authed.terminal,
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text(NativeClient.string(NativeClient.STR_OPEN_SHELL_LABEL)) }
+            if (authed.terminal) {
+                OutlinedButton(
+                    onClick = onOpenShell,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(NativeClient.string(NativeClient.STR_OPEN_SHELL_LABEL)) }
+            }
 
-            OutlinedButton(
-                onClick = onOpenFileSend,
-                enabled = authed.files,
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text(NativeClient.string(NativeClient.STR_OPEN_FILES_LABEL)) }
+            if (authed.files) {
+                OutlinedButton(
+                    onClick = onOpenFileSend,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(NativeClient.string(NativeClient.STR_OPEN_FILES_LABEL)) }
+            }
         }
 
         if (authed == null) {
             DeviceSection(
                 heading = NativeClient.string(NativeClient.STR_DEVICES_HEADING),
-                note = scanStatus,
-                rows =
-                    deviceRows.map { row ->
-                        DeviceRow(
-                            row.addr,
-                            row.ping,
-                            listOf(row.origin, row.status, row.lastConnected)
-                                .filter { it.isNotEmpty() }
-                                .joinToString("  "),
-                            if (row.known) row.online else null,
-                        )
-                    },
+                rows = deviceRows,
                 enabled = !busy,
-                onRefresh = {
-                    onRefreshStatus()
-                    onRescan()
-                },
-                onPick = { addr ->
-                    val known = deviceRows.firstOrNull { it.addr == addr }?.passcode.orEmpty()
-                    onPickDevice(addr, known.ifEmpty { NativeClient.recentPasscode(addr) })
-                },
+                onPick = onPickDevice,
             )
         }
+    }
+}
+
+@Composable
+private fun ConnectButtons(
+    ready: Boolean,
+    busy: Boolean,
+    onConnect: () -> Unit,
+    onScanQr: () -> Unit,
+) {
+    val context = LocalContext.current
+    var cameraDenied by remember { mutableStateOf(false) }
+    val cameraConsent =
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            cameraDenied = !granted
+            if (granted) onScanQr()
+        }
+    val scan = {
+        val granted =
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+        if (granted) onScanQr() else cameraConsent.launch(Manifest.permission.CAMERA)
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Button(
+            onClick = onConnect,
+            enabled = ready,
+            modifier = Modifier.weight(1f),
+        ) { Text(NativeClient.string(NativeClient.STR_CONNECT_BUTTON)) }
+        OutlinedButton(onClick = scan, enabled = !busy) {
+            Text(NativeClient.string(NativeClient.STR_SCAN_QR_ACTION))
+        }
+    }
+    if (cameraDenied) {
+        Text(NativeClient.string(NativeClient.STR_CAMERA_DENIED), color = MaterialTheme.colorScheme.error)
     }
 }
 
@@ -1439,57 +1875,35 @@ private fun ProjectFooter() {
     }
 }
 
-private data class DeviceRow(
-    val addr: String,
-    val ping: String,
-    val detail: String,
-    val online: Boolean?,
-)
-
 @Composable
 private fun DeviceSection(
     heading: String,
-    note: String,
-    rows: List<DeviceRow>,
+    rows: List<NativeClient.DeviceRow>,
     enabled: Boolean,
-    onRefresh: () -> Unit,
     onPick: (String) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        HeadingRow(heading, onRefresh)
+        Heading(heading)
 
         for (row in rows) {
-            val tint =
-                when (row.online) {
-                    true -> OnlineColor
-                    false -> OfflineColor
-                    null -> HeadingColor
-                }
-            Row(
+            Column(
                 modifier =
                     Modifier
                         .fillMaxWidth()
                         .clickable(enabled = enabled) { onPick(row.addr) }
                         .padding(vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(row.addr, color = tint)
-                    if (row.detail.isNotBlank()) {
-                        Text(
-                            row.detail,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MutedColor,
-                        )
-                    }
+                val named = row.name.isNotBlank()
+                Text(if (named) row.name else row.addr, color = HeadingColor)
+                val details = listOfNotNull(row.addr.takeIf { named }, row.lastConnected.takeIf { it.isNotBlank() })
+                if (details.isNotEmpty()) {
+                    Text(
+                        details.joinToString("  ·  "),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MutedColor,
+                    )
                 }
-                Text(row.ping, style = MaterialTheme.typography.bodySmall, color = tint)
             }
-        }
-
-        if (note.isNotEmpty()) {
-            Text(note, style = MaterialTheme.typography.bodySmall, color = MutedColor)
         }
     }
 }

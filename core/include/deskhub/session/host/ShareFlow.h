@@ -32,10 +32,8 @@ inline media::ShareOptions ShareOptionsOf(const ui::UiSettings& settings, bool t
     options.maxDim = settings.maxDim;
     options.port = uint16_t(settings.port);
     options.allowInput = settings.allowInput;
-    options.passcode = settings.passcode;
     options.bindIp = settings.bindIp;
     options.deviceName = settings.deviceName;
-    options.allowNewPairings = settings.allowNewPairings;
     options.clipboardSync = settings.clipboardSync;
     options.audio = settings.shareAudio;
     options.terminal = terminal;

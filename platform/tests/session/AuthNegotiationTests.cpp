@@ -3,375 +3,442 @@
 
 #include "deskhubp/auth/AuthNegotiation.h"
 #include "deskhubp/system/AppDataFile.h"
-#include "deskhubp/system/PairedDevicesFile.h"
+#include "deskhubp/system/AuthProof.h"
+#include "deskhubp/system/AccessRequestsFile.h"
+#include "deskhubp/system/AuthorizedKeysFile.h"
+#include "deskhubp/system/PairingTokenFile.h"
 
 #include <cstdio>
 #include <string>
 
 namespace {
 
-constexpr const char* kCode = "0417";
-
 struct CleanSlate {
-    std::string cert{};
-    std::string key{};
-    std::string paired{};
+    std::string key = deskhubp::ReadAppDataFile(deskhubp::kHostKeyFileName);
+    std::string authorizedKeys = deskhubp::ReadAppDataFile(deskhubp::kAuthorizedKeysFileName);
 
     CleanSlate() {
-        cert = deskhubp::ReadAppDataFile(deskhubp::kHostCertFileName);
-        key = deskhubp::ReadAppDataFile(deskhubp::kHostKeyFileName);
-        paired = deskhubp::ReadAppDataFile(deskhubp::kPairedDevicesFileName);
-        deskhubp::ForgetAllPairedDevices();
+        RevokeAllClientKeys();
     }
 
     ~CleanSlate() {
-        if (!cert.empty()) deskhubp::WriteAppDataFile(deskhubp::kHostCertFileName, cert);
+        RevokeAllClientKeys();
         if (!key.empty()) deskhubp::WriteAppDataFile(deskhubp::kHostKeyFileName, key);
-        if (paired.empty())
-            deskhubp::ForgetAllPairedDevices();
+        if (authorizedKeys.empty())
+            deskhubp::RemoveAppDataFile(deskhubp::kAuthorizedKeysFileName);
         else
-            deskhubp::WriteAppDataFile(deskhubp::kPairedDevicesFileName, paired);
+            deskhubp::WriteAppDataFile(deskhubp::kAuthorizedKeysFileName, authorizedKeys);
     }
 };
 
-struct TwoMachines {
+struct Machines {
     deskhubp::HostIdentity host{};
     deskhubp::HostIdentity client{};
+    deskhubp::HostIdentity other{};
 
     bool Make() {
-        deskhubp::ForgetHostIdentity();
-        client = deskhubp::LoadOrCreateHostIdentity("deskhub-client");
-        deskhubp::ForgetHostIdentity();
-        host = deskhubp::LoadOrCreateHostIdentity("deskhub-host");
-        return client.Valid() && host.Valid() && !(client.fingerprint == host.fingerprint);
+        ForgetHostIdentity();
+        client = deskhubp::LoadOrCreateHostIdentity();
+        ForgetHostIdentity();
+        other = deskhubp::LoadOrCreateHostIdentity();
+        ForgetHostIdentity();
+        host = deskhubp::LoadOrCreateHostIdentity();
+        return client.Valid() && other.Valid() && host.Valid() &&
+               client.fingerprint != host.fingerprint && other.fingerprint != client.fingerprint;
+    }
+
+    deskhubp::HostAuthConfig HostConfig() const {
+        deskhubp::HostAuthConfig config;
+        config.identity = host;
+        config.sessionId.fill(0x41);
+        config.peerAddress = "10.0.0.7:47777";
+        return config;
+    }
+
+    deskhubp::ClientAuthConfig ClientConfig() const {
+        deskhubp::ClientAuthConfig config;
+        config.identity = client;
+        config.hostFingerprint = host.fingerprint;
+        config.sessionId.fill(0x41);
+        config.clientName = "client";
+        return config;
     }
 };
 
-deskhubp::HostAuthConfig HostConfig(const TwoMachines& machines, std::string passcode,
-    bool allowNew = true) {
-    deskhubp::HostAuthConfig config;
-    config.identity = machines.host;
-    config.SetPasscode(deskhubp::LoadOrCreateAuthSalt(), passcode);
-    config.allowNewPairings = allowNew;
-    return config;
-}
-
-deskhubp::ClientAuthConfig ClientConfig(const TwoMachines& machines, std::string passcode) {
-    deskhubp::ClientAuthConfig config;
-    config.identity = machines.client;
-    config.passcode = std::move(passcode);
-    config.hostFingerprint = machines.host.fingerprint;
-    config.clientName = "manh laptop";
-    return config;
-}
-
-deskhub::AuthResult RunHandshake(deskhubp::HostAuth& host, deskhubp::ClientAuth& client,
-    bool& sawChallenge) {
-    sawChallenge = false;
-    const std::optional<deskhub::AuthChallenge> challenge = host.Begin(client.Begin());
-    if (!challenge) return deskhub::AuthResult{};
-    sawChallenge = true;
-
-    const std::optional<deskhub::AuthResponse> response = client.Answer(*challenge);
-    if (!response) {
-        deskhub::AuthResult refused;
-        refused.code = deskhub::AuthResultCode::NotPaired;
-        return refused;
-    }
-    return host.Respond(*response, 1000);
-}
-
-void TestThePasscodePairsThemAndIsNeverSent() {
-    std::printf("[authneg] the first meeting is settled by the code, which never travels...\n");
-    if (!deskhubp::QuicAvailable()) {
-        std::printf("[authneg] skipped: this build has no QUIC library\n");
-        return;
-    }
-
+void TestUnknownKeyWaitsForApproval() {
+    std::printf("[authneg] an unknown key proves itself, then waits and leaves a request behind...\n");
     const CleanSlate guard;
-    TwoMachines machines;
-    Check(machines.Make(), "two machines with two different keys");
+    Machines machines;
     if (!machines.Make()) return;
-
     deskhubp::HostAuth host;
     deskhubp::ClientAuth client;
-    host.Configure(HostConfig(machines, kCode));
-    client.Configure(ClientConfig(machines, kCode));
-
+    host.Configure(machines.HostConfig());
+    client.Configure(machines.ClientConfig());
     const deskhub::AuthStart start = client.Begin();
-    Check(!start.publicKey.empty(), "the client announces its key");
-    const std::optional<deskhub::AuthChallenge> challenge = host.Begin(start);
-    Check(challenge && challenge->mode == deskhub::AuthMode::Passcode,
-        "a machine it has never met, with a code set, is asked to prove the code");
-
-    const std::optional<deskhub::AuthResponse> response = client.Answer(*challenge);
-    Check(response.has_value(), "the client can answer");
-    Check(std::string(reinterpret_cast<const char*>(response->proof.data()),
-              response->proof.size())
-                  .find(kCode) == std::string::npos,
-        "and nothing it sends contains the code itself");
-
-    const deskhub::AuthResult result = host.Respond(*response, 1000);
-    Check(result.code == deskhub::AuthResultCode::Accepted, "the host accepts it");
-    Check(client.HostProvedThePasscode(result),
-        "and the host proved the code back, so remembering its key is earned, not assumed");
-    Check(deskhubp::CheckPairedDevice(machines.client.fingerprint) ==
-              deskhub::PairVerdict::Paired,
-        "the client is now on the paired list");
-}
-
-void TestAPairedMachineNeedsNoCode() {
-    std::printf("[authneg] once paired, the key alone gets in - no code anywhere...\n");
-    if (!deskhubp::QuicAvailable()) return;
-
-    const CleanSlate guard;
-    TwoMachines machines;
-    if (!machines.Make()) return;
-    deskhubp::RememberPairedDevice(machines.client.fingerprint, "manh laptop", 500);
-
-    deskhubp::HostAuth host;
-    deskhubp::ClientAuth client;
-    host.Configure(HostConfig(machines, kCode));
-    client.Configure(ClientConfig(machines, ""));
-
-    const std::optional<deskhub::AuthChallenge> challenge = host.Begin(client.Begin());
+    Check(!start.publicKey.empty(), "the client offers its public key");
+    Check(start.pairingToken.empty(), "and no token, since it was not invited");
+    const auto challenge = host.Begin(start);
     Check(challenge && challenge->mode == deskhub::AuthMode::Signature,
-        "a paired machine is asked to sign, not to type anything");
+        "an unlisted key is first asked to prove it holds the private key");
+    const auto early = deskhubp::ListAccessRequests();
+    Check(early && early->empty(), "and nothing is written before that proof");
+    const auto response = challenge ? client.Answer(*challenge) : std::nullopt;
+    Check(response.has_value(), "the client signs the challenge");
+    if (!response) return;
+    Check(host.Respond(*response).code == deskhub::AuthResultCode::AwaitingApproval,
+        "the proven key is told to wait for approval");
+    Check(host.State() == deskhubp::HostAuthState::Settled,
+        "the handshake itself is over; the client has to come back");
+    Check(!deskhubp::IsClientKeyAuthorized(machines.client.publicKey),
+        "the unlisted key is never added automatically");
+    const auto requests = deskhubp::ListAccessRequests();
+    Check(requests && requests->size() == 1 &&
+              requests->front().fingerprint == machines.client.fingerprint &&
+              requests->front().label == "client" &&
+              requests->front().address == "10.0.0.7:47777",
+        "the owner sees who asked, by name, key and address");
 
-    const std::optional<deskhub::AuthResponse> response = client.Answer(*challenge);
-    Check(response.has_value(), "it signs with the key it paired under");
-    Check(host.Respond(*response, 2000).code == deskhub::AuthResultCode::Accepted,
-        "and is let in with no passcode in the exchange at all");
-}
-
-void TestATypedCodeIsAlwaysChecked() {
-    std::printf("[authneg] a machine that types a code is held to it, paired or not...\n");
-    if (!deskhubp::QuicAvailable()) return;
-
-    const CleanSlate guard;
-    TwoMachines machines;
-    if (!machines.Make()) return;
-    deskhubp::RememberPairedDevice(machines.client.fingerprint, "manh laptop", 500);
-
-    deskhubp::HostAuth host;
-    deskhubp::ClientAuth client;
-    host.Configure(HostConfig(machines, kCode));
-    client.Configure(ClientConfig(machines, "9999"));
-
-    const std::optional<deskhub::AuthChallenge> challenge = host.Begin(client.Begin());
-    Check(challenge && challenge->mode == deskhub::AuthMode::Passcode,
-        "even a paired machine that offers a code is asked to prove it");
-    const std::optional<deskhub::AuthResponse> response = client.Answer(*challenge);
-    Check(response &&
-              host.Respond(*response, 600).code == deskhub::AuthResultCode::WrongPasscode,
-        "and a wrong code is refused instead of falling back to the key");
-
+    Check(deskhubp::ApproveAccessRequest(machines.client.fingerprint), "the owner approves");
     deskhubp::HostAuth again;
-    deskhubp::ClientAuth right;
-    again.Configure(HostConfig(machines, kCode));
-    right.Configure(ClientConfig(machines, kCode));
-    const std::optional<deskhub::AuthChallenge> retry = again.Begin(right.Begin());
-    Check(retry && retry->mode == deskhub::AuthMode::Passcode, "the right code is also checked");
-    const std::optional<deskhub::AuthResponse> proof = right.Answer(*retry);
-    Check(proof && again.Respond(*proof, 700).code == deskhub::AuthResultCode::Accepted,
-        "and lets the machine in as before");
+    again.Configure(machines.HostConfig());
+    const auto approved = again.Begin(client.Begin());
+    const auto proof = approved ? client.Answer(*approved) : std::nullopt;
+    Check(proof && again.Respond(*proof).code == deskhub::AuthResultCode::Accepted,
+        "the next attempt from that key is admitted");
+    const auto allowed = deskhubp::ListAuthorizedClients();
+    Check(allowed && allowed->size() == 1 && allowed->front().label == "client",
+        "and the key is listed under the name the device gave");
 }
 
-void TestForgettingTurnsThatMachineAway() {
-    std::printf("[authneg] forgetting a machine sends it back to proving itself...\n");
-    if (!deskhubp::QuicAvailable()) return;
-
+void TestAnUnsignedClaimLeavesNothingBehind() {
+    std::printf("[authneg] a public key without its private key cannot ask for access...\n");
     const CleanSlate guard;
-    TwoMachines machines;
+    Machines machines;
     if (!machines.Make()) return;
-    deskhubp::RememberPairedDevice(machines.client.fingerprint, "manh laptop", 500);
-    Check(deskhubp::ForgetPairedDevice(machines.client.fingerprint), "the owner forgets it");
+    const auto token = deskhubp::IssuePairingToken(deskhub::kPairingTokenTtlSeconds);
+    Check(token.has_value(), "the host issued a token for its QR code");
+    if (!token) return;
+
+    deskhubp::HostIdentity forged = machines.other;
+    forged.publicKey = machines.client.publicKey;
+    auto config = machines.ClientConfig();
+    config.identity = forged;
+    config.clientName = "impostor";
+    config.pairingToken.assign(token->begin(), token->end());
+    deskhubp::ClientAuth impostor;
+    impostor.Configure(config);
+    deskhubp::HostAuth host;
+    host.Configure(machines.HostConfig());
+    const auto challenge = host.Begin(impostor.Begin());
+    const auto response = challenge ? impostor.Answer(*challenge) : std::nullopt;
+    Check(response && host.Respond(*response).code == deskhub::AuthResultCode::BadSignature,
+        "a claim signed with the wrong private key is refused");
+    const auto requests = deskhubp::ListAccessRequests();
+    Check(requests && requests->empty(), "and no request carries the claimed key or name");
+    Check(!deskhubp::IsClientKeyAuthorized(machines.client.publicKey),
+        "the claimed key is not added to the allowed list");
+
+    deskhubp::HostAuth genuine;
+    deskhubp::ClientAuth client;
+    genuine.Configure(machines.HostConfig());
+    auto genuineConfig = machines.ClientConfig();
+    genuineConfig.pairingToken.assign(token->begin(), token->end());
+    client.Configure(genuineConfig);
+    const auto genuineChallenge = genuine.Begin(client.Begin());
+    const auto proof = genuineChallenge ? client.Answer(*genuineChallenge) : std::nullopt;
+    Check(proof && genuine.Respond(*proof).code == deskhub::AuthResultCode::Accepted,
+        "the token was not spent, so the real device still pairs with it");
+}
+
+void TestAPairingTokenAdmitsWithoutApproval() {
+    std::printf("[authneg] a pairing token from the QR code lets an unknown key straight in...\n");
+    const CleanSlate guard;
+    Machines machines;
+    if (!machines.Make()) return;
+    const auto token = deskhubp::IssuePairingToken(deskhub::kPairingTokenTtlSeconds);
+    Check(token.has_value(), "the host issued a token for its QR code");
+    if (!token) return;
 
     deskhubp::HostAuth host;
     deskhubp::ClientAuth client;
-    host.Configure(HostConfig(machines, kCode));
-    client.Configure(ClientConfig(machines, "9999"));
+    host.Configure(machines.HostConfig());
+    auto config = machines.ClientConfig();
+    config.pairingToken.assign(token->begin(), token->end());
+    client.Configure(config);
+    const deskhub::AuthStart start = client.Begin();
+    Check(start.pairingToken.size() == deskhub::kPairingTokenBytes, "the client sends the token");
+    const auto challenge = host.Begin(start);
+    Check(challenge && challenge->mode == deskhub::AuthMode::Signature,
+        "the token holder is asked for a signature");
+    Check(!deskhubp::IsClientKeyAuthorized(machines.client.publicKey),
+        "the key is not saved before the signature arrives");
+    const auto response = challenge ? client.Answer(*challenge) : std::nullopt;
+    Check(response && host.Respond(*response).code == deskhub::AuthResultCode::Accepted,
+        "and the signature admits the client at once");
+    Check(!host.PairingTokenRejected(), "the token is not counted as a guess");
+    Check(deskhubp::IsClientKeyAuthorized(machines.client.publicKey),
+        "the key is now on the allowed list");
+    Check(deskhubp::ListAccessRequests() && deskhubp::ListAccessRequests()->empty(),
+        "no request is left for the owner to click");
 
-    const std::optional<deskhub::AuthChallenge> challenge = host.Begin(client.Begin());
-    Check(challenge && challenge->mode == deskhub::AuthMode::Passcode,
-        "it is a stranger again and must prove the code");
-    const std::optional<deskhub::AuthResponse> response = client.Answer(*challenge);
-    Check(response.has_value(), "all it can offer is the code it thinks it knows");
-    Check(response &&
-              host.Respond(*response, 600).code == deskhub::AuthResultCode::WrongPasscode,
-        "and a code it no longer knows is refused");
+    deskhubp::HostAuth replay;
+    replay.Configure(machines.HostConfig());
+    auto otherConfig = machines.ClientConfig();
+    otherConfig.identity = machines.other;
+    otherConfig.pairingToken.assign(token->begin(), token->end());
+    deskhubp::ClientAuth other;
+    other.Configure(otherConfig);
+    const auto replayed = replay.Begin(other.Begin());
+    const auto replayProof = replayed ? other.Answer(*replayed) : std::nullopt;
+    Check(replayProof &&
+              replay.Respond(*replayProof).code == deskhub::AuthResultCode::AwaitingApproval,
+        "a second machine replaying the same token is only asked to wait");
+    Check(replay.PairingTokenRejected(), "and the replay counts as a failed guess");
+    Check(!deskhubp::IsClientKeyAuthorized(machines.other.publicKey),
+        "the second machine is not let in");
 }
 
-void TestAWrongCodeIsRefused() {
-    std::printf("[authneg] a wrong code is refused, and pairs nothing...\n");
-    if (!deskhubp::QuicAvailable()) return;
-
+void TestAuthorizedKeyMustSignForThisHost() {
+    std::printf("[authneg] an authorized key must sign for the host it reaches...\n");
     const CleanSlate guard;
-    TwoMachines machines;
+    Machines machines;
     if (!machines.Make()) return;
-
+    Check(GrantClientKey(machines.client),
+        "the owner grants the client key locally");
     deskhubp::HostAuth host;
     deskhubp::ClientAuth client;
-    host.Configure(HostConfig(machines, kCode));
-    client.Configure(ClientConfig(machines, "1111"));
+    host.Configure(machines.HostConfig());
+    client.Configure(machines.ClientConfig());
+    const auto challenge = host.Begin(client.Begin());
+    Check(challenge && challenge->mode == deskhub::AuthMode::Signature,
+        "the listed client receives a signature challenge");
+    if (!challenge) return;
+    const auto response = client.Answer(*challenge);
+    Check(response && !response->proof.empty(), "the client signs the challenge");
+    if (!response) return;
+    Check(host.Respond(*response).code == deskhub::AuthResultCode::Accepted,
+        "the signature admits the client");
+    Check(host.Respond(*response).code != deskhub::AuthResultCode::Accepted,
+        "the same signed response is not accepted twice");
+    Check(!host.Begin(client.Begin()), "a settled handshake cannot issue another challenge");
 
-    bool sawChallenge = false;
-    const deskhub::AuthResult result = RunHandshake(host, client, sawChallenge);
-    Check(sawChallenge, "the exchange got as far as a challenge");
-    Check(result.code == deskhub::AuthResultCode::WrongPasscode, "the verdict names the cause");
-    Check(!client.HostProvedThePasscode(result), "the host proved nothing to the client either");
-    Check(deskhubp::CheckPairedDevice(machines.client.fingerprint) ==
-              deskhub::PairVerdict::Unknown,
-        "and nothing was written to the paired list");
+    deskhubp::HostAuth wrongHost;
+    deskhubp::ClientAuth fooled;
+    wrongHost.Configure(machines.HostConfig());
+    auto wrongConfig = machines.ClientConfig();
+    wrongConfig.hostFingerprint.bytes[0] ^= 0xff;
+    fooled.Configure(wrongConfig);
+    const auto wrongChallenge = wrongHost.Begin(fooled.Begin());
+    const auto wrongResponse = wrongChallenge ? fooled.Answer(*wrongChallenge) : std::nullopt;
+    Check(wrongResponse &&
+              wrongHost.Respond(*wrongResponse).code ==
+                  deskhub::AuthResultCode::BadSignature,
+        "a signature for another host key has a distinct error code");
 }
 
-void TestAMachineInTheMiddleCannotRelayTheProof() {
-    std::printf("[authneg] a proof made for one machine's key is refused by another...\n");
-    if (!deskhubp::QuicAvailable()) return;
-
+void TestRevocationDuringHandshakeIsEnforced() {
+    std::printf("[authneg] revocation during the challenge blocks admission...\n");
     const CleanSlate guard;
-    TwoMachines machines;
+    Machines machines;
     if (!machines.Make()) return;
-
-    deskhub::Fingerprint impostor = machines.host.fingerprint;
-    impostor.bytes[0] = uint8_t(impostor.bytes[0] ^ 0xFF);
-
+    Check(GrantClientKey(machines.client),
+        "the client is authorized first");
     deskhubp::HostAuth host;
     deskhubp::ClientAuth client;
-    host.Configure(HostConfig(machines, kCode));
-    deskhubp::ClientAuthConfig fooled = ClientConfig(machines, kCode);
-    fooled.hostFingerprint = impostor;
-    client.Configure(fooled);
-
-    bool sawChallenge = false;
-    const deskhub::AuthResult result = RunHandshake(host, client, sawChallenge);
-    Check(result.code == deskhub::AuthResultCode::WrongPasscode,
-        "the real host refuses a proof bound to somebody else's key");
-    Check(deskhubp::CheckPairedDevice(machines.client.fingerprint) ==
-              deskhub::PairVerdict::Unknown,
-        "so relaying it pairs nothing");
+    host.Configure(machines.HostConfig());
+    client.Configure(machines.ClientConfig());
+    const auto challenge = host.Begin(client.Begin());
+    const auto response = challenge ? client.Answer(*challenge) : std::nullopt;
+    Check(response.has_value(), "the client signs before revocation");
+    Check(deskhubp::ForgetAuthorizedClient(machines.client.fingerprint),
+        "the owner revokes the key while auth is pending");
+    if (response)
+        Check(host.Respond(*response).code != deskhub::AuthResultCode::Accepted,
+            "the signed response cannot finish after revocation");
 }
 
-void TestWithNoCodeSomeoneAtTheHostDecides() {
-    std::printf("[authneg] with no code set, a stranger waits for the owner to say yes...\n");
-    if (!deskhubp::QuicAvailable()) return;
-
+void TestAProofCannotMoveToAnotherTlsSession() {
+    std::printf("[authneg] a signed request cannot be replayed on another TLS session...\n");
     const CleanSlate guard;
-    TwoMachines machines;
+    Machines machines;
     if (!machines.Make()) return;
+    Check(GrantClientKey(machines.client),
+        "the client key is authorized");
+    deskhubp::HostAuth original;
+    deskhubp::HostAuth other;
+    deskhubp::ClientAuth client;
+    original.Configure(machines.HostConfig());
+    auto otherConfig = machines.HostConfig();
+    otherConfig.sessionId[0] ^= 1;
+    other.Configure(otherConfig);
+    client.Configure(machines.ClientConfig());
+    const auto challenge = original.Begin(client.Begin());
+    const auto response = challenge ? client.Answer(*challenge) : std::nullopt;
+    Check(response.has_value(), "the client signs for its own TLS session");
+    if (!response) return;
+    Check(other.Begin(client.Begin()).has_value(), "another connection requests authentication");
+    Check(other.Respond(*response).code != deskhub::AuthResultCode::Accepted,
+        "that connection rejects the captured signature");
+}
 
+void TestMalformedKeyIsRejected() {
+    std::printf("[authneg] malformed public keys cannot start auth...\n");
+    const CleanSlate guard;
+    Machines machines;
+    if (!machines.Make()) return;
+    deskhubp::HostAuth host;
+    host.Configure(machines.HostConfig());
+    deskhub::AuthStart invalid;
+    invalid.publicKey.assign(40, 0x7e);
+    Check(!host.Begin(invalid), "a malformed key is rejected before a challenge");
+}
+
+deskhub::AuthResultCode AnswerWith(const Machines& machines, std::vector<uint8_t> proof) {
     deskhubp::HostAuth host;
     deskhubp::ClientAuth client;
-    host.Configure(HostConfig(machines, ""));
-    client.Configure(ClientConfig(machines, ""));
-
-    const std::optional<deskhub::AuthChallenge> challenge = host.Begin(client.Begin());
-    Check(challenge && challenge->mode == deskhub::AuthMode::Approval,
-        "with nothing to prove the machine by, it is put to the owner");
-    Check(host.State() == deskhubp::HostAuthState::AwaitingApproval, "and the host waits");
-    Check(!client.Answer(*challenge).has_value(), "the client has nothing to answer with");
-
-    Check(host.Approve(false, 3000).code == deskhub::AuthResultCode::Refused,
-        "saying no turns it away");
-    Check(deskhubp::CheckPairedDevice(machines.client.fingerprint) ==
-              deskhub::PairVerdict::Unknown,
-        "and pairs nothing");
-
-    deskhubp::HostAuth second;
-    second.Configure(HostConfig(machines, ""));
-    second.Begin(client.Begin());
-    Check(second.Approve(true, 3000).code == deskhub::AuthResultCode::Accepted,
-        "saying yes lets it in");
-    Check(deskhubp::CheckPairedDevice(machines.client.fingerprint) ==
-              deskhub::PairVerdict::Paired,
-        "and pairs it, so it never has to ask again");
+    host.Configure(machines.HostConfig());
+    client.Configure(machines.ClientConfig());
+    const auto challenge = host.Begin(client.Begin());
+    if (!challenge || challenge->mode != deskhub::AuthMode::Signature)
+        return deskhub::AuthResultCode::Refused;
+    deskhub::AuthResponse response;
+    response.proof = std::move(proof);
+    return host.Respond(response).code;
 }
 
-void TestACodelessMachineGoesToTheOwnerEvenWithACodeSet() {
-    std::printf("[authneg] offering no code against a passcode host asks the owner...\n");
-    if (!deskhubp::QuicAvailable()) return;
+std::vector<uint8_t> SignedByClient(const Machines& machines, std::span<const uint8_t> data) {
+    return deskhubp::SignWithIdentity(machines.client, data);
+}
 
+void TestAPublicKeyAloneCannotImpersonateAClient() {
+    std::printf("[authneg] knowing a client's public key is not enough to sign in as it...\n");
     const CleanSlate guard;
-    TwoMachines machines;
+    Machines machines;
     if (!machines.Make()) return;
+    Check(GrantClientKey(machines.client), "the victim's key is authorized");
+    deskhubp::HostAuth host;
+    host.Configure(machines.HostConfig());
 
+    deskhubp::HostIdentity forged = machines.other;
+    forged.publicKey = machines.client.publicKey;
+    deskhubp::ClientAuth impostor;
+    auto config = machines.ClientConfig();
+    config.identity = forged;
+    impostor.Configure(config);
+
+    const auto challenge = host.Begin(impostor.Begin());
+    Check(challenge && challenge->mode == deskhub::AuthMode::Signature,
+        "presenting the authorized public key earns a challenge");
+    const auto response = challenge ? impostor.Answer(*challenge) : std::nullopt;
+    Check(response.has_value(),
+        "the impostor signs the right transcript with the wrong private key");
+    if (!response) return;
+    Check(host.Respond(*response).code == deskhub::AuthResultCode::BadSignature,
+        "the host rejects it, even with session and host key exactly right");
+}
+
+void TestTheKeyCannotChangeMidHandshake() {
+    std::printf("[authneg] the key that asked for a challenge is the key that must answer...\n");
+    const CleanSlate guard;
+    Machines machines;
+    if (!machines.Make()) return;
+    Check(GrantClientKey(machines.client) && GrantClientKey(machines.other),
+        "two client keys are authorized");
+    deskhubp::HostAuth host;
+    host.Configure(machines.HostConfig());
+    deskhubp::ClientAuth first;
+    deskhubp::ClientAuth second;
+    first.Configure(machines.ClientConfig());
+    auto secondConfig = machines.ClientConfig();
+    secondConfig.identity = machines.other;
+    second.Configure(secondConfig);
+
+    const auto challenge = host.Begin(first.Begin());
+    Check(challenge && challenge->mode == deskhub::AuthMode::Signature,
+        "the first key receives a challenge");
+    Check(!host.Begin(second.Begin()), "a second key cannot restart the pending handshake");
+    const auto swapped = challenge ? second.Answer(*challenge) : std::nullopt;
+    Check(swapped.has_value(), "the second key signs its own transcript");
+    if (!swapped) return;
+    Check(host.Respond(*swapped).code == deskhub::AuthResultCode::BadSignature,
+        "a proof from a different key than the one presented is refused");
+    Check(host.PeerFingerprint() == machines.client.fingerprint,
+        "and the host never records the swapped key as the peer");
+}
+
+void TestOnlyTheExactTranscriptIsAccepted() {
+    std::printf("[authneg] a signature over anything but this handshake is refused...\n");
+    const CleanSlate guard;
+    Machines machines;
+    if (!machines.Make()) return;
+    Check(GrantClientKey(machines.client), "the client key is authorized");
+    const auto config = machines.HostConfig();
+    const auto clientKey = machines.client.publicKey;
+    const auto otherKey = machines.other.publicKey;
+    const auto transcript = [&](deskhub::AuthRole role, std::span<const uint8_t> key,
+                                const deskhub::Fingerprint& hostKey) {
+        return deskhub::AuthTranscript(role, config.sessionId, key, hostKey);
+    };
+
+    const auto right = transcript(deskhub::AuthRole::Client, clientKey, machines.host.fingerprint);
+    Check(AnswerWith(machines, SignedByClient(machines, right)) ==
+              deskhub::AuthResultCode::Accepted,
+        "the exact transcript signed by the client key is accepted");
+    Check(AnswerWith(machines,
+              SignedByClient(machines, transcript(deskhub::AuthRole::Host, clientKey,
+                                           machines.host.fingerprint))) ==
+              deskhub::AuthResultCode::BadSignature,
+        "a signature over the host-role transcript is refused");
+    Check(AnswerWith(machines,
+              SignedByClient(machines, transcript(deskhub::AuthRole::Client, otherKey,
+                                           machines.host.fingerprint))) ==
+              deskhub::AuthResultCode::BadSignature,
+        "a signature naming another client key is refused");
+    Check(AnswerWith(machines, SignedByClient(machines, std::vector<uint8_t>(64, 0x41))) ==
+              deskhub::AuthResultCode::BadSignature,
+        "a signature over unrelated bytes is refused");
+    auto truncated = SignedByClient(machines, right);
+    truncated.resize(truncated.size() / 2);
+    Check(AnswerWith(machines, truncated) == deskhub::AuthResultCode::BadSignature,
+        "a truncated signature is refused");
+    Check(AnswerWith(machines, {}) == deskhub::AuthResultCode::BadSignature,
+        "an empty proof is refused");
+}
+
+void TestAnAnswerBeforeAChallengeIsRefused() {
+    std::printf("[authneg] an answer that arrives before any challenge is refused...\n");
+    const CleanSlate guard;
+    Machines machines;
+    if (!machines.Make()) return;
+    Check(GrantClientKey(machines.client), "the client key is authorized");
     deskhubp::HostAuth host;
     deskhubp::ClientAuth client;
-    host.Configure(HostConfig(machines, kCode));
-    client.Configure(ClientConfig(machines, ""));
-
-    const std::optional<deskhub::AuthChallenge> challenge = host.Begin(client.Begin());
-    Check(challenge && challenge->mode == deskhub::AuthMode::Approval,
-        "a machine that brings no code is put to the owner instead of being refused");
-    Check(host.State() == deskhubp::HostAuthState::AwaitingApproval, "and the host waits");
-
-    Check(host.Approve(true, 3000).code == deskhub::AuthResultCode::Accepted,
-        "saying yes lets it in without a code");
-    Check(deskhubp::CheckPairedDevice(machines.client.fingerprint) ==
-              deskhub::PairVerdict::Paired,
-        "and pairs it like any other approval");
-}
-
-void TestPairingCanBeClosedOff() {
-    std::printf("[authneg] with new pairings off, even the right code is refused...\n");
-    if (!deskhubp::QuicAvailable()) return;
-
-    const CleanSlate guard;
-    TwoMachines machines;
-    if (!machines.Make()) return;
-
-    deskhubp::HostAuth host;
-    deskhubp::ClientAuth client;
-    host.Configure(HostConfig(machines, kCode, false));
-    client.Configure(ClientConfig(machines, kCode));
-
-    const std::optional<deskhub::AuthChallenge> challenge = host.Begin(client.Begin());
-    Check(challenge && challenge->mode == deskhub::AuthMode::Denied,
-        "a stranger is turned away before the code is even asked for");
-    Check(!client.Answer(*challenge).has_value(), "so a leaked code buys nothing");
-
-    deskhubp::RememberPairedDevice(machines.client.fingerprint, "manh laptop", 500);
-    deskhubp::ClientAuth keysOnly;
-    keysOnly.Configure(ClientConfig(machines, ""));
-    deskhubp::HostAuth again;
-    again.Configure(HostConfig(machines, kCode, false));
-    const std::optional<deskhub::AuthChallenge> forPaired = again.Begin(keysOnly.Begin());
-    Check(forPaired && forPaired->mode == deskhub::AuthMode::Signature,
-        "while a machine already paired still gets in - closing the door keeps the keys");
-}
-
-void TestJunkNeverGetsAnywhere() {
-    std::printf("[authneg] an unusable key is refused before anything else happens...\n");
-    if (!deskhubp::QuicAvailable()) return;
-
-    const CleanSlate guard;
-    TwoMachines machines;
-    if (!machines.Make()) return;
-
-    deskhubp::HostAuth host;
-    host.Configure(HostConfig(machines, kCode));
-
-    deskhub::AuthStart junk;
-    junk.publicKey.assign(40, 0x7E);
-    junk.clientName = "not a key";
-    Check(!host.Begin(junk).has_value(), "a blob that is not a public key is refused");
-
-    deskhub::AuthResponse empty;
-    Check(host.Respond(empty, 1000).code != deskhub::AuthResultCode::Accepted,
-        "and answering a challenge that was never issued accepts nothing");
+    host.Configure(machines.HostConfig());
+    client.Configure(machines.ClientConfig());
+    deskhub::AuthChallenge invented;
+    invented.mode = deskhub::AuthMode::Signature;
+    const auto early = client.Answer(invented);
+    Check(early.has_value(), "the client can produce a valid proof without being asked");
+    if (!early) return;
+    Check(host.Respond(*early).code != deskhub::AuthResultCode::Accepted,
+        "the host refuses a response it never challenged for");
+    Check(host.State() == deskhubp::HostAuthState::Settled && !host.Begin(client.Begin()),
+        "and the out-of-order message ends the handshake");
 }
 
 }
 
 void RunAuthNegotiationTests() {
-    TestThePasscodePairsThemAndIsNeverSent();
-    TestAPairedMachineNeedsNoCode();
-    TestForgettingTurnsThatMachineAway();
-    TestAWrongCodeIsRefused();
-    TestAMachineInTheMiddleCannotRelayTheProof();
-    TestWithNoCodeSomeoneAtTheHostDecides();
-    TestACodelessMachineGoesToTheOwnerEvenWithACodeSet();
-    TestATypedCodeIsAlwaysChecked();
-    TestPairingCanBeClosedOff();
-    TestJunkNeverGetsAnywhere();
+    if (!deskhubp::QuicAvailable()) return;
+    TestUnknownKeyWaitsForApproval();
+    TestAnUnsignedClaimLeavesNothingBehind();
+    TestAPairingTokenAdmitsWithoutApproval();
+    TestAuthorizedKeyMustSignForThisHost();
+    TestRevocationDuringHandshakeIsEnforced();
+    TestAProofCannotMoveToAnotherTlsSession();
+    TestMalformedKeyIsRejected();
+    TestAPublicKeyAloneCannotImpersonateAClient();
+    TestTheKeyCannotChangeMidHandshake();
+    TestOnlyTheExactTranscriptIsAccepted();
+    TestAnAnswerBeforeAChallengeIsRefused();
 }

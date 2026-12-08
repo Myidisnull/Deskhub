@@ -40,7 +40,6 @@ bool TerminalHost::Start(SessionTransport& sock, std::string shell,
         sock_ = &sock;
         shell_ = std::move(shell);
         cb_ = std::move(callbacks);
-        sessions_.SetConnectionAuthenticated(true);
         sessions_.SetSharing(true);
     }
     {
@@ -92,10 +91,6 @@ void TerminalHost::Loop() {
             DrainGone(nowUs);
             DrainKicks();
             PumpShells(nowUs);
-            for (uint32_t id : sessions_.Expire(nowUs)) {
-                shells_.erase(id);
-                LOGI("terminal host: gave up on detached session %u", unsigned(id));
-            }
         }
         SleepUs(kPumpWaitUs);
     }
@@ -116,10 +111,27 @@ void TerminalHost::HandleMessage(const NetAddr& from, std::span<const uint8_t> m
     const std::optional<deskhub::CommonHeader> header = deskhub::ParseCommonHeader(message);
     if (!header || header->chan != deskhub::Chan::Terminal) return;
     const std::span<const uint8_t> payload = deskhub::PayloadOf(message);
-    const uint64_t nowUs = NowUs();
 
     const std::lock_guard<std::mutex> lock(mutex_);
     if (sock_ == nullptr) return;
+
+    if (header->type == deskhub::MsgType::TermList) {
+        std::vector<uint8_t> out(deskhub::kMaxDatagram);
+        out.resize(deskhub::BuildTermListAck(out, sessions_.List()));
+        SendToPeer(from, out);
+        return;
+    }
+
+    if (header->type == deskhub::MsgType::TermClose) {
+        const uint32_t asked = header->sessionId != 0 ? header->sessionId : TermIdFor(from);
+        const auto target = shells_.find(asked);
+        if (target == shells_.end()) return;
+        const deskhub::TerminalRecord* record = sessions_.Find(asked);
+        const bool anotherMachineIsInIt = record != nullptr &&
+                                          record->state == deskhub::TerminalState::Live && !(target->second.peer == from);
+        CloseShell(asked, 0, anotherMachineIsInIt);
+        return;
+    }
 
     if (header->type == deskhub::MsgType::TermOpen) {
         const std::optional<deskhub::TermOpen> request = deskhub::ParseTermOpen(payload);
@@ -131,7 +143,7 @@ void TerminalHost::HandleMessage(const NetAddr& from, std::span<const uint8_t> m
         std::string peerName;
         sock_->PeerAuth(from, full.fingerprint, peerName);
 
-        deskhub::TermOpenAck ack = sessions_.Open(full, nowUs);
+        deskhub::TermOpenAck ack = sessions_.Open(full);
         if (ack.reason == deskhub::TermReason::Accepted && !ack.resumed) {
             Shell shell;
             shell.pty = std::make_unique<Pty>();
@@ -185,9 +197,6 @@ void TerminalHost::HandleMessage(const NetAddr& from, std::span<const uint8_t> m
                 shell->second.pty->Resize(*size);
                 shell->second.mirror->Resize(deskhub::ClampTermSize(*size));
             }
-            return;
-        case deskhub::MsgType::TermClose:
-            CloseShell(termId, 0, false);
             return;
         default: return;
     }
@@ -320,6 +329,11 @@ void TerminalHost::PumpShells(uint64_t nowUs) {
     for (uint32_t termId : finished) {
         const auto at = shells_.find(termId);
         const int code = at == shells_.end() ? 0 : at->second.pty->ExitCode();
+        const uint64_t ptyBytes = at == shells_.end() ? 0 : at->second.ptyBytes;
+        LOGI(
+            "terminal id=%u: the shell ended on its own with exit code %d after printing %llu "
+            "bytes",
+            unsigned(termId), code, static_cast<unsigned long long>(ptyBytes));
         CloseShell(termId, code, true);
     }
 }
@@ -404,13 +418,6 @@ void TerminalHost::SendLocalKey(uint32_t termId, const deskhub::term::TermKeyEve
     const auto at = shells_.find(termId);
     if (at == shells_.end() || !at->second.local) return;
     WriteLocalBytes(termId, deskhub::term::EncodeKey(key, at->second.mirror->Modes()));
-}
-
-void TerminalHost::SendLocalText(uint32_t termId, std::string_view text) {
-    const std::lock_guard<std::mutex> lock(mutex_);
-    const auto at = shells_.find(termId);
-    if (at == shells_.end() || !at->second.local) return;
-    WriteLocalBytes(termId, deskhub::term::EncodeText(text, at->second.mirror->Modes()));
 }
 
 void TerminalHost::ResizeLocal(uint32_t termId, deskhub::TermSize size) {

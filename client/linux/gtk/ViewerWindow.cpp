@@ -3,6 +3,7 @@
 #include <gdk/gdkkeysyms.h>
 
 #include <algorithm>
+#include <string_view>
 #include <utility>
 
 #include "deskhubp/diag/Log.h"
@@ -10,13 +11,22 @@
 #include "deskhubp/system/UiSettingsStore.h"
 #include "gtk/GtkUtil.h"
 
-#include "deskhub/input/PointerLockState.h"
+#include "deskhub/input/LocalCursor.h"
 #include "deskhub/input/PointerMap.h"
 #include "deskhub/media/ViewFit.h"
 #include "deskhub/media/ViewerTitle.h"
 #include "deskhub/ui/Strings.h"
 
 namespace {
+
+constexpr std::string_view kWaylandDisplayType = "GdkWaylandDisplay";
+
+deskhub::ClipboardAccess ClipboardAccessOf(GtkWidget* window) {
+    GdkDisplay* display = gtk_widget_get_display(window);
+    if (display && G_OBJECT_TYPE_NAME(display) == kWaylandDisplayType)
+        return deskhub::ClipboardAccess::WhileFocused;
+    return deskhub::ClipboardAccess::Anytime;
+}
 
 uint16_t GdkKeycodeToEvdev(uint32_t hardwareKeycode) {
     return hardwareKeycode >= 8 ? uint16_t(hardwareKeycode - 8) : 0;
@@ -64,11 +74,10 @@ void LargestScreenPixels(GtkWidget* w, uint32_t& outW, uint32_t& outH) {
 }
 
 ViewerWindow* ViewerWindow::Open(const NetAddr& server, uint8_t sourceId,
-    const std::string& sourceName, const std::string& passcode, bool control,
-    std::function<void()> onClosed) {
+    const std::string& sourceName, bool control, std::function<void()> onClosed) {
     auto* v = new ViewerWindow();
     v->onClosed_ = std::move(onClosed);
-    if (!v->Build(server, sourceId, sourceName, passcode, control)) {
+    if (!v->Build(server, sourceId, sourceName, control)) {
         delete v;
         return nullptr;
     }
@@ -87,7 +96,7 @@ void ViewerWindow::PostToMain(std::function<void(ViewerWindow&)> fn) {
 }
 
 bool ViewerWindow::Build(const NetAddr& server, uint8_t sourceId, const std::string& sourceName,
-    const std::string& passcode, bool control) {
+    bool control) {
     control_ = control;
     baseTitle_ = deskhub::ViewerBaseTitle(sourceName);
     alive_ = std::make_shared<ViewerWindow*>(this);
@@ -98,9 +107,20 @@ bool ViewerWindow::Build(const NetAddr& server, uint8_t sourceId, const std::str
 
     GtkWidget* header = gtk_header_bar_new();
     gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(header), TRUE);
-    GtkWidget* disconnectButton = gtk_button_new_with_label(deskhub::ui::kDisconnectButton);
-    g_signal_connect(disconnectButton, "clicked", G_CALLBACK(OnDisconnectClicked), this);
-    gtk_header_bar_pack_end(GTK_HEADER_BAR(header), disconnectButton);
+    GtkWidget* fullScreenButton = gtk_button_new_with_label(deskhub::ui::kFullScreenButton);
+    g_signal_connect(fullScreenButton, "clicked", G_CALLBACK(OnFullScreenClicked), this);
+    gtk_header_bar_pack_end(GTK_HEADER_BAR(header), fullScreenButton);
+    if (control_) {
+        cursorButton_ = gtk_button_new_with_label(cursor_.ButtonLabel());
+        g_signal_connect(cursorButton_, "clicked", G_CALLBACK(OnCursorClicked), this);
+        gtk_header_bar_pack_end(GTK_HEADER_BAR(header), cursorButton_);
+    }
+    const bool playsSound = deskhubp::LoadUiSettings().playAudio;
+    if (playsSound) {
+        soundButton_ = gtk_button_new_with_label(sound_.ButtonLabel());
+        g_signal_connect(soundButton_, "clicked", G_CALLBACK(OnSoundClicked), this);
+        gtk_header_bar_pack_end(GTK_HEADER_BAR(header), soundButton_);
+    }
     linkLabel_ = gtk_label_new("");
     gtk_header_bar_pack_end(GTK_HEADER_BAR(header), linkLabel_);
     gtk_window_set_titlebar(GTK_WINDOW(window_), header);
@@ -110,6 +130,9 @@ bool ViewerWindow::Build(const NetAddr& server, uint8_t sourceId, const std::str
     gtk_gl_area_set_has_stencil_buffer(GTK_GL_AREA(glArea_), FALSE);
     gtk_gl_area_set_auto_render(GTK_GL_AREA(glArea_), FALSE);
     gtk_container_add(GTK_CONTAINER(window_), glArea_);
+    gtk_widget_add_events(glArea_, GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK);
+    g_signal_connect(glArea_, "enter-notify-event", G_CALLBACK(OnCrossing), this);
+    g_signal_connect(glArea_, "leave-notify-event", G_CALLBACK(OnCrossing), this);
 
     g_signal_connect(glArea_, "render", G_CALLBACK(OnRender), this);
     g_signal_connect(glArea_, "realize", G_CALLBACK(OnRealize), this);
@@ -125,7 +148,9 @@ bool ViewerWindow::Build(const NetAddr& server, uint8_t sourceId, const std::str
     g_signal_connect(window_, "button-press-event", G_CALLBACK(OnButton), this);
     g_signal_connect(window_, "button-release-event", G_CALLBACK(OnButton), this);
     g_signal_connect(window_, "scroll-event", G_CALLBACK(OnScroll), this);
+    g_signal_connect(window_, "focus-in-event", G_CALLBACK(OnFocusIn), this);
     g_signal_connect(window_, "focus-out-event", G_CALLBACK(OnFocusOut), this);
+    g_signal_connect(window_, "window-state-event", G_CALLBACK(OnWindowState), this);
     g_signal_connect(window_, "destroy", G_CALLBACK(OnDestroy), this);
 
     uint32_t sw = 0, sh = 0;
@@ -136,9 +161,8 @@ bool ViewerWindow::Build(const NetAddr& server, uint8_t sourceId, const std::str
     cfg.sourceId = sourceId;
     cfg.screenW = sw;
     cfg.screenH = sh;
-    cfg.passcode = passcode;
     cfg.displayName = deskhubp::SessionDeviceName();
-    cfg.wantsAudio = deskhubp::LoadUiSettings().playAudio;
+    cfg.wantsAudio = playsSound;
     cfg.onStatus = [this](const char* status) {
         std::string line = status ? status : "";
         PostToMain([line = std::move(line)](ViewerWindow& v) {
@@ -158,11 +182,6 @@ bool ViewerWindow::Build(const NetAddr& server, uint8_t sourceId, const std::str
     cfg.onFinished = [this](const char*) {
         PostToMain([](ViewerWindow& v) { v.EndSession(); });
     };
-    cfg.onTrustAsked = [this](deskhub::TrustVerdict verdict, std::string_view fingerprint) {
-        PostToMain([verdict, copy = std::string(fingerprint)](ViewerWindow& v) {
-            v.AskAboutKey(verdict, copy);
-        });
-    };
 
     loop_.SetSurface(&renderer_);
     if (!loop_.Start(cfg)) {
@@ -170,9 +189,10 @@ bool ViewerWindow::Build(const NetAddr& server, uint8_t sourceId, const std::str
         return false;
     }
 
-    tickId_ = gtk_widget_add_tick_callback(glArea_, OnTick, this, nullptr);
+    gtk_widget_add_tick_callback(glArea_, OnTick, this, nullptr);
 
     clipboardSync_ = deskhubp::LoadUiSettings().clipboardSync;
+    clipInbox_ = deskhub::ClipboardInbox(ClipboardAccessOf(window_));
     if (clipboardSync_) clipTimerId_ = g_timeout_add(1000, OnClipboardTimer, this);
     linkTimerId_ = g_timeout_add(1000, OnLinkTimer, this);
 
@@ -181,43 +201,28 @@ bool ViewerWindow::Build(const NetAddr& server, uint8_t sourceId, const std::str
     return true;
 }
 
-void ViewerWindow::AskAboutKey(deskhub::TrustVerdict verdict, const std::string& fingerprint) {
-    const bool changed = verdict == deskhub::TrustVerdict::Changed;
-    std::string body(changed ? deskhub::ui::kTrustChangedBody : deskhub::ui::kTrustNewHostBody);
-    body += "\n\n";
-    body += deskhub::ui::kTrustFingerprintLabel;
-    body += " ";
-    body += fingerprint;
-
-    GtkWidget* dlg = gtk_message_dialog_new(GTK_WINDOW(window_), GTK_DIALOG_MODAL,
-        changed ? GTK_MESSAGE_WARNING : GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE, "%s",
-        changed ? deskhub::ui::kTrustChangedTitle : deskhub::ui::kTrustNewHostTitle);
-    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dlg), "%s", body.c_str());
-    gtk_dialog_add_button(GTK_DIALOG(dlg), deskhub::ui::kTrustReject, GTK_RESPONSE_NO);
-    gtk_dialog_add_button(GTK_DIALOG(dlg), deskhub::ui::kTrustAccept, GTK_RESPONSE_YES);
-    gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_NO);
-    const bool accepted = gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_YES;
-    gtk_widget_destroy(dlg);
-    if (accepted)
-        loop_.AcceptFingerprint();
-    else
-        loop_.RejectFingerprint();
-}
-
 gboolean ViewerWindow::OnClipboardTimer(gpointer user) {
     auto* self = static_cast<ViewerWindow*>(user);
     if (self->ended_) return G_SOURCE_CONTINUE;
+    if (!self->WriteRemoteClipboard()) self->OfferLocalClipboard();
+    return G_SOURCE_CONTINUE;
+}
 
-    GtkClipboard* board = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
-    if (const auto remote = self->loop_.TakeRemoteClipboard()) {
-        gtk_clipboard_set_text(board, remote->c_str(), int(remote->size()));
-        return G_SOURCE_CONTINUE;
-    }
-    if (gchar* text = gtk_clipboard_wait_for_text(board)) {
-        self->loop_.OfferLocalClipboard(text);
+bool ViewerWindow::WriteRemoteClipboard() {
+    while (auto remote = loop_.TakeRemoteClipboard()) clipInbox_.Receive(std::move(*remote));
+    const auto text = clipInbox_.TakeWritable(keyboardFocus_);
+    if (!text) return false;
+    gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD), text->c_str(),
+        int(text->size()));
+    return true;
+}
+
+void ViewerWindow::OfferLocalClipboard() {
+    if (!clipInbox_.CanReadLocal(keyboardFocus_)) return;
+    if (gchar* text = gtk_clipboard_wait_for_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD))) {
+        loop_.OfferLocalClipboard(text);
         g_free(text);
     }
-    return G_SOURCE_CONTINUE;
 }
 
 void ViewerWindow::VideoRect(int& x, int& y, int& w, int& h) const {
@@ -286,10 +291,9 @@ gboolean ViewerWindow::OnTick(GtkWidget* w, GdkFrameClock*, gpointer user) {
 }
 
 void ViewerWindow::UpdateTitle() {
-    std::string title =
-        control_ ? pointer_.TitleFor(baseTitle_, statusLine_)
-                 : deskhub::ComposeViewerTitle(baseTitle_, statusLine_,
-                       deskhub::kViewerViewOnlyHint);
+    std::string title = control_ ? deskhub::ComposeViewerTitle(baseTitle_, statusLine_)
+                                 : deskhub::ComposeViewerTitle(baseTitle_, statusLine_,
+                                       deskhub::kViewerViewOnlyHint);
     if (title == shownTitle_) return;
     shownTitle_ = std::move(title);
     gtk_window_set_title(GTK_WINDOW(window_), shownTitle_.c_str());
@@ -310,7 +314,7 @@ gboolean ViewerWindow::OnLinkTimer(gpointer user) {
 
 void ViewerWindow::SizeToVideo() {
     const int vw = int(loop_.videoWidth()), vh = int(loop_.videoHeight());
-    if (vw <= 0 || vh <= 0) return;
+    if (fullScreen_ || vw <= 0 || vh <= 0) return;
     if (!deskhub::ShouldRefitViewer(fittedW_, fittedH_, uint32_t(vw), uint32_t(vh))) return;
     fittedW_ = uint32_t(vw);
     fittedH_ = uint32_t(vh);
@@ -320,6 +324,13 @@ void ViewerWindow::SizeToVideo() {
         uint32_t(std::max(320, wa.width - deskhub::kViewerMarginPx)),
         uint32_t(std::max(240, wa.height - deskhub::kViewerMarginPx)));
     gtk_window_resize(GTK_WINDOW(window_), int(fitted.width), int(fitted.height));
+}
+
+void ViewerWindow::ToggleFullScreen() {
+    if (fullScreen_)
+        gtk_window_unfullscreen(GTK_WINDOW(window_));
+    else
+        gtk_window_fullscreen(GTK_WINDOW(window_));
 }
 
 void ViewerWindow::EndSession() {
@@ -335,99 +346,104 @@ void ViewerWindow::EndSession() {
     });
 }
 
-void ViewerWindow::GrabPointer(bool locked) {
+GdkSeatCapabilities ViewerWindow::WantedSeatGrab() const {
+    GdkSeatCapabilities caps = GdkSeatCapabilities(0);
+    if (keyboardFocus_ && control_ && !WaylandShortcutsInhibitor::Applies(window_))
+        caps = GdkSeatCapabilities(caps | GDK_SEAT_CAPABILITY_KEYBOARD);
+    return caps;
+}
+
+void ViewerWindow::SyncSeatGrab() {
     GdkWindow* gw = gtk_widget_get_window(window_);
     if (!gw) return;
 
+    if (keyboardFocus_ && control_ && WaylandShortcutsInhibitor::Applies(window_))
+        shortcuts_.Inhibit(window_);
+
+    const GdkSeatCapabilities wanted = WantedSeatGrab();
+    if (wanted == grabbed_) return;
     GdkDisplay* display = gtk_widget_get_display(window_);
     GdkSeat* seat = gdk_display_get_default_seat(display);
-    if (locked) {
-        GdkCursor* blank = gdk_cursor_new_for_display(display, GDK_BLANK_CURSOR);
-        gdk_seat_grab(seat, gw, GDK_SEAT_CAPABILITY_ALL_POINTING, FALSE, blank, nullptr, nullptr,
-            nullptr);
-        if (blank) g_object_unref(blank);
-    } else {
-        gdk_seat_ungrab(seat);
-    }
-    haveLastPos_ = false;
+    gdk_seat_ungrab(seat);
+    if (wanted) gdk_seat_grab(seat, gw, wanted, FALSE, nullptr, nullptr, nullptr, nullptr);
+    grabbed_ = wanted;
 }
 
-void ViewerWindow::ApplyLockEffect(const deskhub::PointerLockEffect& effect) {
-    if (effect.releaseHeldInput) loop_.ReleaseAllInput();
-    if (effect.lockChanged) {
-        GrabPointer(pointer_.locked());
-        UpdateTitle();
-    }
+void ViewerWindow::ShowLocalCursor(bool show) {
+    if (show == localCursorShown_) return;
+    GdkWindow* gw = gtk_widget_get_window(window_);
+    if (!gw) return;
+    GdkCursor* blank =
+        show ? nullptr : gdk_cursor_new_for_display(gtk_widget_get_display(window_), GDK_BLANK_CURSOR);
+    gdk_window_set_cursor(gw, blank);
+    if (blank) g_object_unref(blank);
+    localCursorShown_ = show;
+}
+
+void ViewerWindow::ToggleLocalCursor() {
+    if (!control_) return;
+    cursor_.Toggle();
+    if (cursorButton_) gtk_button_set_label(GTK_BUTTON(cursorButton_), cursor_.ButtonLabel());
+    ShowLocalCursor(!cursor_.HidesOverVideo(pointerOverVideo_));
+}
+
+void ViewerWindow::ToggleSound() {
+    sound_.Toggle();
+    loop_.SetAudioMuted(sound_.muted());
+    if (soundButton_) gtk_button_set_label(GTK_BUTTON(soundButton_), sound_.ButtonLabel());
 }
 
 gboolean ViewerWindow::OnKey(GtkWidget*, GdkEventKey* e, gpointer user) {
     auto* self = static_cast<ViewerWindow*>(user);
-    if (!self->control_) return FALSE;
     const bool down = e->type == GDK_KEY_PRESS;
-
-    if (down && e->keyval == GDK_KEY_Escape && self->pointer_.locked()) {
-        self->ApplyLockEffect(self->pointer_.OnEscape());
-        return TRUE;
-    }
-
     int32_t vk = 0, scan = 0;
-    if (!dh_native_key_to_vk(GdkKeycodeToEvdev(e->hardware_keycode), &vk, &scan)) return TRUE;
-    if (vk == deskhub::kViewerLockToggleVk) {
-        if (down) self->ApplyLockEffect(self->pointer_.OnToggleLockKey());
+    const bool mapped =
+        dh_native_key_to_vk(GdkKeycodeToEvdev(e->hardware_keycode), &vk, &scan);
+    if (mapped && deskhub::IsViewerShortcutVk(vk)) {
+        if (down && deskhub::TogglesViewerFullScreen(vk))
+            self->ToggleFullScreen();
+        if (down && vk == deskhub::kViewerCursorToggleVk) self->ToggleLocalCursor();
         return TRUE;
     }
-    self->loop_.QueueKey(vk, scan, down);
+    if (!self->control_) return FALSE;
+    if (mapped) self->loop_.QueueKey(vk, scan, down);
     return TRUE;
 }
 
 gboolean ViewerWindow::OnMotion(GtkWidget*, GdkEventMotion* e, gpointer user) {
     auto* self = static_cast<ViewerWindow*>(user);
     if (!self->control_) return FALSE;
-    if (!self->pointer_.locked() && !self->InContent(e->x, e->y)) return FALSE;
-
-    if (!self->pointer_.locked()) {
-        int32_t nx = 0, ny = 0;
-        if (self->ToNormalized(e->x, e->y, nx, ny)) self->loop_.QueueMouseMoveAbs(nx, ny);
-        self->haveLastPos_ = false;
-        return TRUE;
-    }
-
-    GtkAllocation alloc{};
-    gtk_widget_get_allocation(self->window_, &alloc);
-    const double cx = alloc.width / 2.0, cy = alloc.height / 2.0;
-
-    if (self->haveLastPos_) {
-        const int32_t dx = int32_t(e->x - self->lastPx_);
-        const int32_t dy = int32_t(e->y - self->lastPy_);
-        if (dx || dy) self->loop_.QueueMouseMoveRel(dx, dy);
-    }
-    self->lastPx_ = cx;
-    self->lastPy_ = cy;
-    self->haveLastPos_ = true;
-
-    GdkWindow* gw = gtk_widget_get_window(self->window_);
-    if (gw) {
-        int ox = 0, oy = 0;
-        gdk_window_get_origin(gw, &ox, &oy);
-        gdk_device_warp(gdk_event_get_device(reinterpret_cast<GdkEvent*>(e)),
-            gtk_widget_get_screen(self->window_), ox + int(cx), oy + int(cy));
-    }
+    int32_t nx = 0, ny = 0;
+    const bool overVideo = self->ToNormalized(e->x, e->y, nx, ny);
+    self->pointerOverVideo_ = self->pointerInArea_ && overVideo;
+    self->ShowLocalCursor(!self->cursor_.HidesOverVideo(self->pointerOverVideo_));
+    if (!self->InContent(e->x, e->y)) return FALSE;
+    if (overVideo) self->loop_.QueueMouseMoveAbs(nx, ny);
     return TRUE;
+}
+
+gboolean ViewerWindow::OnCrossing(GtkWidget*, GdkEventCrossing* e, gpointer user) {
+    auto* self = static_cast<ViewerWindow*>(user);
+    if (e->detail == GDK_NOTIFY_INFERIOR) return FALSE;
+    self->pointerInArea_ = e->type == GDK_ENTER_NOTIFY;
+    if (!self->pointerInArea_) {
+        self->pointerOverVideo_ = false;
+        self->ShowLocalCursor(true);
+    }
+    return FALSE;
 }
 
 gboolean ViewerWindow::OnButton(GtkWidget*, GdkEventButton* e, gpointer user) {
     auto* self = static_cast<ViewerWindow*>(user);
     if (!self->control_) return FALSE;
-    if (!self->pointer_.locked() && !self->InContent(e->x, e->y)) return FALSE;
+    if (!self->InContent(e->x, e->y)) return FALSE;
     if (e->type != GDK_BUTTON_PRESS && e->type != GDK_BUTTON_RELEASE) return TRUE;
 
     deskhub::MouseButton btn{};
     if (!deskhub::X11ButtonToMouseButton(e->button, btn)) return TRUE;
 
-    if (!self->pointer_.locked()) {
-        int32_t nx = 0, ny = 0;
-        if (self->ToNormalized(e->x, e->y, nx, ny)) self->loop_.QueueMouseMoveAbs(nx, ny);
-    }
+    int32_t nx = 0, ny = 0;
+    if (self->ToNormalized(e->x, e->y, nx, ny)) self->loop_.QueueMouseMoveAbs(nx, ny);
     self->loop_.QueueMouseButton(int32_t(btn), e->type == GDK_BUTTON_PRESS);
     return TRUE;
 }
@@ -435,7 +451,7 @@ gboolean ViewerWindow::OnButton(GtkWidget*, GdkEventButton* e, gpointer user) {
 gboolean ViewerWindow::OnScroll(GtkWidget*, GdkEventScroll* e, gpointer user) {
     auto* self = static_cast<ViewerWindow*>(user);
     if (!self->control_) return FALSE;
-    if (!self->pointer_.locked() && !self->InContent(e->x, e->y)) return FALSE;
+    if (!self->InContent(e->x, e->y)) return FALSE;
 
     int32_t delta = 0;
     switch (e->direction) {
@@ -450,20 +466,42 @@ gboolean ViewerWindow::OnScroll(GtkWidget*, GdkEventScroll* e, gpointer user) {
     return TRUE;
 }
 
-gboolean ViewerWindow::OnFocusOut(GtkWidget*, GdkEventFocus*, gpointer user) {
+gboolean ViewerWindow::OnFocusIn(GtkWidget*, GdkEventFocus*, gpointer user) {
     auto* self = static_cast<ViewerWindow*>(user);
-    self->ApplyLockEffect(self->pointer_.OnFocusLost());
+    self->keyboardFocus_ = true;
+    self->SyncSeatGrab();
+    if (self->clipboardSync_ && !self->ended_) self->WriteRemoteClipboard();
     return FALSE;
 }
 
-void ViewerWindow::OnDisconnectClicked(GtkWidget*, gpointer user) {
+gboolean ViewerWindow::OnFocusOut(GtkWidget*, GdkEventFocus*, gpointer user) {
     auto* self = static_cast<ViewerWindow*>(user);
-    gtk_window_close(GTK_WINDOW(self->window_));
+    self->keyboardFocus_ = false;
+    self->loop_.ReleaseAllInput();
+    self->SyncSeatGrab();
+    return FALSE;
+}
+
+void ViewerWindow::OnFullScreenClicked(GtkWidget*, gpointer user) {
+    static_cast<ViewerWindow*>(user)->ToggleFullScreen();
+}
+
+void ViewerWindow::OnCursorClicked(GtkWidget*, gpointer user) {
+    static_cast<ViewerWindow*>(user)->ToggleLocalCursor();
+}
+
+void ViewerWindow::OnSoundClicked(GtkWidget*, gpointer user) {
+    static_cast<ViewerWindow*>(user)->ToggleSound();
+}
+
+gboolean ViewerWindow::OnWindowState(GtkWidget*, GdkEventWindowState* e, gpointer user) {
+    auto* self = static_cast<ViewerWindow*>(user);
+    self->fullScreen_ = (e->new_window_state & GDK_WINDOW_STATE_FULLSCREEN) != 0;
+    return FALSE;
 }
 
 void ViewerWindow::OnDestroy(GtkWidget*, gpointer user) {
     auto* self = static_cast<ViewerWindow*>(user);
-    self->tickId_ = 0;
     if (self->clipTimerId_) {
         g_source_remove(self->clipTimerId_);
         self->clipTimerId_ = 0;

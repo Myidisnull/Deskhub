@@ -6,27 +6,24 @@
 #include "deskhubp/system/TrustStoreFile.h"
 
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 
 namespace {
 
 struct SavedIdentity {
-    std::string cert{};
     std::string key{};
     std::string trust{};
 
     SavedIdentity()
-        : cert(deskhubp::ReadAppDataFile(deskhubp::kHostCertFileName)),
-          key(deskhubp::ReadAppDataFile(deskhubp::kHostKeyFileName)),
+        : key(deskhubp::ReadAppDataFile(deskhubp::kHostKeyFileName)),
           trust(deskhubp::ReadAppDataFile(deskhubp::kTrustStoreFileName)) {
-        deskhubp::ForgetHostIdentity();
+        ForgetHostIdentity();
     }
 
     ~SavedIdentity() {
-        if (cert.empty())
-            deskhubp::RemoveAppDataFile(deskhubp::kHostCertFileName);
-        else
-            deskhubp::WriteAppDataFile(deskhubp::kHostCertFileName, cert);
         if (key.empty())
             deskhubp::RemoveAppDataFile(deskhubp::kHostKeyFileName);
         else
@@ -39,27 +36,34 @@ struct SavedIdentity {
 };
 
 void TestIdentityIsCreatedOnceAndKept() {
-    std::printf("[identity] a host makes one key pair and never changes it...\n");
+    std::printf("[identity] a machine makes one key and never changes it...\n");
     if (!deskhubp::QuicAvailable()) {
         std::printf("[identity] skipped: this build has no QUIC library\n");
         return;
     }
     const SavedIdentity guard;
 
-    Check(!deskhubp::LoadHostIdentity().Valid(), "a machine that never shared has no identity");
+    Check(!deskhubp::LoadHostIdentity().Valid(), "a machine that never ran has no identity");
+    deskhubp::RemoveAppDataFile("host_cert.pem");
 
-    const deskhubp::HostIdentity first = deskhubp::LoadOrCreateHostIdentity("deskhub-test");
+    const deskhubp::HostIdentity first = deskhubp::LoadOrCreateHostIdentity();
     Check(first.Valid(), "the first run creates one");
-    Check(first.certPem.find("BEGIN CERTIFICATE") != std::string::npos,
-        "the certificate is written as PEM, which is what quiche loads");
     Check(first.keyPem.find("BEGIN PRIVATE KEY") != std::string::npos,
-        "and so is the private key");
-    Check(!first.certPath.empty() && !first.keyPath.empty(),
-        "both have a path on disk to hand to the transport");
+        "the private key is written as PEM, which is what quiche loads");
+    Check(!first.keyPath.empty(), "and has a path on disk to hand to the transport");
+    Check(!first.publicKey.empty(), "the public half is ready to go on the wire");
+    Check(deskhubp::ReadAppDataFile("host_cert.pem").empty(),
+        "no certificate is written: the key alone is the identity");
 
-    const deskhubp::HostIdentity again = deskhubp::LoadOrCreateHostIdentity("deskhub-test");
+    const std::string cert = deskhubp::TransportCertificatePem(first);
+    Check(cert.find("BEGIN CERTIFICATE") != std::string::npos,
+        "a certificate is made in memory whenever TLS needs one");
+    Check(deskhubp::TransportCertificatePem(first) != cert,
+        "and each one is fresh, so nothing about it is ever pinned");
+
+    const deskhubp::HostIdentity again = deskhubp::LoadOrCreateHostIdentity();
     Check(again.fingerprint == first.fingerprint,
-        "asking again returns the same key, which is what makes trust-on-first-use work");
+        "asking again returns the same key, which is what makes trust work");
     Check(deskhubp::LoadHostIdentity().fingerprint == first.fingerprint,
         "and a fresh load from disk agrees");
 
@@ -67,49 +71,46 @@ void TestIdentityIsCreatedOnceAndKept() {
               deskhub::kFingerprintPrefix.size() + deskhub::kFingerprintTextBytes,
         "the fingerprint is the fixed-width text a user can read out loud");
 
-    const auto fromPem = deskhubp::FingerprintOfCertPem(first.certPem);
-    Check(fromPem && *fromPem == first.fingerprint,
-        "the same fingerprint comes back out of the certificate alone");
-    Check(!deskhubp::FingerprintOfCertPem("not a certificate").has_value(),
-        "junk in place of a certificate has no fingerprint");
     Check(!deskhubp::FingerprintOfCertDer(std::span<const uint8_t>()).has_value(),
-        "and neither does an empty one");
+        "an empty certificate has no fingerprint");
 
-    Check(deskhubp::ForgetHostIdentity(), "the identity can be thrown away");
+    Check(ForgetHostIdentity(), "the identity can be thrown away");
     Check(!deskhubp::LoadHostIdentity().Valid(), "after which the machine has none again");
 
-    const deskhubp::HostIdentity replacement = deskhubp::LoadOrCreateHostIdentity("deskhub-test");
+    const deskhubp::HostIdentity replacement = deskhubp::LoadOrCreateHostIdentity();
     Check(replacement.Valid() && replacement.fingerprint != first.fingerprint,
-        "a new one is genuinely new - this is the change every client must warn about");
+        "a new one is genuinely new - to other machines this is a different device");
 }
 
-const char* const kEd25519Cert =
-    "-----BEGIN CERTIFICATE-----\n"
-    "MIHhMIGUoAMCAQICCCBRfTZ1RuD+MAUGAytlcDAXMRUwEwYDVQQDDAxkZXNraHVi\n"
-    "LXRlc3QwHhcNMjYwODE0MDc0NzAwWhcNMzYwODExMDc0NzAwWjAXMRUwEwYDVQQD\n"
-    "DAxkZXNraHViLXRlc3QwKjAFBgMrZXADIQBhTQ8gHVWnfLhVYNVYUFHCUlOZDMLE\n"
-    "vmFAtNSKF3aJHzAFBgMrZXADQQBnBBBSFJ4a3wYEGVYKTIyBrZE4hRIWuNBhSD3P\n"
-    "1lRxNSVAoWFAaTuUzL0Uy1QG8v04BqXvXPBLPFXfmKuGE7wJ\n"
-    "-----END CERTIFICATE-----\n";
-
-void TestUnusableStoredKeyIsReplaced() {
-    std::printf("[identity] a stored key this build cannot sign with is thrown away...\n");
+void TestUnusableStoredIdentityDoesNotRotate() {
+    std::printf("[identity] an unusable stored key never rotates silently...\n");
     if (!deskhubp::QuicAvailable()) return;
     const SavedIdentity guard;
 
-    deskhubp::WriteAppDataFile(deskhubp::kHostCertFileName, kEd25519Cert);
     deskhubp::WriteAppDataFile(deskhubp::kHostKeyFileName, "-----BEGIN PRIVATE KEY-----\n");
-    Check(deskhubp::FingerprintOfCertPem(kEd25519Cert).has_value(),
-        "the old certificate still parses, so this is not a parse failure");
-    Check(!deskhubp::LoadHostIdentity().Valid(),
-        "but it is refused rather than presented to a peer that cannot use it");
+    Check(!deskhubp::LoadHostIdentity().Valid(), "a damaged key is refused");
+    Check(!deskhubp::LoadOrCreateHostIdentity().Valid(),
+        "asking for an identity refuses to replace the damaged key");
+    Check(deskhubp::ReadAppDataFile(deskhubp::kHostKeyFileName) == "-----BEGIN PRIVATE KEY-----\n",
+        "the existing file is left for explicit recovery");
 
-    const deskhubp::HostIdentity fresh = deskhubp::LoadOrCreateHostIdentity("deskhub-test");
-    Check(fresh.Valid(), "asking for an identity replaces it with one that works");
-    Check(fresh.certPem.find("BEGIN CERTIFICATE") != std::string::npos,
-        "and writes the replacement to disk");
-    Check(deskhubp::LoadHostIdentity().fingerprint == fresh.fingerprint,
-        "which is what the next launch reads back");
+    std::ifstream fixture(TestFixturesDir() / "openssh" / "ed25519_pkcs8.pem", std::ios::binary);
+    std::string ed25519Key((std::istreambuf_iterator<char>(fixture)), std::istreambuf_iterator<char>());
+    Check(!ed25519Key.empty(), "the Ed25519 fixture key is readable");
+    deskhubp::WriteAppDataFile(deskhubp::kHostKeyFileName, ed25519Key);
+    Check(!deskhubp::LoadHostIdentity().Valid(),
+        "a key TLS cannot use is refused rather than presented to a peer");
+    Check(!deskhubp::LoadOrCreateHostIdentity().Valid(), "and is not rotated either");
+
+#ifndef _WIN32
+    ForgetHostIdentity();
+    const auto keyPath = deskhubp::AppDataFilePath(deskhubp::kHostKeyFileName);
+    std::error_code error;
+    std::filesystem::create_symlink(keyPath.string() + ".missing", keyPath, error);
+    Check(!error, "the test can place a dangling key symlink on disk");
+    Check(!deskhubp::LoadOrCreateHostIdentity().Valid(),
+        "a dangling private key symlink is treated as an existing identity");
+#endif
 }
 
 void TestTrustStoreOnDisk() {
@@ -120,22 +121,63 @@ void TestTrustStoreOnDisk() {
     deskhub::Fingerprint fp;
     for (size_t i = 0; i < deskhub::kFingerprintBytes; ++i) fp.bytes[i] = uint8_t(i + 1);
 
-    Check(deskhubp::CheckTrustedHost("10.1.2.3:47777", fp) == deskhub::TrustVerdict::Unknown,
+    Check(deskhubp::CheckTrustedHost(fp) == deskhub::TrustVerdict::Unknown,
         "a machine we have never met is unknown");
-    Check(deskhubp::RememberTrustedHost("10.1.2.3:47777", "Desk", fp, 1000),
+    Check(deskhubp::RememberTrustedHost(fp, "Desk", "10.1.2.3:47777", 1000),
         "trusting it writes the file");
-    Check(deskhubp::CheckTrustedHost("10.1.2.3:47777", fp) == deskhub::TrustVerdict::Trusted,
+    Check(deskhubp::CheckTrustedHost(fp) == deskhub::TrustVerdict::Trusted,
         "and a later launch reads it back");
+    Check(deskhubp::TouchTrustedHost(fp, "10.1.2.9:47777", 2000) &&
+              deskhubp::LoadTrustStore().Find(fp)->endpoint == "10.1.2.9:47777",
+        "a host that answers from a new address is remembered there");
+    const std::string valid = deskhubp::ReadAppDataFile(deskhubp::kTrustStoreFileName);
+    Check(deskhubp::WriteAppDataFile(deskhubp::kTrustStoreFileName,
+              valid + "damaged row\n"),
+        "the isolated trust file can be corrupted for a regression check");
+    Check(!deskhubp::TryLoadTrustStore(),
+        "a damaged trust file is reported as invalid rather than an empty list");
+    Check(deskhubp::CheckTrustedHost(fp) == deskhub::TrustVerdict::Unknown,
+        "a damaged trust file does not trust even a valid stored pin");
+    deskhub::Fingerprint fresh = fp;
+    fresh.bytes[1] ^= 0xFF;
+    Check(deskhubp::RememberTrustedHost(fresh, "Laptop", "10.9.9.9:47777", 2000),
+        "trusting a machine replaces a damaged trust file with a fresh one");
+    const auto restarted = deskhubp::TryLoadTrustStore();
+    Check(restarted && restarted->Size() == 1 &&
+              deskhubp::CheckTrustedHost(fresh) == deskhub::TrustVerdict::Trusted &&
+              deskhubp::CheckTrustedHost(fp) == deskhub::TrustVerdict::Unknown,
+        "the fresh file holds only the new pin, none of the damaged contents");
+    Check(deskhubp::WriteAppDataFile(deskhubp::kTrustStoreFileName, valid + "damaged row\n"),
+        "the trust file is damaged again");
+    Check(deskhubp::ClearTrustedHosts(), "revoke-all replaces a damaged trust file");
+    const auto emptied = deskhubp::TryLoadTrustStore();
+    Check(emptied && emptied->Size() == 0, "with a readable empty one");
+    Check(deskhubp::WriteAppDataFile(deskhubp::kTrustStoreFileName, valid + "damaged row\n"),
+        "the trust file is damaged once more");
+    Check(!deskhubp::ForgetTrustedHost(fp),
+        "forgetting a pin the fresh file does not hold reports no change");
+    const auto afterForget = deskhubp::TryLoadTrustStore();
+    Check(afterForget && afterForget->Size() == 0,
+        "but the damaged trust file is still replaced by an empty one");
+    Check(deskhubp::WriteAppDataFile(deskhubp::kTrustStoreFileName, valid),
+        "the valid trust file is restored");
 
     deskhub::Fingerprint other = fp;
     other.bytes[0] ^= 0xFF;
-    Check(deskhubp::CheckTrustedHost("10.1.2.3:47777", other) == deskhub::TrustVerdict::Changed,
-        "a different key at the same address is reported as changed");
+    Check(deskhubp::CheckTrustedHost(other) == deskhub::TrustVerdict::Unknown,
+        "a different key is another machine, whichever address it answers from");
 
-    Check(deskhubp::ForgetTrustedHost("10.1.2.3:47777"), "the machine can be forgotten");
-    Check(!deskhubp::ForgetTrustedHost("10.1.2.3:47777"), "and forgetting it twice does nothing");
-    Check(deskhubp::CheckTrustedHost("10.1.2.3:47777", fp) == deskhub::TrustVerdict::Unknown,
+    Check(deskhubp::ForgetTrustedHost(fp), "the machine can be forgotten");
+    Check(!deskhubp::ForgetTrustedHost(fp), "and forgetting it twice does nothing");
+    Check(deskhubp::CheckTrustedHost(fp) == deskhub::TrustVerdict::Unknown,
         "after which it is a stranger again");
+
+    Check(deskhubp::RememberTrustedHost(fp, "Desk", "10.1.2.3:47777", 3000),
+        "the valid trust file can be populated again");
+    Check(deskhubp::ClearTrustedHosts(), "revoke-all persists an empty trust list");
+    const auto cleared = deskhubp::TryLoadTrustStore();
+    Check(cleared && cleared->Size() == 0,
+        "revoke-all leaves a readable empty trust file");
 
     deskhubp::RemoveAppDataFile(deskhubp::kTrustStoreFileName);
 }
@@ -144,6 +186,6 @@ void TestTrustStoreOnDisk() {
 
 void RunHostIdentityTests() {
     TestIdentityIsCreatedOnceAndKept();
-    TestUnusableStoredKeyIsReplaced();
+    TestUnusableStoredIdentityDoesNotRotate();
     TestTrustStoreOnDisk();
 }

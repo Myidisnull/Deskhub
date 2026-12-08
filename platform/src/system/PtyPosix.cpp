@@ -19,10 +19,14 @@
 #endif
 
 #include "deskhubp/diag/Log.h"
+#include "deskhubp/system/Clock.h"
 
 namespace deskhubp {
 
 namespace {
+
+constexpr uint64_t kHangupGraceUs = 200'000;
+constexpr uint64_t kReapPollUs = 1'000;
 
 winsize ToWinSize(deskhub::TermSize size) {
     const deskhub::TermSize clamped = deskhub::ClampTermSize(size);
@@ -60,15 +64,50 @@ struct Pty::Impl {
         child = -1;
     }
 
-    void Shutdown() {
-        if (child > 0) {
-            kill(child, SIGHUP);
+    bool ReapWithin(uint64_t graceUs) {
+        const uint64_t deadline = NowUs() + graceUs;
+        for (;;) {
             Reap(false);
+            if (child <= 0) return true;
+            if (NowUs() >= deadline) return false;
+            SleepUs(kReapPollUs);
         }
-        if (master >= 0) {
-            close(master);
-            master = -1;
-        }
+    }
+
+    void CloseMaster() {
+        if (master < 0) return;
+        close(master);
+        master = -1;
+    }
+
+    void HangUp() {
+        if (child <= 0) return;
+        exited = false;
+        kill(child, SIGHUP);
+    }
+
+    void ReapOrKill() {
+        if (child <= 0) return;
+        if (ReapWithin(kHangupGraceUs)) return;
+        LOGW(
+            "pty: the shell ignored the hangup for %llu ms and was killed, because a child "
+            "left running keeps whatever it inherited, the session port included",
+            static_cast<unsigned long long>(kHangupGraceUs / 1000));
+        kill(child, SIGKILL);
+        Reap(true);
+    }
+
+    void Shutdown() {
+        HangUp();
+        CloseMaster();
+        ReapOrKill();
+    }
+
+    void KillNow() noexcept {
+        CloseMaster();
+        if (child <= 0) return;
+        kill(child, SIGKILL);
+        Reap(true);
     }
 };
 
@@ -76,7 +115,11 @@ Pty::Pty() : impl_(std::make_unique<Impl>()) {
 }
 
 Pty::~Pty() {
-    impl_->Shutdown();
+    try {
+        impl_->Shutdown();
+    } catch (...) {
+        impl_->KillNow();
+    }
 }
 
 std::string DefaultShell() {
@@ -154,10 +197,6 @@ bool Pty::Resize(deskhub::TermSize size) {
     if (impl_->master < 0) return false;
     winsize ws = ToWinSize(size);
     return ioctl(impl_->master, TIOCSWINSZ, &ws) == 0;
-}
-
-bool Pty::Exited() const {
-    return impl_->exited;
 }
 
 int Pty::ExitCode() const {

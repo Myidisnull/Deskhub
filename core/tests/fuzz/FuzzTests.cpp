@@ -4,11 +4,10 @@
 #include "deskhub/media/AnnexB.h"
 #include "deskhub/media/BitWriter.h"
 #include "deskhub/media/H264Sps.h"
-#include "deskhub/session/host/Beacon.h"
+#include "deskhub/session/host/SourceListResponder.h"
 #include "deskhub/session/client/ScreenClientSession.h"
 #include "deskhub/session/host/ScreenHostSession.h"
 #include "deskhub/ui/RecentDevices.h"
-#include "deskhub/ui/SecretText.h"
 #include "deskhub/ui/UiSettings.h"
 
 #include <algorithm>
@@ -34,11 +33,9 @@ bool ExerciseWireParsers(std::span<const uint8_t> d) {
     const auto pl = PayloadOf(d);
 
     if (const auto hello = ParseHello(pl))
-        ok = ok && (hello->passcode.empty() || IsValidPasscode(hello->passcode));
+        ok = ok && hello->clientName.size() <= kMaxClientNameBytes;
     if (const auto ack = ParseHelloAck(pl))
-        ok = ok && uint8_t(ack->reason) <= uint8_t(RejectReason::WrongPasscode);
-    const std::string code = ParseListSourcesPasscode(pl);
-    ok = ok && (code.empty() || IsValidPasscode(code));
+        ok = ok && uint8_t(ack->reason) <= uint8_t(RejectReason::Busy);
 
     SourceInfo sources[kMaxSources];
     const size_t nSources = ParseSourceList(pl, sources);
@@ -72,15 +69,16 @@ bool ExerciseWireParsers(std::span<const uint8_t> d) {
         ok = ok && !authStart->publicKey.empty() &&
              authStart->publicKey.size() <= kMaxAuthBlobBytes;
         ok = ok && authStart->clientName.size() <= kMaxClientNameBytes;
+        ok = ok && (authStart->pairingToken.empty() ||
+                       authStart->pairingToken.size() == kPairingTokenBytes);
     }
     if (const auto authChallenge = ParseAuthChallenge(pl)) {
-        ok = ok && uint8_t(authChallenge->mode) <= uint8_t(AuthMode::Approval);
-        ok = ok && authChallenge->spake.size() <= kMaxAuthBlobBytes;
+        ok = ok && uint8_t(authChallenge->mode) <= uint8_t(AuthMode::AwaitingApproval);
     }
     if (const auto authResponse = ParseAuthResponse(pl))
         ok = ok && authResponse->proof.size() <= kMaxAuthBlobBytes;
     if (const auto authResult = ParseAuthResult(pl))
-        ok = ok && uint8_t(authResult->code) <= uint8_t(AuthResultCode::Locked);
+        ok = ok && IsWireAuthResultCode(uint8_t(authResult->code));
 
     if (h) {
         if (const auto v = ParseVideoPacket(*h, pl)) {
@@ -120,15 +118,13 @@ Datagram BuildRandomValidDatagram() {
     size_t n = 0;
     switch (Rnd() % 22) {
         case 0: {
-            Hello m{Rnd(), uint16_t(Rnd()), uint16_t(Rnd()), uint16_t(Rnd()),
-                uint8_t(Rnd()), uint16_t(Rnd()), uint8_t(Rnd()), PasscodeFromRandom(Rnd())};
+            Hello m{Rnd(), uint16_t(Rnd()), uint16_t(Rnd()), uint16_t(Rnd()), uint8_t(Rnd())};
             n = BuildHello(buf, m);
             break;
         }
         case 1: {
-            HelloAck m{Rnd(), (Rnd() % 2) ? Codec::H264 : Codec::Rejected, uint16_t(Rnd()),
-                uint16_t(Rnd()), uint8_t(Rnd()), Rnd(),
-                (uint64_t(Rnd()) << 32) | Rnd(), RejectReason(Rnd() % 4)};
+            HelloAck m{Rnd(), uint16_t(Rnd()), uint16_t(Rnd()), uint8_t(Rnd()), Rnd(),
+                Rnd() % 2 != 0, RejectReason(Rnd() % 2)};
             n = BuildHelloAck(buf, m);
             break;
         }
@@ -139,7 +135,7 @@ Datagram BuildRandomValidDatagram() {
             n = BuildBye(buf, Rnd());
             break;
         case 4:
-            n = BuildListSources(buf, PasscodeFromRandom(Rnd()));
+            n = BuildListSources(buf);
             break;
         case 5: {
             const auto sources = RandomSources();
@@ -154,7 +150,7 @@ Datagram BuildRandomValidDatagram() {
             break;
         case 8:
             n = BuildFeedback(buf, Rnd(),
-                Feedback{uint16_t(Rnd()), uint8_t(Rnd()), uint16_t(Rnd()), Rnd()});
+                Feedback{uint8_t(Rnd()), uint16_t(Rnd()), Rnd()});
             break;
         case 9:
             n = BuildRequestKeyframe(buf, Rnd());
@@ -204,30 +200,28 @@ Datagram BuildRandomValidDatagram() {
             if (m.publicKey.empty()) m.publicKey.push_back(uint8_t(Rnd()));
             m.clientName.assign(Rnd() % 40, ' ');
             for (auto& c : m.clientName) c = char('a' + Rnd() % 26);
-            m.hasPasscode = Rnd() % 2 != 0;
+            if (Rnd() % 2 == 0) m.pairingToken = RandomJunk(kPairingTokenBytes);
+            if (!m.pairingToken.empty()) m.pairingToken.resize(kPairingTokenBytes, 0x11);
             n = BuildAuthStart(buf, m);
             break;
         }
         case 17: {
             AuthChallenge m;
-            m.mode = AuthMode(Rnd() % (uint8_t(AuthMode::Approval) + 1));
-            for (auto& b : m.nonce) b = uint8_t(Rnd());
-            for (auto& b : m.salt) b = uint8_t(Rnd());
-            m.spake = RandomJunk(kMaxAuthBlobBytes);
+            m.mode = AuthMode(Rnd() % (uint8_t(AuthMode::AwaitingApproval) + 1));
             n = BuildAuthChallenge(buf, m);
             break;
         }
         case 18: {
             AuthResponse m;
             m.proof = RandomJunk(kMaxAuthBlobBytes);
-            for (auto& b : m.confirm) b = uint8_t(Rnd());
+            if (m.proof.empty()) m.proof.push_back(uint8_t(Rnd()));
             n = BuildAuthResponse(buf, m);
             break;
         }
         case 19: {
             AuthResult m;
-            m.code = AuthResultCode(Rnd() % (uint8_t(AuthResultCode::Locked) + 1));
-            for (auto& b : m.confirm) b = uint8_t(Rnd());
+            m.code = AuthResultCode(Rnd() % (uint8_t(AuthResultCode::AwaitingApproval) + 1));
+            if (!IsWireAuthResultCode(uint8_t(m.code))) m.code = AuthResultCode::AwaitingApproval;
             n = BuildAuthResult(buf, m);
             break;
         }
@@ -316,37 +310,32 @@ void TestWireRandomRoundTrips() {
 
     bool ok = true;
     for (int i = 0; i < 300; ++i) {
-        const Hello m{Rnd(), uint16_t(Rnd()), uint16_t(Rnd()), uint16_t(Rnd()),
-            uint8_t(Rnd()), uint16_t(Rnd()), uint8_t(Rnd()), PasscodeFromRandom(Rnd())};
+        const Hello m{Rnd(), uint16_t(Rnd()), uint16_t(Rnd()), uint16_t(Rnd()), uint8_t(Rnd())};
         const size_t n = BuildHello(buf, m);
         const auto p = ParseHello(PayloadOf(std::span<const uint8_t>(buf, n)));
-        ok = ok && p && p->clientId == m.clientId && p->codecMask == m.codecMask &&
-             p->maxWidth == m.maxWidth && p->maxHeight == m.maxHeight &&
-             p->desiredFps == m.desiredFps && p->features == m.features &&
-             p->sourceId == m.sourceId && p->passcode == m.passcode;
+        ok = ok && p && p->clientId == m.clientId && p->maxWidth == m.maxWidth &&
+             p->maxHeight == m.maxHeight && p->features == m.features && p->sourceId == m.sourceId;
     }
     Check(ok, "HELLO random round-trip");
 
     ok = true;
     for (int i = 0; i < 300; ++i) {
-        const HelloAck m{Rnd(), (Rnd() % 2) ? Codec::H264 : Codec::Rejected, uint16_t(Rnd()),
-            uint16_t(Rnd()), uint8_t(Rnd()), Rnd(), (uint64_t(Rnd()) << 32) | Rnd(),
-            RejectReason(Rnd() % 4)};
+        const HelloAck m{Rnd(), uint16_t(Rnd()), uint16_t(Rnd()), uint8_t(Rnd()), Rnd(),
+            Rnd() % 2 != 0, RejectReason(Rnd() % 2)};
         const size_t n = BuildHelloAck(buf, m);
         const auto p = ParseHelloAck(PayloadOf(std::span<const uint8_t>(buf, n)));
-        ok = ok && p && p->sessionId == m.sessionId && p->codec == m.codec &&
+        ok = ok && p && p->sessionId == m.sessionId && p->rejected == m.rejected &&
              p->width == m.width && p->height == m.height && p->fps == m.fps &&
-             p->bitrateBps == m.bitrateBps && p->timebaseUs == m.timebaseUs &&
-             p->reason == m.reason;
+             p->bitrateBps == m.bitrateBps && p->reason == m.reason;
     }
     Check(ok, "HELLO_ACK random round-trip");
 
     ok = true;
     for (int i = 0; i < 300; ++i) {
-        const Feedback m{uint16_t(Rnd()), uint8_t(Rnd()), uint16_t(Rnd()), Rnd()};
+        const Feedback m{uint8_t(Rnd()), uint16_t(Rnd()), Rnd()};
         const size_t n = BuildFeedback(buf, Rnd(), m);
         const auto p = ParseFeedback(PayloadOf(std::span<const uint8_t>(buf, n)));
-        ok = ok && p && p->lostFrames == m.lostFrames && p->lossPct == m.lossPct &&
+        ok = ok && p && p->lossPct == m.lossPct &&
              p->rttMs == m.rttMs && p->recvBitrateKbps == m.recvBitrateKbps;
     }
     Check(ok, "FEEDBACK random round-trip");
@@ -707,8 +696,7 @@ std::string MakeSettingsSoup() {
 bool SettingsWithinBounds(const ui::UiSettings& s) {
     return s.fps >= 1 && s.fps <= ui::kMaxSettingsFps && s.bitrateMbps >= 1 &&
            s.bitrateMbps <= ui::kMaxSettingsBitrateMbps && s.maxDim <= ui::kMaxSettingsDim &&
-           s.port >= 1 && s.port <= ui::kMaxSettingsPort &&
-           (s.passcode.empty() || IsValidPasscode(s.passcode));
+           s.port >= 1 && s.port <= ui::kMaxSettingsPort;
 }
 
 void TestUiSettingsFuzz() {
@@ -737,8 +725,7 @@ std::string MakeDevicesSoup() {
                 s += " host";
                 s += std::to_string(Rnd() % 6);
                 s += ' ';
-                s += (Rnd() % 2) ? ui::EncodeSecret(PasscodeFromRandom(Rnd()))
-                                 : std::string("not-a-passcode");
+                s += (Rnd() % 2) ? std::string("0417") : std::string("not-a-passcode");
                 break;
             case 2:
                 s += std::to_string(Rnd());
@@ -763,7 +750,6 @@ void TestRecentDevicesFuzz() {
         for (const auto& d : parsed) {
             ok = ok && !d.addr.empty();
             ok = ok && d.lastConnectedUnix >= 0;
-            ok = ok && (d.passcode.empty() || IsValidPasscode(d.passcode));
             ok = ok && addrs.insert(d.addr).second;
         }
         ok = ok && ui::ParseRecentDevices(ui::SerializeRecentDevices(parsed)) == parsed;
@@ -777,12 +763,12 @@ bool ValidOutbound(std::span<const uint8_t> d) {
 
 Datagram BuildKnownHello(uint32_t clientId) {
     uint8_t buf[kMaxDatagram];
-    const Hello m{clientId, 1, 1920, 1080, 30, 0, 0, kTestPasscode};
+    const Hello m{clientId, 1920, 1080, 0, 0};
     return Taken(buf, BuildHello(buf, m));
 }
 
 void TestSessionChaosFuzz() {
-    std::printf("[fuzz] 6 rounds of datagram chaos through host + client + beacon...\n");
+    std::printf("[fuzz] 6 rounds of datagram chaos through host + client + source list...\n");
     for (int round = 0; round < 6; ++round) {
         bool outboundOk = true;
         const auto witness = [&](std::span<const uint8_t> d) {
@@ -794,18 +780,16 @@ void TestSessionChaosFuzz() {
         hostCb.sendTo = [&](uint64_t, std::span<const uint8_t> d) { witness(d); };
         hostCb.randomBytes = TestRandomBytes;
         ScreenHostSession host(std::move(hostCb), StreamParams{1280, 720, 30, 8'000'000});
-        host.SetPasscode(kTestPasscode);
 
         ScreenClientSessionCallbacks clientCb;
         clientCb.send = witness;
         ScreenClientSession client(std::move(clientCb));
-        client.Start(Hello{1, 1, 1920, 1080, 30, 0, 0, kTestPasscode}, 1);
+        client.Start(Hello{1, 1920, 1080, 0, 0}, 1);
 
-        Beacon beacon;
+        SourceListResponder sourceList;
         const SourceInfo sources[2] = {
             {0, 1280, 720, "Display 1"}, {1, 1920, 1080, "Display 2"}};
-        beacon.SetSources(sources);
-        beacon.SetPasscode(kTestPasscode);
+        sourceList.SetSources(sources);
 
         uint8_t reply[kMaxDatagram];
         uint64_t now = 1'000'000;
@@ -821,7 +805,7 @@ void TestSessionChaosFuzz() {
             const uint64_t from = kTestViewer + (Rnd() % 7);
             host.HandlePacket(d, now, from);
             client.HandlePacket(d, now);
-            const size_t n = beacon.Reply(reply, d);
+            const size_t n = sourceList.Reply(reply, d);
             ok = ok && n <= sizeof(reply);
             ok = ok && (n == 0 || ValidOutbound(std::span<const uint8_t>(reply, n)));
             now += (Rnd() % 50 == 0) ? kSessionTimeoutUs + 1 : 20'000;
@@ -834,28 +818,6 @@ void TestSessionChaosFuzz() {
         Check(ok && outboundOk,
             "session chaos: replies well-formed, viewer table bounded, states sane");
     }
-}
-
-void TestSecretTextFuzz() {
-    std::printf("[fuzz] secrets round-trip, junk is decoded safely...\n");
-    bool ok = true;
-    for (int i = 0; i < 600; ++i) {
-        std::string plain(Rnd() % 40, '\0');
-        for (auto& c : plain) c = char(uint8_t(Rnd()));
-        const std::string encoded = ui::EncodeSecret(plain);
-        ok = ok && ui::DecodeSecret(encoded) == plain;
-        if (!plain.empty()) ok = ok && encoded.front() == ui::kSecretPrefix;
-    }
-    Check(ok, "EncodeSecret/DecodeSecret round-trips random byte strings");
-
-    ok = true;
-    for (int i = 0; i < 600; ++i) {
-        std::string junk(Rnd() % 40, '\0');
-        for (auto& c : junk) c = char(uint8_t(Rnd()));
-        const std::string decoded = ui::DecodeSecret(junk);
-        if (junk.empty() || junk.front() != ui::kSecretPrefix) ok = ok && decoded == junk;
-    }
-    Check(ok, "DecodeSecret leaves unprefixed text alone and never crashes on junk");
 }
 
 }
@@ -872,5 +834,4 @@ void RunFuzzTests() {
     TestSessionChaosFuzz();
     TestUiSettingsFuzz();
     TestRecentDevicesFuzz();
-    TestSecretTextFuzz();
 }

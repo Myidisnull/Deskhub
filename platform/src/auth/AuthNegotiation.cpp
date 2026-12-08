@@ -3,29 +3,36 @@
 #include <utility>
 
 #include "deskhubp/diag/Log.h"
-#include "deskhubp/system/PairedDevicesFile.h"
+#include "deskhubp/system/AccessRequestsFile.h"
+#include "deskhubp/system/AuthorizedKeysFile.h"
+#include "deskhubp/system/PairingTokenFile.h"
 
 namespace deskhubp {
 
 namespace {
 
-constexpr std::string_view kClientLabel = "client";
-constexpr std::string_view kHostLabel = "host";
+std::string LabelledPublicKeyText(std::span<const uint8_t> publicKeySpki, std::string_view name) {
+    auto parsed = deskhub::ParsePublicKeyText(PublicKeyTextFromSpki(publicKeySpki));
+    if (!parsed) return {};
+    parsed->label = std::string(name);
+    std::string text = deskhub::FormatPublicKeyText(*parsed);
+    if (text.empty()) {
+        parsed->label.clear();
+        text = deskhub::FormatPublicKeyText(*parsed);
+    }
+    return text;
+}
 
 }
 
 struct HostAuth::Impl {
     HostAuthConfig config{};
     HostAuthState state = HostAuthState::Idle;
-    deskhub::AuthMode mode = deskhub::AuthMode::Denied;
+    bool tokenRejected = false;
     deskhub::Fingerprint peer{};
     std::string peerName{};
     std::vector<uint8_t> peerPublicKey{};
-    AuthNonce nonce{};
-    AuthSalt salt{};
-    Spake2Session spake{};
-    PasscodeVerifier sharedKey{};
-    bool haveSharedKey = false;
+    std::vector<uint8_t> pairingToken{};
 
     deskhub::AuthResult Settle(deskhub::AuthResultCode code) {
         state = HostAuthState::Settled;
@@ -34,8 +41,32 @@ struct HostAuth::Impl {
         return result;
     }
 
-    void Pair(int64_t nowUnix) {
-        RememberPairedDevice(peer, peerName, nowUnix);
+    ClientKeyAuthorization AdmitWithToken() {
+        if (!RedeemPairingToken(pairingToken)) {
+            tokenRejected = true;
+            return ClientKeyAuthorization::Denied;
+        }
+        const std::string keyText = LabelledPublicKeyText(peerPublicKey, peerName);
+        if (keyText.empty() || !RememberAuthorizedKey(keyText)) {
+            LOGE("[Auth] %s redeemed a pairing token but its key could not be saved",
+                config.peerAddress.c_str());
+            return CheckClientKeyAuthorization(peerPublicKey);
+        }
+        LOGI("[Auth] %s was allowed in by a pairing token", config.peerAddress.c_str());
+        return CheckClientKeyAuthorization(peerPublicKey);
+    }
+
+    deskhub::AuthResult SettleProvenKey() {
+        ClientKeyAuthorization authorization = CheckClientKeyAuthorization(peerPublicKey);
+        if (authorization == ClientKeyAuthorization::Denied && !pairingToken.empty())
+            authorization = AdmitWithToken();
+        if (authorization == ClientKeyAuthorization::Authorized)
+            return Settle(deskhub::AuthResultCode::Accepted);
+        if (authorization == ClientKeyAuthorization::ConfigError)
+            return Settle(deskhub::AuthResultCode::ConfigError);
+        if (RememberAccessRequest(peerPublicKey, peerName, config.peerAddress))
+            return Settle(deskhub::AuthResultCode::AwaitingApproval);
+        return Settle(deskhub::AuthResultCode::NotPaired);
     }
 };
 
@@ -49,92 +80,51 @@ void HostAuth::Configure(HostAuthConfig config) {
 }
 
 std::optional<deskhub::AuthChallenge> HostAuth::Begin(const deskhub::AuthStart& start) {
+    if (impl_->state != HostAuthState::Idle) return std::nullopt;
+    if (PublicKeyTextFromSpki(start.publicKey).empty()) return std::nullopt;
     const std::optional<deskhub::Fingerprint> peer = FingerprintOfPublicKey(start.publicKey);
     if (!peer) return std::nullopt;
 
     impl_->peer = *peer;
     impl_->peerName = start.clientName;
     impl_->peerPublicKey = start.publicKey;
-    impl_->nonce = NewAuthNonce();
-    impl_->haveSharedKey = false;
+    impl_->pairingToken = start.pairingToken;
 
     deskhub::AuthChallenge challenge;
-    challenge.nonce = impl_->nonce;
-
-    const bool paired = CheckPairedDevice(*peer) == deskhub::PairVerdict::Paired;
-    const bool checkCode = impl_->config.hasPasscode && start.hasPasscode;
-    if (paired && !checkCode) {
-        impl_->mode = deskhub::AuthMode::Signature;
-    } else if (!paired && !impl_->config.allowNewPairings) {
-        impl_->mode = deskhub::AuthMode::Denied;
-    } else if (checkCode) {
-        impl_->mode = deskhub::AuthMode::Passcode;
-        impl_->salt = LoadOrCreateAuthSalt();
-        challenge.salt = impl_->salt;
-        if (!impl_->spake.Start(true, impl_->config.verifier, challenge.spake))
-            impl_->mode = deskhub::AuthMode::Denied;
-    } else {
-        impl_->mode = deskhub::AuthMode::Approval;
-    }
-
-    challenge.mode = impl_->mode;
-    impl_->state = impl_->mode == deskhub::AuthMode::Approval ? HostAuthState::AwaitingApproval
-                                                              : HostAuthState::AwaitingResponse;
-    if (impl_->mode == deskhub::AuthMode::Denied) impl_->state = HostAuthState::Settled;
+    challenge.mode = CheckClientKeyAuthorization(start.publicKey) == ClientKeyAuthorization::ConfigError
+                         ? deskhub::AuthMode::ConfigError
+                         : deskhub::AuthMode::Signature;
+    impl_->state = challenge.mode == deskhub::AuthMode::Signature ? HostAuthState::AwaitingResponse
+                                                                  : HostAuthState::Settled;
     return challenge;
 }
 
-deskhub::AuthResult HostAuth::Respond(const deskhub::AuthResponse& response, int64_t nowUnix) {
+deskhub::AuthResult HostAuth::Respond(const deskhub::AuthResponse& response) {
     if (impl_->state != HostAuthState::AwaitingResponse)
         return impl_->Settle(deskhub::AuthResultCode::NotPaired);
 
-    if (impl_->mode == deskhub::AuthMode::Signature) {
-        const std::vector<uint8_t> transcript =
-            AuthTranscript(kClientLabel, impl_->nonce, impl_->config.identity.fingerprint);
-        if (!VerifySignature(impl_->peerPublicKey, transcript, response.proof))
-            return impl_->Settle(deskhub::AuthResultCode::NotPaired);
-        TouchPairedDevice(impl_->peer, impl_->peerName, nowUnix);
-        return impl_->Settle(deskhub::AuthResultCode::Accepted);
-    }
-
-    if (impl_->mode != deskhub::AuthMode::Passcode)
-        return impl_->Settle(deskhub::AuthResultCode::NotPaired);
-
-    if (!impl_->spake.Finish(response.proof, impl_->sharedKey))
-        return impl_->Settle(deskhub::AuthResultCode::WrongPasscode);
-    impl_->haveSharedKey = true;
-
-    const std::vector<uint8_t> expectedOver = AuthTranscript(kClientLabel, impl_->nonce,
-        impl_->config.identity.fingerprint, impl_->peerPublicKey);
-    const AuthMac expected = ComputeAuthMac(impl_->sharedKey, expectedOver);
-    if (!MacsMatch(expected, response.confirm))
-        return impl_->Settle(deskhub::AuthResultCode::WrongPasscode);
-
-    impl_->Pair(nowUnix);
-    deskhub::AuthResult result = impl_->Settle(deskhub::AuthResultCode::Accepted);
-    result.confirm = ComputeAuthMac(impl_->sharedKey,
-        AuthTranscript(kHostLabel, impl_->nonce, impl_->config.identity.fingerprint));
-    return result;
-}
-
-deskhub::AuthResult HostAuth::Approve(bool allowed, int64_t nowUnix) {
-    if (impl_->state != HostAuthState::AwaitingApproval)
-        return impl_->Settle(deskhub::AuthResultCode::NotPaired);
-    if (!allowed) return impl_->Settle(deskhub::AuthResultCode::Refused);
-    impl_->Pair(nowUnix);
-    return impl_->Settle(deskhub::AuthResultCode::Accepted);
+    const std::vector<uint8_t> transcript = deskhub::AuthTranscript(deskhub::AuthRole::Client,
+        impl_->config.sessionId, impl_->peerPublicKey, impl_->config.identity.fingerprint);
+    if (transcript.empty()) return impl_->Settle(deskhub::AuthResultCode::NotPaired);
+    if (!VerifySignature(impl_->peerPublicKey, transcript, response.proof))
+        return impl_->Settle(deskhub::AuthResultCode::BadSignature);
+    return impl_->SettleProvenKey();
 }
 
 HostAuthState HostAuth::State() const {
     return impl_->state;
 }
 
-deskhub::AuthMode HostAuth::Mode() const {
-    return impl_->mode;
+bool HostAuth::PairingTokenRejected() const {
+    return impl_->tokenRejected;
 }
 
 const deskhub::Fingerprint& HostAuth::PeerFingerprint() const {
     return impl_->peer;
+}
+
+const std::vector<uint8_t>& HostAuth::PeerPublicKey() const {
+    return impl_->peerPublicKey;
 }
 
 const std::string& HostAuth::PeerName() const {
@@ -143,11 +133,6 @@ const std::string& HostAuth::PeerName() const {
 
 struct ClientAuth::Impl {
     ClientAuthConfig config{};
-    deskhub::AuthMode mode = deskhub::AuthMode::Denied;
-    AuthNonce nonce{};
-    Spake2Session spake{};
-    PasscodeVerifier sharedKey{};
-    bool haveSharedKey = false;
 };
 
 ClientAuth::ClientAuth() : impl_(std::make_unique<Impl>()) {
@@ -161,52 +146,23 @@ void ClientAuth::Configure(ClientAuthConfig config) {
 
 deskhub::AuthStart ClientAuth::Begin() const {
     deskhub::AuthStart start;
-    start.publicKey = IdentityPublicKey(impl_->config.identity);
+    start.publicKey = impl_->config.identity.publicKey;
     start.clientName = impl_->config.clientName;
-    start.hasPasscode = !impl_->config.passcode.empty();
+    start.pairingToken = impl_->config.pairingToken;
     return start;
 }
 
 std::optional<deskhub::AuthResponse> ClientAuth::Answer(
     const deskhub::AuthChallenge& challenge) {
-    impl_->mode = challenge.mode;
-    impl_->nonce = challenge.nonce;
-    impl_->haveSharedKey = false;
-
-    if (challenge.mode == deskhub::AuthMode::Signature) {
-        deskhub::AuthResponse response;
-        response.proof = SignWithIdentity(impl_->config.identity,
-            AuthTranscript(kClientLabel, challenge.nonce, impl_->config.hostFingerprint));
-        if (response.proof.empty()) return std::nullopt;
-        return response;
-    }
-
-    if (challenge.mode != deskhub::AuthMode::Passcode) return std::nullopt;
-    if (impl_->config.passcode.empty()) return std::nullopt;
-
-    const PasscodeVerifier verifier =
-        MakePasscodeVerifier(challenge.salt, impl_->config.passcode);
+    if (challenge.mode != deskhub::AuthMode::Signature) return std::nullopt;
     deskhub::AuthResponse response;
-    if (!impl_->spake.Start(false, verifier, response.proof)) return std::nullopt;
-    if (!impl_->spake.Finish(challenge.spake, impl_->sharedKey)) return std::nullopt;
-    impl_->haveSharedKey = true;
-
-    const std::vector<uint8_t> publicKey = IdentityPublicKey(impl_->config.identity);
-    response.confirm = ComputeAuthMac(impl_->sharedKey,
-        AuthTranscript(kClientLabel, challenge.nonce, impl_->config.hostFingerprint, publicKey));
+    const std::vector<uint8_t> transcript = deskhub::AuthTranscript(deskhub::AuthRole::Client,
+        impl_->config.sessionId, impl_->config.identity.publicKey,
+        impl_->config.hostFingerprint);
+    if (transcript.empty()) return std::nullopt;
+    response.proof = SignWithIdentity(impl_->config.identity, transcript);
+    if (response.proof.empty()) return std::nullopt;
     return response;
-}
-
-bool ClientAuth::HostProvedThePasscode(const deskhub::AuthResult& result) const {
-    if (result.code != deskhub::AuthResultCode::Accepted) return false;
-    if (impl_->mode != deskhub::AuthMode::Passcode || !impl_->haveSharedKey) return false;
-    const AuthMac expected = ComputeAuthMac(impl_->sharedKey,
-        AuthTranscript(kHostLabel, impl_->nonce, impl_->config.hostFingerprint));
-    return MacsMatch(expected, result.confirm);
-}
-
-deskhub::AuthMode ClientAuth::Mode() const {
-    return impl_->mode;
 }
 
 }

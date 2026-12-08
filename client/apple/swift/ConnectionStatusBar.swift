@@ -2,7 +2,9 @@ import SwiftUI
 
 struct ConnectionStatusBar: View {
     let model: StreamModel
-    let onDisconnect: () -> Void
+    let onToggleCursor: () -> Void
+    let onToggleSound: () -> Void
+    let onFullScreen: () -> Void
 
     var body: some View {
         HStack(spacing: 10) {
@@ -12,11 +14,19 @@ struct ConnectionStatusBar: View {
                 Text(DeskhubClient.string(DHStrLinkReattaching))
             }
             Spacer(minLength: 12)
-            Text(model.address)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            Button(DeskhubClient.string(DHStrDisconnectButton), action: onDisconnect)
+            if model.playsSound {
+                Button(
+                    DeskhubClient.soundButtonLabel(muted: model.soundMuted),
+                    action: onToggleSound
+                )
+            }
+            if model.control {
+                Button(
+                    DeskhubClient.cursorButtonLabel(hidden: model.cursorHidden),
+                    action: onToggleCursor
+                )
+            }
+            Button(DeskhubClient.string(DHStrFullScreenButton), action: onFullScreen)
         }
         .font(.callout)
         .padding(.horizontal, 12)

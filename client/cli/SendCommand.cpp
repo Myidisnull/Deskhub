@@ -9,7 +9,6 @@
 #include <vector>
 
 #include "Output.h"
-#include "Passcode.h"
 #include "Signals.h"
 
 #include "deskhub/cli/Json.h"
@@ -35,7 +34,6 @@ ExitCode CodeFor(deskhubp::FileTransferClientState state) {
     switch (state) {
         case deskhubp::FileTransferClientState::Done: return ExitCode::Ok;
         case deskhubp::FileTransferClientState::Refused: return ExitCode::Refused;
-        case deskhubp::FileTransferClientState::KeyChanged: return ExitCode::KeyChanged;
         case deskhubp::FileTransferClientState::Failed: return ExitCode::Unreachable;
         default: break;
     }
@@ -63,12 +61,6 @@ ExitCode RunSend(const Command& command) {
         return ExitCode::Usage;
     }
 
-    const Passcode passcode = ResolvePasscode(command);
-    if (!passcode.ok) {
-        PrintError(passcode.error);
-        return ExitCode::Usage;
-    }
-
     if (!deskhubp::QuicAvailable()) {
         PrintError(deskhub::ui::kShareNoQuicLibrary);
         return ExitCode::Unsupported;
@@ -87,9 +79,9 @@ ExitCode RunSend(const Command& command) {
     deskhubp::FileTransferClientConfig config;
     config.host = host;
     config.hostLabel = command.address;
-    config.passcode = passcode.value;
     config.clientName =
         command.deviceName ? *command.deviceName : deskhubp::SessionDeviceName();
+    config.acceptNewHostKey = command.acceptNewHostKey;
     config.files = std::move(paths);
 
     deskhubp::FileTransferClientCallbacks hooks;
@@ -99,13 +91,6 @@ ExitCode RunSend(const Command& command) {
                 progress.fileCount, progress.batchBytes, progress.batchSize));
         };
     }
-    hooks.onKeyChanged = [](std::string_view fingerprint) {
-        PrintError(deskhub::ui::kTrustChangedTitle);
-        PrintError(deskhub::ui::kTrustChangedBody);
-        PrintError(std::string(deskhub::ui::kTrustFingerprintLabel) + " " +
-                   std::string(fingerprint));
-    };
-
     WatchForInterrupt();
 
     deskhubp::FileTransferClient client;
@@ -125,7 +110,7 @@ ExitCode RunSend(const Command& command) {
     if (command.json) {
         PrintResultJson(client, command.send.files.size());
     } else if (!command.quiet) {
-        PrintError(message);
+        PrintConnectFailure(message);
     }
     if (Interrupted() && last != deskhubp::FileTransferClientState::Done)
         return ExitCode::Interrupted;

@@ -2,7 +2,7 @@
 #include "deskhubp/host/HostEngine.h"
 
 #include <cstdint>
-#include <mutex>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -12,8 +12,6 @@
 using ShareSource = deskhub::media::ShareSource;
 using ShareOptions = deskhub::media::ShareOptions;
 using ShareSourceStatus = deskhub::media::ShareSourceStatus;
-
-using PairingRequest = deskhubp::PairingRequest;
 
 class SharingHost {
 public:
@@ -25,6 +23,7 @@ public:
 
     void Stop() {
         engine_.Stop();
+        hold_.reset();
     }
 
     void OfferAudio(std::span<const int16_t> pcm) {
@@ -67,28 +66,8 @@ public:
         return engine_.TakeRemoteClipboard();
     }
 
-    void PushPairingRequest(PairingRequest request) {
-        const std::lock_guard<std::mutex> lock(pairingMutex_);
-        if (pairingRequests_.size() >= kMaxQueuedPairingRequests)
-            pairingRequests_.erase(pairingRequests_.begin());
-        pairingRequests_.push_back(std::move(request));
-    }
-
-    std::vector<PairingRequest> TakePairingRequests(size_t maxCount = SIZE_MAX) {
-        const std::lock_guard<std::mutex> lock(pairingMutex_);
-        std::vector<PairingRequest> out;
-        if (maxCount >= pairingRequests_.size()) {
-            out.swap(pairingRequests_);
-            return out;
-        }
-        const auto split = pairingRequests_.begin() + ptrdiff_t(maxCount);
-        out.assign(pairingRequests_.begin(), split);
-        pairingRequests_.erase(pairingRequests_.begin(), split);
-        return out;
-    }
-
-    void AnswerPairing(uint64_t addrPacked, bool allowed) {
-        engine_.AnswerPairingRequest(addrPacked, allowed);
+    void SetClipboardSync(bool on) {
+        engine_.SetClipboardSync(on);
     }
 
     deskhubp::SessionTransport& Socket() {
@@ -106,19 +85,16 @@ public:
 protected:
     bool StartEngine(const std::vector<ShareSource>& sources, const ShareOptions& opt,
         deskhubp::HostEnginePolicy policy) {
-        if (!policy.onApprovalNeeded)
-            policy.onApprovalNeeded = [this](uint64_t addrPacked, std::string shortKey,
-                                          std::string name) {
-                PushPairingRequest(
-                    PairingRequest{addrPacked, std::move(shortKey), std::move(name)});
-            };
-        return engine_.Start(sources, opt, std::move(policy));
+        const bool started = engine_.Start(sources, opt, std::move(policy));
+        if (!started) hold_.reset();
+        return started;
+    }
+
+    void HoldWhileSharing(std::shared_ptr<void> hold) {
+        hold_ = std::move(hold);
     }
 
 private:
-    static constexpr size_t kMaxQueuedPairingRequests = 32;
-
     deskhubp::HostEngine engine_;
-    std::mutex pairingMutex_;
-    std::vector<PairingRequest> pairingRequests_;
+    std::shared_ptr<void> hold_;
 };

@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -67,15 +68,13 @@ class TerminalActivity : ComponentActivity() {
         }
 
         val addr = intent.getStringExtra("addr").orEmpty()
-        val passcode = intent.getStringExtra("passcode").orEmpty()
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                PairingPrompt()
                 var attempt by remember { mutableIntStateOf(0) }
                 val opened =
                     remember(attempt) {
-                        NativeTerminal.open(addr, passcode, DEFAULT_COLS, DEFAULT_ROWS)
+                        NativeTerminal.open(addr, DEFAULT_COLS, DEFAULT_ROWS)
                     }
                 TerminalScreen(
                     address = addr,
@@ -158,6 +157,10 @@ private fun TerminalScreen(
     var keyView by remember { mutableStateOf<TermInputView?>(null) }
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
     var scrollOffset by remember { mutableIntStateOf(0) }
+    var shells by remember { mutableStateOf<List<NativeTerminal.Shell>>(emptyList()) }
+    var showPicker by remember { mutableStateOf(false) }
+    var pickerSettled by remember { mutableStateOf(false) }
+    var closing by remember { mutableStateOf<NativeTerminal.Shell?>(null) }
 
     val paint =
         remember {
@@ -203,6 +206,18 @@ private fun TerminalScreen(
         while (true) {
             termState = NativeTerminal.state()
             message = NativeTerminal.message()
+            if (showPicker || !pickerSettled) {
+                val offered = NativeTerminal.shells()
+                if (offered != shells) shells = offered
+                if (!pickerSettled && NativeTerminal.shellsKnown()) {
+                    pickerSettled = true
+                    if (offered.isEmpty()) {
+                        NativeTerminal.openFresh()
+                    } else {
+                        showPicker = true
+                    }
+                }
+            }
             var fresh = NativeTerminal.grid(scrollOffset)
             if (fresh != null) {
                 val arrived = fresh.scrollbackRows - scrollbackSeen
@@ -243,13 +258,41 @@ private fun TerminalScreen(
         imm.showSoftInput(v, 0)
     }
 
-    if (termState == NativeTerminal.STATE_DECIDING) {
-        TrustDialog(
-            verdict = NativeTerminal.verdict(),
-            fingerprint = NativeTerminal.fingerprint(),
-            onAccept = { NativeTerminal.acceptKey() },
-            onReject = { NativeTerminal.rejectKey() },
+    closing?.let { target ->
+        AlertDialog(
+            onDismissRequest = { closing = null },
+            title = { Text(NativeClient.string(NativeClient.STR_SHELL_PICKER_CLOSE)) },
+            text = { Text(NativeClient.string(NativeClient.STR_SHELL_PICKER_CLOSE_ASK)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    NativeTerminal.closeShell(target.termId)
+                    closing = null
+                }) {
+                    Text(NativeClient.string(NativeClient.STR_SHELL_PICKER_CLOSE))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { closing = null }) {
+                    Text(NativeClient.string(NativeClient.STR_CANCEL_ACTION))
+                }
+            },
         )
+    }
+
+    if (showPicker) {
+        ShellPicker(
+            shells = shells,
+            onResume = {
+                showPicker = false
+                NativeTerminal.resumeShell(it)
+            },
+            onClose = { closing = it },
+            onFresh = {
+                showPicker = false
+                NativeTerminal.openFresh()
+            },
+        )
+        return
     }
 
     Column(
@@ -422,6 +465,64 @@ private fun TerminalScreen(
 }
 
 @Composable
+private fun ShellPicker(
+    shells: List<NativeTerminal.Shell>,
+    onResume: (Int) -> Unit,
+    onClose: (NativeTerminal.Shell) -> Unit,
+    onFresh: () -> Unit,
+) {
+    Column(
+        modifier =
+            Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+                .safeDrawingPadding()
+                .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            NativeClient.string(NativeClient.STR_SHELL_PICKER_TITLE),
+            color = Color.White,
+            style = MaterialTheme.typography.titleMedium,
+        )
+        if (shells.isEmpty()) {
+            Text(
+                NativeClient.string(NativeClient.STR_SHELL_PICKER_EMPTY),
+                color = Color.Gray,
+            )
+        }
+        Column(
+            modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            for (shell in shells) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedButton(
+                        onClick = { onResume(shell.termId) },
+                        enabled = shell.resumable,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(shell.line, maxLines = 1)
+                    }
+                    if (shell.closable) {
+                        TextButton(onClick = { onClose(shell) }) {
+                            Text(NativeClient.string(NativeClient.STR_SHELL_PICKER_CLOSE))
+                        }
+                    }
+                }
+            }
+        }
+        OutlinedButton(onClick = onFresh, modifier = Modifier.fillMaxWidth()) {
+            Text(NativeClient.string(NativeClient.STR_SHELL_PICKER_NEW))
+        }
+    }
+}
+
+@Composable
 private fun ExtraKeysRow(
     latchCtrl: Boolean,
     latchAlt: Boolean,
@@ -467,56 +568,4 @@ private fun TermKeyButton(
             color = if (active) MaterialTheme.colorScheme.primary else Color.White,
         )
     }
-}
-
-@Composable
-private fun TrustDialog(
-    verdict: Int,
-    fingerprint: String,
-    onAccept: () -> Unit,
-    onReject: () -> Unit,
-) {
-    val changed = verdict == NativeClient.TRUST_CHANGED
-    AlertDialog(
-        onDismissRequest = onReject,
-        title = {
-            Text(
-                NativeClient.string(
-                    if (changed) {
-                        NativeClient.STR_TRUST_CHANGED_TITLE
-                    } else {
-                        NativeClient.STR_TRUST_NEW_HOST_TITLE
-                    },
-                ),
-            )
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(
-                    NativeClient.string(
-                        if (changed) {
-                            NativeClient.STR_TRUST_CHANGED_BODY
-                        } else {
-                            NativeClient.STR_TRUST_NEW_HOST_BODY
-                        },
-                    ),
-                )
-                Text(
-                    "${NativeClient.string(NativeClient.STR_TRUST_FINGERPRINT_LABEL)} " +
-                        fingerprint,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onAccept) {
-                Text(NativeClient.string(NativeClient.STR_TRUST_ACCEPT))
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onReject) {
-                Text(NativeClient.string(NativeClient.STR_TRUST_REJECT))
-            }
-        },
-    )
 }

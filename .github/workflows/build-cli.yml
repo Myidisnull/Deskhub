@@ -55,14 +55,6 @@ jobs:
         shell: bash
         run: scripts/cli-smoke.sh out/build/x64-release/client/cli/deskhub-cli.exe
 
-      - name: Upload the command-line client
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: deskhub-cli-windows
-          path: out/build/x64-release/client/cli/deskhub-cli.exe
-          retention-days: 14
-          if-no-files-found: error
-
   macos:
     runs-on: macos-latest
     timeout-minutes: 45
@@ -97,14 +89,6 @@ jobs:
       - name: Smoke the command-line client
         run: scripts/cli-smoke.sh out/build/arm64-release/client/cli/deskhub-cli
 
-      - name: Upload the command-line client
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: deskhub-cli-macos
-          path: out/build/arm64-release/client/cli/deskhub-cli
-          retention-days: 14
-          if-no-files-found: error
-
   linux:
     runs-on: ubuntu-22.04
     timeout-minutes: 60
@@ -117,7 +101,7 @@ jobs:
         run: >
           scripts/apt-install.sh ninja-build pkg-config nasm
           libglib2.0-dev libepoxy-dev libegl-dev libgles-dev
-          libdrm-dev libva-dev libpipewire-0.3-dev libspa-0.2-dev
+          libdrm-dev libgbm-dev libva-dev libpipewire-0.3-dev libspa-0.2-dev
           libx11-dev libxfixes-dev
 
       - name: Cache minimal FFmpeg
@@ -152,11 +136,3 @@ jobs:
 
       - name: Smoke the command-line client
         run: scripts/cli-smoke.sh out/build/x64-release/client/cli/deskhub-cli
-
-      - name: Upload the command-line client
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: deskhub-cli-linux
-          path: out/build/x64-release/client/cli/deskhub-cli
-          retention-days: 14
-          if-no-files-found: error

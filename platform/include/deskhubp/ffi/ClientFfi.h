@@ -24,20 +24,6 @@ typedef enum {
     DHPhaseReattaching = 5,
 } DHPhase;
 
-typedef enum {
-    DHLinkQualityUnknown = 0,
-    DHLinkQualityGood = 1,
-    DHLinkQualityFair = 2,
-    DHLinkQualityPoor = 3,
-} DHLinkQuality;
-
-typedef struct {
-    bool haveRtt;
-    uint32_t rttMs;
-    uint8_t lossPct;
-    DHLinkQuality quality;
-} DHLinkHealth;
-
 typedef struct {
     uint8_t sourceId;
     uint16_t width;
@@ -54,15 +40,6 @@ typedef struct {
     bool audio;
     bool files;
 } DHHostCaps;
-
-typedef struct {
-    bool openShell;
-    bool openFiles;
-    bool openDesktop;
-    bool showPicker;
-    uint8_t sourceId;
-    int32_t problem;
-} DHConnectPlan;
 
 typedef struct {
     double x;
@@ -99,96 +76,55 @@ typedef enum {
     DHModifierCapsLock = 5,
 } DHModifier;
 
-typedef struct {
-    bool locked;
-} DHPointerLock;
-
-typedef struct {
-    bool lockChanged;
-    bool releaseHeldInput;
-} DHPointerLockEffect;
-
 typedef enum {
     DHStrAppTitle = 0,
     DHStrHostIpIntro = 1,
     DHStrNoNetworkAddress = 2,
     DHStrClientIpPrompt = 3,
-    DHStrPickerTitle = 4,
     DHStrPickerEachWindow = 5,
-    DHStrShareButton = 6,
     DHStrSharingTitle = 7,
-    DHStrSharingSourcesIntro = 8,
     DHStrSharingConnectHint = 9,
     DHStrNothingShared = 10,
     DHStrStopSharing = 11,
     DHStrQueryingSources = 12,
     DHStrViewerOpenFailed = 13,
     DHStrConnectionEndedTitle = 14,
-    DHStrDisconnected = 15,
-    DHStrUdpPortLine = 16,
     DHStrInvalidAddressHint = 17,
     DHStrSessionEnded = 18,
     DHStrShareStartFailed = 19,
     DHStrScreenRecordingRequired = 20,
-    DHStrClientPasscodePrompt = 21,
-    DHStrClientPasscodeHint = 22,
-    DHStrPasscodeInvalid = 23,
-    DHStrPasscodeLabel = 24,
-    DHStrLanDevicesHeading = 25,
-    DHStrRecentDevicesHeading = 26,
-    DHStrRecentDevicesHint = 27,
-    DHStrRecentDevicesEmpty = 28,
     DHStrSidebarHost = 29,
     DHStrSidebarClient = 30,
     DHStrSidebarSettings = 31,
     DHStrHostHeading = 32,
     DHStrClientHeading = 33,
-    DHStrSettingsHeading = 34,
-    DHStrSettingsHint = 35,
     DHStrProjectUrl = 36,
     DHStrProjectLinkLabel = 37,
-    DHStrAllowControlLabel = 38,
     DHStrRequestControlLabel = 39,
     DHStrClientIpPlaceholder = 40,
-    DHStrConnectPromptTitle = 41,
-    DHStrPickDisplaysHint = 42,
     DHStrNoDisplayTicked = 43,
-    DHStrStopSelectedDisplay = 44,
-    DHStrDisconnectSelectedViewer = 45,
     DHStrShareClampWarning = 46,
     DHStrShareStateOn = 47,
     DHStrShareStateOff = 48,
     DHStrStartSharing = 49,
     DHStrStartingShare = 50,
-    DHStrRefreshNow = 51,
     DHStrStopDisplayAction = 52,
     DHStrDisconnectViewerAction = 53,
-    DHStrLanDevicesHint = 54,
     DHStrNotSharing = 55,
-    DHStrLanDevicesEmpty = 56,
     DHStrClientSettingsHeading = 57,
     DHStrClientSettingsHint = 58,
     DHStrUdpPortLabel = 59,
     DHStrBroadcastMemoryLabel = 60,
     DHStrBindInterfaceLabel = 61,
     DHStrBindAllInterfaces = 62,
-    DHStrAutostartLabel = 63,
-    DHStrAutoShareLabel = 64,
     DHStrClipboardSyncLabel = 65,
-    DHStrCloseToTrayLabel = 66,
     DHStrTrayShowWindow = 67,
     DHStrTrayHideWindow = 68,
     DHStrTrayQuit = 69,
     DHStrBindNotConnectedNote = 70,
-    DHStrSettingsSectionVideo = 71,
     DHStrSettingsSectionConnection = 72,
-    DHStrSettingsSectionSecurity = 73,
     DHStrSettingsSectionSession = 74,
-    DHStrSettingsSectionLaunch = 75,
     DHStrKeepAwakeLabel = 76,
-    DHStrPairingRequestTitle = 77,
-    DHStrPairingAllow = 78,
-    DHStrPairingDeny = 79,
     DHStrSidebarDevices = 80,
     DHStrPairedHeading = 81,
     DHStrPairedHint = 82,
@@ -196,86 +132,140 @@ typedef enum {
     DHStrPairedForget = 84,
     DHStrPairedForgetAll = 85,
     DHStrPairedForgetAllPrompt = 86,
-    DHStrAllowPairingLabel = 87,
-    DHStrAllowPairingHint = 88,
     DHStrThisMachineHeading = 89,
     DHStrThisMachineHint = 90,
     DHStrPairedColumnName = 91,
     DHStrPairedColumnKey = 92,
-    DHStrPairedColumnPaired = 93,
-    DHStrPairedColumnLastSeen = 94,
-    DHStrTrustNewHostTitle = 95,
-    DHStrTrustNewHostBody = 96,
-    DHStrTrustChangedTitle = 97,
-    DHStrTrustChangedBody = 98,
-    DHStrTrustFingerprintLabel = 99,
-    DHStrTrustAccept = 100,
-    DHStrTrustReject = 101,
-    DHStrTerminalSourceName = 102,
     DHStrTerminalPickerLabel = 103,
-    DHStrOpenChoiceGroup = 104,
     DHStrOpenDesktopLabel = 105,
     DHStrOpenShellLabel = 106,
-    DHStrOpenNothingTicked = 107,
     DHStrTerminalExtraKeysHint = 108,
     DHStrPickSourcesHint = 109,
     DHStrPairedForgetNote = 110,
-    DHStrOpenChoiceHint = 111,
-    DHStrPasscodeHint = 112,
     DHStrDevicesHeading = 113,
-    DHStrDeviceColumnWhere = 114,
     DHStrDeviceNameLabel = 115,
     DHStrConnectButton = 116,
     DHStrCopyButton = 117,
-    DHStrFpsLabel = 118,
-    DHStrBitrateLabel = 119,
-    DHStrQualityLabel = 120,
     DHStrAttachShellAction = 122,
     DHStrTerminalLocalWindowTitle = 123,
     DHStrTerminalAttachedHere = 124,
     DHStrTerminalClosed = 125,
     DHStrMobileHostNote = 126,
-    DHStrHostHasNoTerminal = 127,
     DHStrWaitingForDisplays = 128,
     DHStrNoDisplayFound = 129,
     DHStrShareAudioLabel = 130,
     DHStrPlayAudioLabel = 131,
-    DHStrFilesSourceName = 132,
     DHStrFilesPickerLabel = 133,
-    DHStrTransferHeading = 134,
     DHStrTransferChooseButton = 135,
     DHStrTransferCancelButton = 136,
-    DHStrTransferFolderLabel = 137,
     DHStrTransferSending = 138,
-    DHStrTransferDone = 139,
-    DHStrTransferHostNotTaking = 140,
     DHStrTransferSendHeading = 141,
     DHStrTransferNoneChosen = 142,
-    DHStrTransferBusyNote = 143,
     DHStrTransferTooManyFiles = 144,
     DHStrOpenFilesLabel = 145,
     DHStrTransferSentHeading = 146,
-    DHStrTransferAcceptLabel = 147,
     DHStrTransferArrivedTitle = 148,
-    DHStrTransferStopTakingButton = 149,
     DHStrConnectedPickSession = 150,
-    DHStrConnectFirstHint = 151,
     DHStrDisconnectButton = 152,
-    DHStrLinkQualityGood = 153,
-    DHStrLinkQualityFair = 154,
-    DHStrLinkQualityPoor = 155,
-    DHStrLinkNoReading = 156,
     DHStrLinkReattaching = 157,
+    DHStrShellPickerTitle = 158,
+    DHStrShellPickerEmpty = 159,
+    DHStrShellPickerNew = 161,
+    DHStrShellPickerClose = 162,
+    DHStrShellPickerCloseAsk = 163,
+    DHStrReceivingFilesState = 168,
+    DHStrMobileTakesFilesNote = 169,
+    DHStrOpenFolderAction = 170,
+    DHStrSavedHostsHeading = 171,
+    DHStrSavedHostsHint = 172,
+    DHStrSavedHostsEmpty = 173,
+    DHStrRemoveHostAction = 180,
+    DHStrAllowClientPlaceholder = 185,
+    DHStrAllowClientAction = 186,
+    DHStrAllowClientInvalid = 187,
+    DHStrCopyPublicKeyAction = 190,
+    DHStrTrustNewHostTitle = 195,
+    DHStrTrustNewHostAction = 196,
+    DHStrCancelAction = 197,
+    DHStrCopiedButton = 198,
+    DHStrDeviceNameHint = 199,
+    DHStrShowQrAction = 202,
+    DHStrHideQrAction = 203,
+    DHStrScanQrAction = 204,
+    DHStrQrHint = 205,
+    DHStrAccessRequestsHeading = 206,
+    DHStrAccessRequestsEmpty = 207,
+    DHStrApproveAction = 208,
+    DHStrDenyAction = 209,
+    DHStrCameraDenied = 210,
+    DHStrInviteInvalid = 211,
+    DHStrHostLastAddressLabel = 212,
+    DHStrAccessRequestNotificationTitle = 213,
+    DHStrUnnamedClient = 214,
+    DHStrLanDevicesEmpty = 215,
+    DHStrHostAddressLabel = 216,
+    DHStrShareNoHostIdentity = 217,
+    DHStrHostNameLabel = 218,
+    DHStrHostKeyLabel = 219,
+    DHStrQrWindowTitle = 220,
+    DHStrQrExpiredNote = 221,
+    DHStrNewQrAction = 222,
+    DHStrQrUnavailable = 223,
+    DHStrUnattendedLabel = 224,
+    DHStrUnattendedHintMac = 225,
+    DHStrUnattendedServiceMissingNote = 226,
+    DHStrUnattendedPushFailedNote = 227,
+    DHStrUnattendedApprovalNote = 228,
+    DHStrUnattendedHostPermissionsHint = 229,
+    DHStrUnattendedHostScreenLabel = 230,
+    DHStrUnattendedHostInputLabel = 231,
+    DHStrUnattendedPermissionUnknown = 232,
+    DHStrUnattendedOpenLoginItems = 233,
+    DHStrFullScreenButton = 234,
 } DHStringId;
 
-int dh_link_quality_text(DHLinkQuality quality, char* out, int capacity);
+typedef enum {
+    DHSourceQueryOk = 0,
+    DHSourceQueryUnreachable = 1,
+    DHSourceQueryUntrustedHost = 2,
+    DHSourceQueryRefused = 3,
+    DHSourceQueryAwaitingApproval = 4,
+    DHSourceQueryInviteMismatch = 5,
+    DHSourceQueryLocalError = 6,
+} DHSourceQueryFailure;
 
-int dh_link_ping_text(bool haveRtt, uint32_t rttMs, char* out, int capacity);
+typedef enum {
+    DHThemeSidebar = 0,
+    DHThemeSidebarHover = 1,
+    DHThemeNavText = 2,
+    DHThemeFootnote = 3,
+    DHThemeAccent = 4,
+    DHThemeAccentPressed = 5,
+    DHThemeAccentDisabled = 6,
+    DHThemeHeading = 7,
+    DHThemeMuted = 8,
+    DHThemeDisabled = 9,
+    DHThemeOnline = 10,
+    DHThemeOffline = 11,
+    DHThemeOfflinePressed = 12,
+    DHThemeWarning = 13,
+    DHThemeWarningPressed = 14,
+    DHThemePage = 15,
+    DHThemeBorder = 16,
+    DHThemeControl = 17,
+    DHThemeControlHover = 18,
+    DHThemeControlPressed = 19,
+    DHThemeRowLine = 20,
+    DHThemeViewerRow = 21,
+    DHThemePanelIdle = 22,
+    DHThemePanelBusy = 23,
+    DHThemePanelLive = 24,
+    DHThemeInfoCard = 25,
+} DHThemeColor;
 
 const char* dh_string(DHStringId id);
 
-int dh_pairing_request_body(const char* name, const char* address, const char* shortKey,
-    char* out, int capacity);
+uint32_t dh_theme_color(DHThemeColor color, bool dark);
 
 bool dh_native_key_to_vk(int32_t native_key_code, int32_t* out_vk, int32_t* out_scan);
 
@@ -283,22 +273,24 @@ DHModifier dh_modifier_class(int32_t vk);
 
 int32_t dh_vk_scancode(int32_t vk);
 
-bool dh_is_lock_toggle_vk(int32_t vk);
+bool dh_is_cursor_toggle_vk(int32_t vk);
 
-bool dh_is_escape_vk(int32_t vk);
+bool dh_is_full_screen_toggle_vk(int32_t vk);
 
 bool dh_parse_address(const char* address);
 
-int dh_list_sources(const char* address, DHSourceInfo* out, int capacity, const char* passcode,
-    DHHostCaps* out_caps);
+int dh_list_sources(const char* address, const char* pairing_invite, DHSourceInfo* out,
+    int capacity, DHHostCaps* out_caps, char* failure, int failure_capacity, char* new_host_key,
+    int new_host_key_capacity, char* answered_address, int answered_address_capacity,
+    int* out_failure_kind);
 
-bool dh_host_has_terminal(const char* address, const char* passcode);
+void dh_list_sources_cancel(void);
 
-bool dh_host_takes_files(const char* address, const char* passcode);
+int dh_source_query_status(char* out, int capacity);
 
-bool dh_is_valid_passcode(const char* passcode);
+bool dh_is_pairing_invite(const char* text);
 
-int dh_passcode_digits(void);
+int dh_access_request_notification(const char* name, const char* address, char* out, int capacity);
 
 int dh_max_sources(void);
 
@@ -310,20 +302,26 @@ DHAutoShareStep dh_auto_share_step(bool displays_ready, uint32_t waited_ms);
 
 bool dh_connect_decision(const DHSourceInfo* sources, int count, uint8_t* out_source_id);
 
-DHConnectPlan dh_connect_plan(DHHostCaps caps, const DHSourceInfo* sources, int count,
-    bool want_desktop, bool want_shell, bool want_files);
-
-int dh_connect_problem_text(int32_t problem, const char* address, char* out, int capacity);
-
 int dh_connecting_to(const char* address, char* out, int capacity);
 
 int dh_could_not_connect(const char* address, char* out, int capacity);
 
 int dh_source_query_failed(const char* address, char* out, int capacity);
 
-int dh_source_query_empty(const char* address, char* out, int capacity);
-
 int dh_udp_port_line(uint32_t port, char* out, int capacity);
+int dh_qr_expiry_line(int64_t seconds_left, char* out, int capacity);
+
+typedef struct {
+    int32_t buttonMinWidth;
+    int32_t buttonHeight;
+    int32_t primaryButtonHeight;
+    int32_t fieldHeight;
+    int32_t addressFieldWidth;
+    int32_t portFieldWidth;
+    int32_t numberFieldWidth;
+} DHControlMetrics;
+
+DHControlMetrics dh_control_metrics(void);
 
 int dh_compose_address(const char* host, const char* portText, char* out, int capacity);
 
@@ -368,19 +366,19 @@ bool dh_cursor_point(DHCursor cur, DHViewRect video, double* px, double* py);
 
 bool dh_cursor_normalize(DHCursor cur, DHViewRect video, int32_t* nx, int32_t* ny);
 
-DHPointerLockEffect dh_pointer_toggle_lock(DHPointerLock* state);
+const char* dh_cursor_button_label(bool cursorHidden);
 
-DHPointerLockEffect dh_pointer_escape(DHPointerLock* state);
+const char* dh_sound_button_label(bool muted);
 
-DHPointerLockEffect dh_pointer_focus_lost(DHPointerLock* state);
-
-int dh_pointer_subtitle(DHPointerLock state, const char* statusLine, char* out, int capacity);
+int dh_control_subtitle(const char* statusLine, char* out, int capacity);
 
 int dh_view_only_subtitle(const char* statusLine, char* out, int capacity);
 
 int dh_invalid_address_line(const char* address, char* out, int capacity);
 
-void dh_set_data_dir(const char* dir);
+void dh_use_shared_container(const char* container);
+
+int dh_config_dir(char* out, int capacity);
 
 void dh_viewer_opened(void);
 

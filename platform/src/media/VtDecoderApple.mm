@@ -42,6 +42,9 @@ bool VtDecoder::Init(void* layer, int width, int height) {
     Shutdown();
     if (!layer) return false;
     layer_ = layer;
+    AVSampleBufferVideoRenderer* fresh =
+        ((__bridge AVSampleBufferDisplayLayer*)layer).sampleBufferRenderer;
+    if (fresh.requiresFlushToResumeDecoding) [fresh flush];
     counters_.Reset();
     LOGI("[Decoder] VideoToolbox H.264 target %dx%d ready (AVSampleBufferDisplayLayer).",
         width, height);
@@ -123,6 +126,16 @@ void VtDecoder::DisablePacing() {
 
 bool VtDecoder::Decode(const uint8_t* nal, size_t len, uint64_t ptsUs) {
     if (!layer_ || !nal || len == 0) return false;
+
+    AVSampleBufferVideoRenderer* r =
+        ((__bridge AVSampleBufferDisplayLayer*)layer_).sampleBufferRenderer;
+    if (r.requiresFlushToResumeDecoding) {
+        LOGW("[Decoder] the display layer stopped decoding while the app was off screen and "
+             "swallows every frame until it is flushed — flushing; the picture comes back with "
+             "the next keyframe.");
+        [r flush];
+        return false;
+    }
 
     const std::vector<Nal> nals = ParseAnnexB(nal, len);
 
@@ -218,9 +231,6 @@ bool VtDecoder::Decode(const uint8_t* nal, size_t len, uint64_t ptsUs) {
             }
         }
     }
-
-    AVSampleBufferDisplayLayer* l = (__bridge AVSampleBufferDisplayLayer*)layer_;
-    AVSampleBufferVideoRenderer* r = l.sampleBufferRenderer;
 
     if (r.status == AVQueuedSampleBufferRenderingStatusFailed) {
         LOGW("[Decoder] display layer failed (%s); flushing.",

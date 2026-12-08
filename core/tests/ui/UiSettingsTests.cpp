@@ -19,7 +19,6 @@ void TestRoundTrip() {
     s.port = 50123;
     s.allowInput = false;
     s.clientControl = false;
-    s.passcode = "0417";
     s.deviceName = "Anh's laptop";
     s.bindIp = "192.168.1.10";
     s.autostart = true;
@@ -27,8 +26,54 @@ void TestRoundTrip() {
     s.clipboardSync = true;
     s.startHidden = true;
     s.keepAwake = false;
+    s.unattended = true;
+    s.shareTerminal = false;
+    s.shareFiles = false;
     Check(ui::ParseUiSettings(ui::SerializeUiSettings(s)) == s,
         "serialize then parse is identity");
+}
+
+void TestUnattendedPersists() {
+    std::printf("[settings] access before sign-in defaults off and round-trips...\n");
+    Check(!ui::UiSettings{}.unattended, "nobody gets in before sign-in unless the owner says so");
+    Check(ui::ParseUiSettings("unattended=1").unattended, "unattended round-trips on");
+    Check(!ui::ParseUiSettings("unattended=0").unattended, "and off");
+    Check(!ui::ParseUiSettings("unattended=x").unattended, "junk falls back to off");
+    ui::UiSettings s;
+    s.unattended = true;
+    Check(ui::SerializeUiSettings(s).find("unattended=1\n") != std::string::npos,
+        "the key is written so the service can be told again at the next start");
+}
+
+void TestUnattendedHostKeepsOnlySharingChoices() {
+    std::printf("[settings] the host before sign-in shares the screen and nothing else...\n");
+    ui::UiSettings s;
+    s.fps = 30;
+    s.port = 48000;
+    s.allowInput = false;
+    s.deviceName = "office";
+    s.shareAudio = true;
+    s.playAudio = true;
+    s.clipboardSync = true;
+    s.autostart = true;
+    s.autoShare = true;
+    s.startHidden = true;
+    s.unattended = true;
+    const ui::UiSettings host = ui::UnattendedHostSettings(s);
+    ui::UiSettings unticked = s;
+    unticked.shareTerminal = false;
+    unticked.shareFiles = false;
+    Check(host.fps == 30 && host.port == 48000 && !host.allowInput && host.deviceName == "office",
+        "frame rate, port, control and the device name carry over");
+    Check(!host.shareAudio && !host.playAudio && !host.clipboardSync,
+        "sound and the clipboard stay off before sign-in");
+    Check(!host.autostart && !host.autoShare && !host.startHidden,
+        "launch choices that belong to the app are not copied");
+    Check(host.unattended, "the copy still says the feature is on");
+    Check(!host.shareTerminal && !host.shareFiles,
+        "the host before sign-in offers no shell and takes no files");
+    Check(ui::UnattendedHostSettings(unticked) == host,
+        "so ticking those boxes on the Host tab leaves the copy alone and the service running");
 }
 
 void TestBindIpPersistence() {
@@ -68,6 +113,25 @@ void TestBehaviorTogglesPersist() {
         "junk in keep awake falls back to on");
 }
 
+void TestHostServiceTicksPersist() {
+    std::printf("[settings] the shell and file ticks on the Host tab are remembered...\n");
+    const ui::UiSettings defaults;
+    Check(defaults.shareTerminal && defaults.shareFiles,
+        "a first launch offers the shell and file transfer, as the tab always did");
+    Check(!ui::ParseUiSettings("share_terminal=0").shareTerminal, "an unticked shell stays off");
+    Check(!ui::ParseUiSettings("share_files=0").shareFiles, "unticked file transfer stays off");
+    Check(ui::ParseUiSettings("share_terminal=1\nshare_files=1") == defaults,
+        "and both come back on");
+    Check(ui::ParseUiSettings("share_terminal=x").shareTerminal,
+        "junk falls back to the old default, on");
+    ui::UiSettings s;
+    s.shareFiles = false;
+    const std::string text = ui::SerializeUiSettings(s);
+    Check(text.find("share_terminal=1\n") != std::string::npos &&
+              text.find("share_files=0\n") != std::string::npos,
+        "both keys are written");
+}
+
 void TestDeviceNamePersistence() {
     std::printf("[settings] the device name persists, trimmed to its limits...\n");
     Check(ui::ParseUiSettings("").deviceName.empty(), "no name by default");
@@ -96,26 +160,30 @@ void TestDeviceNamePersistence() {
         "a dirty in-memory name is cleaned on the way out");
 }
 
-void TestPasscodePersistence() {
-    std::printf("[settings] the passcode persists only when it is 4 digits...\n");
-    ui::UiSettings s;
-    s.passcode = "0417";
-    const std::string text = ui::SerializeUiSettings(s);
-    Check(ui::ParseUiSettings(text).passcode == "0417",
-        "a 4-digit passcode round-trips, leading zero kept");
-    Check(text.find("passcode=0417") == std::string::npos,
-        "the file never carries the digits in the clear");
+void TestLegacySettingsAreDiscarded() {
+    std::printf("[settings] retired authentication fields are discarded...\n");
+    const std::string text = ui::SerializeUiSettings(ui::UiSettings{});
+    Check(text.find("passcode=") == std::string::npos,
+        "a passcode is not serialized");
+    Check(text.find("allow_new_pairings=") == std::string::npos,
+        "the old pairing switch is not serialized");
+    const ui::UiSettings legacy = ui::ParseUiSettings(
+        "passcode=0417\nallow_new_pairings=0\nname=Older host\n");
+    Check(ui::SerializeUiSettings(legacy).find("0417") == std::string::npos,
+        "retired values from an old file are ignored");
+    Check(legacy.deviceName == "Older host", "other settings remain available");
+}
 
-    Check(ui::ParseUiSettings("").passcode.empty(), "no passcode by default");
-    Check(ui::ParseUiSettings("passcode=0417").passcode == "0417",
-        "a hand-written passcode still works");
-    Check(ui::ParseUiSettings("passcode=123").passcode.empty(), "too short is dropped");
-    Check(ui::ParseUiSettings("passcode=12345").passcode.empty(), "too long is dropped");
-    Check(ui::ParseUiSettings("passcode=12ab").passcode.empty(), "non-digits are dropped");
-
-    s.passcode = "not4";
-    Check(ui::ParseUiSettings(ui::SerializeUiSettings(s)).passcode.empty(),
-        "an invalid in-memory passcode is not written out");
+void TestRetiredSecretsAreStrippedFromTheFile() {
+    std::printf("[settings] a stored passcode is cut out of an old settings file...\n");
+    Check(ui::StripRetiredUiSettings("name=Older host\n passcode = 0417\nport=4200") ==
+              "name=Older host\nport=4200",
+        "only the passcode line goes, every other line stays as written");
+    Check(ui::StripRetiredUiSettings("future_key=1\nnote\npasscode=9") == "future_key=1\nnote\n",
+        "unknown keys and stray lines are left alone, a last line without newline too");
+    const std::string current = ui::SerializeUiSettings(ui::UiSettings{});
+    Check(ui::StripRetiredUiSettings(current) == current, "a current file is left unchanged");
+    Check(ui::StripRetiredUiSettings("").empty(), "an empty file stays empty");
 }
 
 void TestDefaultsMatchShareDefaults() {
@@ -200,8 +268,7 @@ void TestTerminalSharePersistence() {
     const ui::UiSettings old = ui::ParseUiSettings(fourX);
     Check(old.fps == 30 && old.autoShare && old.deviceName == "Old machine",
         "an older settings file still reads back everything it used to hold");
-    Check(old.transferDir.empty() && old.allowNewPairings,
-        "and the fields it never heard of come out at their defaults");
+    Check(old.transferDir.empty(), "and the fields it never heard of come out at their defaults");
     Check(ui::SerializeUiSettings(old).find("terminal_port") == std::string::npos,
         "the retired terminal-port key is dropped rather than written back");
 }
@@ -212,11 +279,15 @@ void RunUiSettingsTests() {
     TestRoundTrip();
     TestBindIpPersistence();
     TestBehaviorTogglesPersist();
+    TestHostServiceTicksPersist();
     TestDeviceNamePersistence();
-    TestPasscodePersistence();
+    TestLegacySettingsAreDiscarded();
+    TestRetiredSecretsAreStrippedFromTheFile();
     TestDefaultsMatchShareDefaults();
     TestNativeQualityIsPreserved();
     TestGarbageFallsBackPerKey();
     TestBoundsAreEnforced();
     TestTerminalSharePersistence();
+    TestUnattendedPersists();
+    TestUnattendedHostKeepsOnlySharingChoices();
 }

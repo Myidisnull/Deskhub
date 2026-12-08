@@ -1,14 +1,24 @@
-Deskhub is a remote desktop client. It connects DIRECTLY (peer-to-peer over UDP/QUIC) to a free companion app running on the user's own computer — Windows, macOS or Linux. There is NO login and NO account — the demo user/password fields do not apply.
+Deskhub provides remote desktop, terminal and file transfer for a computer the user owns or is authorized to access. The iOS client connects directly over QUIC/TLS to the Deskhub host installed on that computer. There is no account, login or Deskhub-operated connection server; demo credentials do not apply. Programs and shell commands run on the host computer.
 
-HOW TO TEST:
-1. On a Windows 10/11 x64 PC (or a Mac running macOS 14+) connected to the same Wi-Fi/network as the iPhone, download the free Deskhub app from https://github.com/manhpham90vn/Deskhub/releases — a single executable, no installation required.
-2. Run it. On Windows it asks for administrator once and adds its own firewall rule; on macOS, grant Screen Recording and Accessibility when prompted.
-3. Open the Host section. Tick a display, and optionally also tick "Terminal" and "File transfer" to test those. Press Share. The app then lists this machine's IP addresses and the port.
-4. Admission: the passcode is OPTIONAL and empty by default. Leave it empty and the computer will ask the person sitting at it "Let this machine in?" — press Allow when the iPhone connects. Alternatively set a 4-digit passcode on the computer's sharing screen and type that same code in the app. Either way the two machines then pair and reconnect without a code.
-5. In the iOS app, tap the computer in the discovered-device list (or type its IP address) and press Connect. Connecting only authenticates — the page then offers three buttons, each enabled only if the computer is sharing that:
-   • Remote desktop — the remote screen appears: drag anywhere to move the mouse, tap to left-click, double-tap to right-click, hold then drag to select. Pinch to zoom, drag with two fingers to scroll. Tap "Keys" to type; the bottom bar sends Esc/Tab/Enter/arrows/Del/Ctrl+C/Ctrl+V. If the computer is playing sound, you hear it here.
-   • Terminal — a real shell on that computer opens in its own window, with a key row for Esc, Tab, Ctrl, Alt and the arrows.
-   • File transfer — pick files from the system photo picker or file browser and send them to the computer.
-6. Receiving files (this is what the Photos permission is for): the iPhone takes files from the moment the app is open, with no switch to find. Send a photo FROM the computer TO the iPhone (Client > connect to the phone's address > File transfer). iOS asks for add-only Photos access the first time a photo arrives — Deskhub can only add to the photo library, never read or change it. Anything that is not a photo or video goes to the app's Documents folder, visible in the Files app. If the Photos permission is declined, photos go to Documents too.
+OWNERSHIP AND COMPATIBILITY
+I, Manh Pham, independently develop both the Deskhub iOS client and desktop host. Source for the submitted version: https://github.com/Bitfaring/Deskhub/tree/v9.4.2 . The repository includes LICENSE and THIRD_PARTY_NOTICES.md.
+References to macOS describe host operating-system compatibility. Deskhub is not affiliated with, sponsored by or endorsed by Apple. On macOS, the Deskhub host uses ScreenCaptureKit for screen capture and requests Screen Recording and Accessibility permissions. Remote screen content comes from the connected user's computer during the session.
+For the October 31 review: the English subtitle in this listing is "Remote Desktop & Terminal"; "Mac" is omitted from the subtitle and from the keywords. If an item still requires rights documentation under 5.2.1, please identify the specific content, asset or hardware integration so I can address it precisely.
 
-NOTE FOR REVIEW: by design there are no Deskhub servers — the app only talks to the reviewer's/user's own computer (see privacy policy), so a computer running the companion app is required to see the streaming, terminal and file-transfer features. If none is available during review, contact us at manhpv151090@gmail.com and we will provide a temporary demo host reachable over Tailscale, including step-by-step instructions.
+HOW TO TEST
+1. On a computer on the same local network as the iPhone, install Deskhub 9 or newer from https://github.com/Bitfaring/Deskhub/releases . Supported hosts: Windows 10+ x64, macOS 14+, or a current Linux desktop (glibc 2.35+). On Windows, allow the firewall setup; on macOS, grant Screen Recording and Accessibility when prompted.
+2. Open Host, select a display, Terminal and File transfer, then start sharing.
+3. Press Show QR code on the computer. In the iOS Client page, tap Scan QR code. Scanning authorizes the device and trusts the host. Alternatively, enter the computer's IP address, compare its fingerprint with the computer's Devices page and tap Trust and connect; then approve the request on the computer. The client retries for two minutes while awaiting approval. A changed host key prevents reconnection.
+4. Open Remote desktop, Terminal or File transfer. In Remote desktop, drag to move the pointer, tap to click, double-tap to right-click, hold and drag to select, pinch to zoom and drag with two fingers to scroll. Tap Keys for text and modifier keys. Terminal opens a shell on the computer; File transfer uses the system file/photo pickers.
+5. To test receiving, connect FROM the computer TO the phone's displayed address and send a file. Photos/videos are saved using add-only Photos access; other files, or photos when permission is declined, go to Documents in the Files app.
+6. To share the phone's screen, tap Start sharing on Host and use the system broadcast sheet. ReplayKit broadcasts the screen and app audio in view-only mode; the microphone is disabled.
+
+PERMISSIONS
+• Local Network: connect to the computer.
+• Camera: scan pairing QR codes; frames are decoded locally.
+• Photos, add only: save received photos/videos.
+• Notifications: connection requests and received files.
+Session data is encrypted end to end between the devices. We collect no user data; see the privacy policy.
+
+IF NO COMPUTER IS AVAILABLE DURING REVIEW
+Contact us at manhpv151090@gmail.com and we will provide a demo host reachable over Tailscale within a few hours, with step-by-step instructions.

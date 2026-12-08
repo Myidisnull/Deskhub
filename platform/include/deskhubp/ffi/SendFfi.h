@@ -16,7 +16,6 @@ typedef enum {
     DHSendDone = 3,
     DHSendRefused = 4,
     DHSendFailed = 5,
-    DHSendKeyChanged = 6,
 } DHSendState;
 
 typedef struct {
@@ -32,14 +31,10 @@ typedef struct {
 
 int dh_send_check(const char* const* paths, int count, char* error, int errorCapacity);
 
-DHSend* dh_send_start(const char* address, const char* passcode, const char* name,
-    const char* const* paths, int count);
+DHSend* dh_send_start(const char* address, const char* name, const char* const* paths,
+    int count);
 
 void dh_send_snapshot(DHSend* handle, DHSendProgress* out);
-
-int dh_send_fingerprint(DHSend* handle, char* out, int capacity);
-
-bool dh_send_accept_key(DHSend* handle);
 
 void dh_send_cancel(DHSend* handle);
 

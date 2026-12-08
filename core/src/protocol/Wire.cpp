@@ -7,6 +7,12 @@ namespace deskhub {
 
 namespace {
 
+constexpr size_t kHelloFixedBytes = 12;
+constexpr size_t kHelloAckBytes = 15;
+constexpr size_t kReconfigBytes = 9;
+constexpr size_t kFeedbackBytes = 7;
+constexpr size_t kTermListEntryFixedBytes = 10;
+
 size_t WriteCommon(std::span<uint8_t> out, MsgType type, uint8_t flags, Chan chan,
     uint32_t sessionId, size_t payloadSize) {
     const size_t total = kCommonHeaderSize + payloadSize;
@@ -45,98 +51,87 @@ size_t BuildPingPongImpl(std::span<uint8_t> out, MsgType type, uint32_t sessionI
 
 size_t BuildHello(std::span<uint8_t> out, const Hello& m) {
     const size_t nameLen = Utf8TruncLen(m.clientName, kMaxClientNameBytes);
-    const size_t kPayload = 14 + kPasscodeDigits + 1 + nameLen;
-    const size_t total = WriteCommon(out, MsgType::Hello, 0, Chan::Control, 0, kPayload);
+    const size_t total =
+        WriteCommon(out, MsgType::Hello, 0, Chan::Control, 0, kHelloFixedBytes + nameLen);
     if (!total) return 0;
     uint8_t* p = out.data() + kCommonHeaderSize;
     PutU32(p, m.clientId);
-    PutU16(p + 4, m.codecMask);
-    PutU16(p + 6, m.maxWidth);
-    PutU16(p + 8, m.maxHeight);
-    p[10] = m.desiredFps;
-    PutU16(p + 11, m.features);
-    p[13] = m.sourceId;
-    const bool hasPasscode = IsValidPasscode(m.passcode);
-    for (size_t i = 0; i < kPasscodeDigits; ++i)
-        p[14 + i] = hasPasscode ? uint8_t(m.passcode[i]) : 0;
-    p[14 + kPasscodeDigits] = uint8_t(nameLen);
-    if (nameLen) std::memcpy(p + 14 + kPasscodeDigits + 1, m.clientName.data(), nameLen);
+    PutU16(p + 4, m.maxWidth);
+    PutU16(p + 6, m.maxHeight);
+    PutU16(p + 8, m.features);
+    p[10] = m.sourceId;
+    p[11] = uint8_t(nameLen);
+    if (nameLen) std::memcpy(p + kHelloFixedBytes, m.clientName.data(), nameLen);
     return total;
 }
 
 size_t BuildAuthStart(std::span<uint8_t> out, const AuthStart& m) {
     if (m.publicKey.empty() || m.publicKey.size() > kMaxAuthBlobBytes) return 0;
+    if (!m.pairingToken.empty() && m.pairingToken.size() != kPairingTokenBytes) return 0;
     const size_t nameLen = Utf8TruncLen(m.clientName, kMaxClientNameBytes);
-    const size_t payload = 1 + 2 + m.publicKey.size() + 1 + nameLen;
+    const size_t payload = 1 + 2 + m.publicKey.size() + 1 + nameLen + 1 + m.pairingToken.size() + 1;
     const size_t total = WriteCommon(out, MsgType::AuthStart, 0, Chan::Control, 0, payload);
     if (!total) return 0;
     uint8_t* p = out.data() + kCommonHeaderSize;
-    *p++ = m.hasPasscode ? 1 : 0;
+    *p++ = 0;
     PutU16(p, uint16_t(m.publicKey.size()));
     p += 2;
     std::memcpy(p, m.publicKey.data(), m.publicKey.size());
     p += m.publicKey.size();
     *p++ = uint8_t(nameLen);
     if (nameLen) std::memcpy(p, m.clientName.data(), nameLen);
+    p += nameLen;
+    *p++ = uint8_t(m.pairingToken.size());
+    if (!m.pairingToken.empty()) std::memcpy(p, m.pairingToken.data(), m.pairingToken.size());
+    p += m.pairingToken.size();
+    *p = kAuthVersion;
     return total;
 }
 
 size_t BuildAuthChallenge(std::span<uint8_t> out, const AuthChallenge& m) {
-    if (m.spake.size() > kMaxAuthBlobBytes) return 0;
-    const size_t payload = 1 + kAuthNonceBytes + kAuthSaltBytes + 2 + m.spake.size();
+    if (uint8_t(m.mode) > uint8_t(AuthMode::AwaitingApproval)) return 0;
+    const size_t payload = 2;
     const size_t total = WriteCommon(out, MsgType::AuthChallenge, 0, Chan::Control, 0, payload);
     if (!total) return 0;
     uint8_t* p = out.data() + kCommonHeaderSize;
-    *p++ = uint8_t(m.mode);
-    std::memcpy(p, m.nonce.data(), kAuthNonceBytes);
-    p += kAuthNonceBytes;
-    std::memcpy(p, m.salt.data(), kAuthSaltBytes);
-    p += kAuthSaltBytes;
-    PutU16(p, uint16_t(m.spake.size()));
-    p += 2;
-    if (!m.spake.empty()) std::memcpy(p, m.spake.data(), m.spake.size());
+    *p++ = kAuthVersion;
+    *p = uint8_t(m.mode);
     return total;
 }
 
 size_t BuildAuthResponse(std::span<uint8_t> out, const AuthResponse& m) {
-    if (m.proof.size() > kMaxAuthBlobBytes) return 0;
-    const size_t payload = 2 + m.proof.size() + kAuthMacBytes;
+    if (m.proof.empty() || m.proof.size() > kMaxAuthBlobBytes) return 0;
+    const size_t payload = 1 + 2 + m.proof.size();
     const size_t total = WriteCommon(out, MsgType::AuthResponse, 0, Chan::Control, 0, payload);
     if (!total) return 0;
     uint8_t* p = out.data() + kCommonHeaderSize;
+    *p++ = kAuthVersion;
     PutU16(p, uint16_t(m.proof.size()));
     p += 2;
     if (!m.proof.empty()) std::memcpy(p, m.proof.data(), m.proof.size());
-    p += m.proof.size();
-    std::memcpy(p, m.confirm.data(), kAuthMacBytes);
     return total;
 }
 
 size_t BuildAuthResult(std::span<uint8_t> out, const AuthResult& m) {
-    const size_t payload = 1 + kAuthMacBytes;
+    if (!IsWireAuthResultCode(uint8_t(m.code))) return 0;
+    const size_t payload = 2;
     const size_t total = WriteCommon(out, MsgType::AuthResult, 0, Chan::Control, 0, payload);
     if (!total) return 0;
     uint8_t* p = out.data() + kCommonHeaderSize;
-    *p++ = uint8_t(m.code);
-    std::memcpy(p, m.confirm.data(), kAuthMacBytes);
+    *p++ = kAuthVersion;
+    *p = uint8_t(m.code);
     return total;
 }
 
-size_t BuildListSources(std::span<uint8_t> out, std::string_view passcode) {
-    const size_t total = WriteCommon(out, MsgType::ListSources, 0, Chan::Control, 0,
-        kPasscodeDigits);
-    if (!total) return 0;
-    uint8_t* p = out.data() + kCommonHeaderSize;
-    const bool hasPasscode = IsValidPasscode(passcode);
-    for (size_t i = 0; i < kPasscodeDigits; ++i)
-        p[i] = hasPasscode ? uint8_t(passcode[i]) : 0;
-    return total;
+size_t BuildListSources(std::span<uint8_t> out) {
+    return BuildEmpty(out, MsgType::ListSources, 0);
 }
 
 size_t BuildSourceList(std::span<uint8_t> out, std::span<const SourceInfo> sources,
-    HostCaps caps) {
+    HostCaps caps, std::string_view hostName) {
     const size_t n = sources.size() < kMaxSources ? sources.size() : kMaxSources;
-    size_t payload = 1;
+    const size_t hostNameLen = Utf8TruncLen(std::string(hostName), kMaxClientNameBytes);
+    size_t payload = 1 + 1 + hostNameLen;
     for (size_t i = 0; i < n; ++i) {
         payload += 6 + Utf8TruncLen(sources[i].name, kMaxSourceNameBytes);
     }
@@ -158,23 +153,23 @@ size_t BuildSourceList(std::span<uint8_t> out, std::span<const SourceInfo> sourc
         if (nameLen) std::memcpy(p, s.name.data(), nameLen);
         p += nameLen;
     }
+    *p++ = uint8_t(hostNameLen);
+    if (hostNameLen) std::memcpy(p, hostName.data(), hostNameLen);
     return total;
 }
 
 size_t BuildHelloAck(std::span<uint8_t> out, const HelloAck& m) {
-    constexpr size_t kFixed = 24;
-    const size_t total = WriteCommon(out, MsgType::HelloAck, 0, Chan::Control, 0, kFixed + 1);
+    const size_t total =
+        WriteCommon(out, MsgType::HelloAck, 0, Chan::Control, 0, kHelloAckBytes);
     if (!total) return 0;
     uint8_t* p = out.data() + kCommonHeaderSize;
     PutU32(p, m.sessionId);
-    p[4] = uint8_t(m.codec);
+    p[4] = m.rejected ? 1 : 0;
     PutU16(p + 5, m.width);
     PutU16(p + 7, m.height);
     p[9] = m.fps;
     PutU32(p + 10, m.bitrateBps);
-    PutU64(p + 14, m.timebaseUs);
-    PutU16(p + 22, 0);
-    p[24] = uint8_t(m.reason);
+    p[14] = uint8_t(m.reason);
     return total;
 }
 
@@ -195,14 +190,13 @@ size_t BuildPong(std::span<uint8_t> out, uint32_t sessionId, const PingPong& m) 
 }
 
 size_t BuildFeedback(std::span<uint8_t> out, uint32_t sessionId, const Feedback& m) {
-    constexpr size_t kPayload = 9;
-    const size_t total = WriteCommon(out, MsgType::Feedback, 0, Chan::Control, sessionId, kPayload);
+    const size_t total =
+        WriteCommon(out, MsgType::Feedback, 0, Chan::Control, sessionId, kFeedbackBytes);
     if (!total) return 0;
     uint8_t* p = out.data() + kCommonHeaderSize;
-    PutU16(p, m.lostFrames);
-    p[2] = m.lossPct;
-    PutU16(p + 3, m.rttMs);
-    PutU32(p + 5, m.recvBitrateKbps);
+    p[0] = m.lossPct;
+    PutU16(p + 1, m.rttMs);
+    PutU32(p + 3, m.recvBitrateKbps);
     return total;
 }
 
@@ -242,8 +236,8 @@ size_t BuildInvalidateRef(std::span<uint8_t> out, uint32_t sessionId, uint32_t f
 }
 
 size_t BuildReconfig(std::span<uint8_t> out, uint32_t sessionId, const Reconfig& m) {
-    constexpr size_t kPayload = 9;
-    const size_t total = WriteCommon(out, MsgType::Reconfig, 0, Chan::Control, sessionId, kPayload);
+    const size_t total =
+        WriteCommon(out, MsgType::Reconfig, 0, Chan::Control, sessionId, kReconfigBytes);
     if (!total) return 0;
     uint8_t* p = out.data() + kCommonHeaderSize;
     PutU16(p, m.width);
@@ -360,100 +354,81 @@ std::span<const uint8_t> PayloadOf(std::span<const uint8_t> datagram) {
 }
 
 std::optional<AuthStart> ParseAuthStart(std::span<const uint8_t> payload) {
-    if (payload.size() < 4) return std::nullopt;
+    if (payload.size() < 6) return std::nullopt;
     const uint8_t* p = payload.data();
-    if (p[0] > 1) return std::nullopt;
+    if (p[0] != 0) return std::nullopt;
     const size_t keyLen = GetU16(p + 1);
-    if (keyLen == 0 || keyLen > kMaxAuthBlobBytes || payload.size() < 1 + 2 + keyLen + 1)
+    if (keyLen == 0 || keyLen > kMaxAuthBlobBytes || payload.size() < 1 + 2 + keyLen + 1 + 1 + 1)
         return std::nullopt;
 
     AuthStart m;
-    m.hasPasscode = p[0] != 0;
     m.publicKey.assign(p + 3, p + 3 + keyLen);
     const size_t nameOff = 1 + 2 + keyLen;
-    size_t nameLen = p[nameOff];
-    if (nameLen > kMaxClientNameBytes) nameLen = 0;
-    if (nameLen && payload.size() >= nameOff + 1 + nameLen) {
-        m.clientName.reserve(nameLen);
-        for (size_t i = 0; i < nameLen; ++i) {
-            const uint8_t c = p[nameOff + 1 + i];
-            if (c >= 0x20 && c != 0x7F) m.clientName.push_back(char(c));
-        }
+    const size_t nameLen = p[nameOff];
+    if (nameLen > kMaxClientNameBytes || payload.size() < nameOff + 1 + nameLen + 1 + 1)
+        return std::nullopt;
+    const size_t tokenOff = nameOff + 1 + nameLen;
+    const size_t tokenLen = p[tokenOff];
+    if ((tokenLen != 0 && tokenLen != kPairingTokenBytes) ||
+        payload.size() != tokenOff + 1 + tokenLen + 1 || p[tokenOff + 1 + tokenLen] != kAuthVersion)
+        return std::nullopt;
+    m.clientName.reserve(nameLen);
+    for (size_t i = 0; i < nameLen; ++i) {
+        const uint8_t c = p[nameOff + 1 + i];
+        if (c >= 0x20 && c != 0x7F) m.clientName.push_back(char(c));
     }
+    if (tokenLen) m.pairingToken.assign(p + tokenOff + 1, p + tokenOff + 1 + tokenLen);
     return m;
 }
 
 std::optional<AuthChallenge> ParseAuthChallenge(std::span<const uint8_t> payload) {
-    constexpr size_t kFixed = 1 + kAuthNonceBytes + kAuthSaltBytes + 2;
-    if (payload.size() < kFixed) return std::nullopt;
-    const uint8_t* p = payload.data();
+    if (payload.size() != 2 || payload[0] != kAuthVersion ||
+        payload[1] > uint8_t(AuthMode::AwaitingApproval))
+        return std::nullopt;
     AuthChallenge m;
-    if (p[0] > uint8_t(AuthMode::Approval)) return std::nullopt;
-    m.mode = AuthMode(p[0]);
-    std::memcpy(m.nonce.data(), p + 1, kAuthNonceBytes);
-    std::memcpy(m.salt.data(), p + 1 + kAuthNonceBytes, kAuthSaltBytes);
-    const size_t blob = GetU16(p + 1 + kAuthNonceBytes + kAuthSaltBytes);
-    if (blob > kMaxAuthBlobBytes || payload.size() < kFixed + blob) return std::nullopt;
-    m.spake.assign(p + kFixed, p + kFixed + blob);
+    m.mode = AuthMode(payload[1]);
     return m;
 }
 
 std::optional<AuthResponse> ParseAuthResponse(std::span<const uint8_t> payload) {
-    if (payload.size() < 2 + kAuthMacBytes) return std::nullopt;
+    if (payload.size() < 3 || payload[0] != kAuthVersion) return std::nullopt;
     const uint8_t* p = payload.data();
-    const size_t blob = GetU16(p);
-    if (blob > kMaxAuthBlobBytes || payload.size() < 2 + blob + kAuthMacBytes)
+    const size_t blob = GetU16(p + 1);
+    if (blob == 0 || blob > kMaxAuthBlobBytes || payload.size() != 3 + blob)
         return std::nullopt;
     AuthResponse m;
-    m.proof.assign(p + 2, p + 2 + blob);
-    std::memcpy(m.confirm.data(), p + 2 + blob, kAuthMacBytes);
+    m.proof.assign(p + 3, p + 3 + blob);
     return m;
 }
 
 std::optional<AuthResult> ParseAuthResult(std::span<const uint8_t> payload) {
-    if (payload.size() < 1 + kAuthMacBytes) return std::nullopt;
+    if (payload.size() != 2 || payload[0] != kAuthVersion) return std::nullopt;
     const uint8_t* p = payload.data();
-    if (p[0] > uint8_t(AuthResultCode::Locked)) return std::nullopt;
+    if (!IsWireAuthResultCode(p[1])) return std::nullopt;
     AuthResult m;
-    m.code = AuthResultCode(p[0]);
-    std::memcpy(m.confirm.data(), p + 1, kAuthMacBytes);
+    m.code = AuthResultCode(p[1]);
     return m;
 }
 
 std::optional<Hello> ParseHello(std::span<const uint8_t> payload) {
-    if (payload.size() < 13) return std::nullopt;
+    if (payload.size() < kHelloFixedBytes) return std::nullopt;
     const uint8_t* p = payload.data();
     Hello m;
     m.clientId = GetU32(p);
-    m.codecMask = GetU16(p + 4);
-    m.maxWidth = GetU16(p + 6);
-    m.maxHeight = GetU16(p + 8);
-    m.desiredFps = p[10];
-    m.features = GetU16(p + 11);
-    m.sourceId = payload.size() >= 14 ? p[13] : 0;
-    if (payload.size() >= 14 + kPasscodeDigits) {
-        const std::string_view code(reinterpret_cast<const char*>(p + 14), kPasscodeDigits);
-        if (IsValidPasscode(code)) m.passcode = code;
-    }
-    constexpr size_t nameLenOff = 14 + kPasscodeDigits;
-    if (payload.size() > nameLenOff) {
-        size_t nameLen = p[nameLenOff];
-        if (nameLen > kMaxClientNameBytes) nameLen = 0;
-        if (nameLen && payload.size() >= nameLenOff + 1 + nameLen) {
-            m.clientName.reserve(nameLen);
-            for (size_t i = 0; i < nameLen; ++i) {
-                const uint8_t c = p[nameLenOff + 1 + i];
-                if (c >= 0x20 && c != 0x7F) m.clientName.push_back(char(c));
-            }
+    m.maxWidth = GetU16(p + 4);
+    m.maxHeight = GetU16(p + 6);
+    m.features = GetU16(p + 8);
+    m.sourceId = p[10];
+    size_t nameLen = p[11];
+    if (nameLen > kMaxClientNameBytes) nameLen = 0;
+    if (nameLen && payload.size() >= kHelloFixedBytes + nameLen) {
+        m.clientName.reserve(nameLen);
+        for (size_t i = 0; i < nameLen; ++i) {
+            const uint8_t c = p[kHelloFixedBytes + i];
+            if (c >= 0x20 && c != 0x7F) m.clientName.push_back(char(c));
         }
     }
     return m;
-}
-
-std::string ParseListSourcesPasscode(std::span<const uint8_t> payload) {
-    if (payload.size() < kPasscodeDigits) return {};
-    const std::string_view code(reinterpret_cast<const char*>(payload.data()), kPasscodeDigits);
-    return IsValidPasscode(code) ? std::string(code) : std::string();
 }
 
 size_t ParseSourceList(std::span<const uint8_t> payload, std::span<SourceInfo> out) {
@@ -482,21 +457,36 @@ size_t ParseSourceList(std::span<const uint8_t> payload, std::span<SourceInfo> o
     return written;
 }
 
+std::string ParseSourceListHostName(std::span<const uint8_t> payload) {
+    if (payload.empty()) return {};
+    constexpr size_t rec = 6;
+    constexpr size_t lenOff = 5;
+    size_t off = 1;
+    for (size_t i = 0; i < payload[0]; ++i) {
+        if (off + rec > payload.size()) return {};
+        off += rec + payload[off + lenOff];
+    }
+    if (off >= payload.size()) return {};
+    const size_t nameLen = payload[off];
+    if (nameLen > kMaxClientNameBytes || off + 1 + nameLen > payload.size()) return {};
+    std::string name(reinterpret_cast<const char*>(payload.data() + off + 1), nameLen);
+    for (char& c : name)
+        if (uint8_t(c) < 0x20 || uint8_t(c) == 0x7F) c = ' ';
+    return name;
+}
+
 std::optional<HelloAck> ParseHelloAck(std::span<const uint8_t> payload) {
-    if (payload.size() < 22) return std::nullopt;
+    if (payload.size() < kHelloAckBytes) return std::nullopt;
     const uint8_t* p = payload.data();
+    if (p[4] > 1 || p[14] > uint8_t(RejectReason::Busy)) return std::nullopt;
     HelloAck m;
     m.sessionId = GetU32(p);
-    if (p[4] != uint8_t(Codec::H264) && p[4] != uint8_t(Codec::Rejected)) return std::nullopt;
-    m.codec = Codec(p[4]);
+    m.rejected = p[4] != 0;
     m.width = GetU16(p + 5);
     m.height = GetU16(p + 7);
     m.fps = p[9];
     m.bitrateBps = GetU32(p + 10);
-    m.timebaseUs = GetU64(p + 14);
-
-    if (payload.size() >= 25 && p[24] <= uint8_t(RejectReason::WrongPasscode))
-        m.reason = RejectReason(p[24]);
+    m.reason = RejectReason(p[14]);
     return m;
 }
 
@@ -507,21 +497,19 @@ std::optional<PingPong> ParsePingPong(std::span<const uint8_t> payload) {
 }
 
 std::optional<Feedback> ParseFeedback(std::span<const uint8_t> payload) {
-    if (payload.size() < 9) return std::nullopt;
+    if (payload.size() < kFeedbackBytes) return std::nullopt;
     const uint8_t* p = payload.data();
     Feedback m;
-    m.lostFrames = GetU16(p);
-    m.lossPct = p[2];
-    m.rttMs = GetU16(p + 3);
-    m.recvBitrateKbps = GetU32(p + 5);
+    m.lossPct = p[0];
+    m.rttMs = GetU16(p + 1);
+    m.recvBitrateKbps = GetU32(p + 3);
     return m;
 }
 
 std::optional<Reconfig> ParseReconfig(std::span<const uint8_t> payload) {
-    if (payload.size() < 8) return std::nullopt;
+    if (payload.size() < kReconfigBytes) return std::nullopt;
     const uint8_t* p = payload.data();
-    const uint8_t fps = payload.size() >= 9 ? p[8] : 0;
-    return Reconfig{GetU16(p), GetU16(p + 2), GetU32(p + 4), fps};
+    return Reconfig{GetU16(p), GetU16(p + 2), GetU32(p + 4), p[8]};
 }
 
 std::optional<bool> ParseSetFocus(std::span<const uint8_t> payload) {
@@ -666,7 +654,7 @@ PacketKind ClassifyPacket(std::span<const uint8_t> datagram) {
     if (datagram.empty()) return PacketKind::Unknown;
     constexpr uint8_t kQuicHeaderBits = 0xC0;
     if ((datagram[0] & kQuicHeaderBits) != 0) return PacketKind::Quic;
-    if (datagram[0] == 0 || datagram[0] > kProtocolVersion) return PacketKind::Unknown;
+    if (datagram[0] != kProtocolVersion) return PacketKind::Unknown;
     if (datagram.size() < kCommonHeaderSize) return PacketKind::Unknown;
     return PacketKind::Deskhub;
 }
@@ -686,7 +674,7 @@ TermSize ClampTermSize(TermSize size) {
 }
 
 size_t BuildTermOpen(std::span<uint8_t> out, const TermOpen& m) {
-    constexpr size_t kFixed = 13;
+    constexpr size_t kFixed = 9;
     const size_t nameLen = Utf8TruncLen(m.clientName, kMaxClientNameBytes);
     const size_t total = WriteCommon(out, MsgType::TermOpen, 0, Chan::Terminal, 0,
         kFixed + nameLen);
@@ -696,10 +684,7 @@ size_t BuildTermOpen(std::span<uint8_t> out, const TermOpen& m) {
     PutU16(p, size.cols);
     PutU16(p + 2, size.rows);
     PutU32(p + 4, m.resumeId);
-    const bool hasPasscode = IsValidPasscode(m.passcode);
-    for (size_t i = 0; i < kPasscodeDigits; ++i)
-        p[8 + i] = hasPasscode ? uint8_t(m.passcode[i]) : 0;
-    p[12] = uint8_t(nameLen);
+    p[8] = uint8_t(nameLen);
     if (nameLen) std::memcpy(p + kFixed, m.clientName.data(), nameLen);
     return total;
 }
@@ -747,7 +732,7 @@ size_t BuildTermExit(std::span<uint8_t> out, uint32_t termId, int32_t exitCode) 
 }
 
 std::optional<TermOpen> ParseTermOpen(std::span<const uint8_t> payload) {
-    constexpr size_t kFixed = 13;
+    constexpr size_t kFixed = 9;
     if (payload.size() < kFixed) return std::nullopt;
     const uint8_t* p = payload.data();
     TermOpen m;
@@ -755,9 +740,7 @@ std::optional<TermOpen> ParseTermOpen(std::span<const uint8_t> payload) {
     m.size.rows = GetU16(p + 2);
     if (!IsValidTermSize(m.size)) return std::nullopt;
     m.resumeId = GetU32(p + 4);
-    const std::string_view code(reinterpret_cast<const char*>(p + 8), kPasscodeDigits);
-    if (IsValidPasscode(code)) m.passcode = code;
-    size_t nameLen = p[12];
+    size_t nameLen = p[8];
     if (nameLen > kMaxClientNameBytes) nameLen = 0;
     if (nameLen && payload.size() >= kFixed + nameLen) {
         m.clientName.reserve(nameLen);
@@ -785,6 +768,64 @@ std::optional<TermSize> ParseTermResize(std::span<const uint8_t> payload) {
     const TermSize size{GetU16(payload.data()), GetU16(payload.data() + 2)};
     if (!IsValidTermSize(size)) return std::nullopt;
     return size;
+}
+
+size_t BuildTermList(std::span<uint8_t> out) {
+    return WriteCommon(out, MsgType::TermList, 0, Chan::Terminal, 0, 0);
+}
+
+size_t BuildTermListAck(std::span<uint8_t> out, const TermSessionList& m) {
+    const size_t count =
+        m.sessions.size() < kMaxTermListEntries ? m.sessions.size() : kMaxTermListEntries;
+    size_t payload = 2;
+    for (size_t i = 0; i < count; ++i)
+        payload += kTermListEntryFixedBytes +
+                   Utf8TruncLen(m.sessions[i].clientName, kMaxClientNameBytes);
+    const size_t total = WriteCommon(out, MsgType::TermListAck, 0, Chan::Terminal, 0, payload);
+    if (!total) return 0;
+    uint8_t* p = out.data() + kCommonHeaderSize;
+    PutU16(p, uint16_t(count));
+    p += 2;
+    for (size_t i = 0; i < count; ++i) {
+        const TermSessionEntry& e = m.sessions[i];
+        const TermSize size = ClampTermSize(e.size);
+        const size_t nameLen = Utf8TruncLen(e.clientName, kMaxClientNameBytes);
+        PutU32(p, e.termId);
+        p[4] = uint8_t(e.state > TerminalState::Local ? TerminalState::Live : e.state);
+        PutU16(p + 5, size.cols);
+        PutU16(p + 7, size.rows);
+        p[9] = uint8_t(nameLen);
+        std::memcpy(p + kTermListEntryFixedBytes, e.clientName.data(), nameLen);
+        p += kTermListEntryFixedBytes + nameLen;
+    }
+    return total;
+}
+
+std::optional<TermSessionList> ParseTermListAck(std::span<const uint8_t> payload) {
+    if (payload.size() < 2) return std::nullopt;
+    const size_t count = GetU16(payload.data());
+    if (count > kMaxTermListEntries) return std::nullopt;
+    TermSessionList m;
+    m.sessions.reserve(count);
+    std::span<const uint8_t> rest = payload.subspan(2);
+    for (size_t i = 0; i < count; ++i) {
+        if (rest.size() < kTermListEntryFixedBytes) return std::nullopt;
+        if (rest[4] > uint8_t(TerminalState::Local)) return std::nullopt;
+        const TermSize size{GetU16(rest.data() + 5), GetU16(rest.data() + 7)};
+        if (!IsValidTermSize(size)) return std::nullopt;
+        const size_t nameLen = rest[9];
+        if (nameLen > kMaxClientNameBytes || nameLen > rest.size() - kTermListEntryFixedBytes)
+            return std::nullopt;
+        TermSessionEntry e;
+        e.termId = GetU32(rest.data());
+        e.state = TerminalState(rest[4]);
+        e.size = size;
+        e.clientName.assign(
+            reinterpret_cast<const char*>(rest.data() + kTermListEntryFixedBytes), nameLen);
+        m.sessions.push_back(std::move(e));
+        rest = rest.subspan(kTermListEntryFixedBytes + nameLen);
+    }
+    return m;
 }
 
 std::optional<int32_t> ParseTermExit(std::span<const uint8_t> payload) {

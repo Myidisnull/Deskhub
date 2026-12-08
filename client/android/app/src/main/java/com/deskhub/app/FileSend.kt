@@ -16,13 +16,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -117,16 +115,11 @@ interface FileSendDriver {
 
     fun error(): String
 
-    fun changedKeyFingerprint(): String
-
-    fun acceptChangedKey(): Boolean
-
     fun release()
 }
 
 class StandaloneFileSendDriver(
     private val address: String,
-    private val passcode: String,
     private val deviceName: String,
 ) : FileSendDriver {
     private var handle = 0L
@@ -136,7 +129,7 @@ class StandaloneFileSendDriver(
         release()
         lastError = NativeClient.sendCheck(paths)
         if (lastError.isNotEmpty()) return false
-        handle = NativeClient.sendStart(address, passcode, deviceName, paths)
+        handle = NativeClient.sendStart(address, deviceName, paths)
         if (handle == 0L) {
             lastError = NativeClient.couldNotConnect(address)
             return false
@@ -152,10 +145,6 @@ class StandaloneFileSendDriver(
         if (handle == 0L) NativeClient.Transfer() else NativeClient.sendSnapshot(handle)
 
     override fun error(): String = lastError
-
-    override fun changedKeyFingerprint(): String = if (handle == 0L) "" else NativeClient.sendChangedKey(handle)
-
-    override fun acceptChangedKey(): Boolean = handle != 0L && NativeClient.sendAcceptKey(handle)
 
     override fun release() {
         if (handle != 0L) NativeClient.sendStop(handle)
@@ -183,7 +172,6 @@ fun FileSendScreen(
     var history by remember { mutableStateOf(emptyList<SentRow>()) }
     var settled by remember { mutableStateOf(true) }
     var staging by remember { mutableStateOf(false) }
-    var keyFingerprint by remember { mutableStateOf("") }
 
     val settleNow = {
         if (!settled && (transfer.done || transfer.failed)) {
@@ -236,13 +224,6 @@ fun FileSendScreen(
 
     LaunchedEffect(transfer.active) {
         if (!transfer.active) {
-            if (!settled && transfer.failed) {
-                val fingerprint = driver.changedKeyFingerprint()
-                if (fingerprint.isNotEmpty()) {
-                    keyFingerprint = fingerprint
-                    return@LaunchedEffect
-                }
-            }
             settleNow()
             return@LaunchedEffect
         }
@@ -365,40 +346,6 @@ fun FileSendScreen(
                 }
             }
         }
-    }
-
-    if (keyFingerprint.isNotEmpty()) {
-        AlertDialog(
-            onDismissRequest = {},
-            title = { Text(NativeClient.string(NativeClient.STR_TRUST_CHANGED_TITLE)) },
-            text = {
-                Text(
-                    NativeClient.string(NativeClient.STR_TRUST_CHANGED_BODY) + "\n\n" +
-                        NativeClient.string(NativeClient.STR_TRUST_FINGERPRINT_LABEL) + " " +
-                        keyFingerprint,
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        keyFingerprint = ""
-                        if (driver.acceptChangedKey()) {
-                            transfer = NativeClient.Transfer(active = true)
-                        } else {
-                            settleNow()
-                        }
-                    },
-                ) { Text(NativeClient.string(NativeClient.STR_TRUST_ACCEPT)) }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        keyFingerprint = ""
-                        settleNow()
-                    },
-                ) { Text(NativeClient.string(NativeClient.STR_TRUST_REJECT)) }
-            },
-        )
     }
 }
 

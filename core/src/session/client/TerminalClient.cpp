@@ -10,27 +10,36 @@ void TerminalClient::Emit(size_t written) {
 void TerminalClient::SendOpen() {
     TermOpen open;
     open.size = size_;
+    sentSize_ = size_;
     open.resumeId = termId_;
-    open.passcode = passcode_;
     open.clientName = clientName_;
     Emit(BuildTermOpen(buf_, open));
 }
 
-void TerminalClient::Open(std::string passcode, TermSize size, std::string clientName) {
-    passcode_ = std::move(passcode);
+void TerminalClient::Open(TermSize size, std::string clientName) {
     clientName_ = std::move(clientName);
     size_ = ClampTermSize(size);
     termId_ = 0;
-    reason_ = TermReason::Accepted;
     state_ = TerminalClientState::Opening;
     SendOpen();
 }
 
 void TerminalClient::Reattach() {
-    if (termId_ == 0) return;
+    Resume(termId_, size_);
+}
+
+void TerminalClient::Resume(uint32_t termId, TermSize size) {
+    if (termId == 0 || state_ == TerminalClientState::Closed) return;
+    if (state_ == TerminalClientState::Open) return;
+    size_ = ClampTermSize(size);
+    termId_ = termId;
     state_ = TerminalClientState::Reattaching;
-    reason_ = TermReason::Accepted;
     SendOpen();
+}
+
+void TerminalClient::RequestList() {
+    if (state_ == TerminalClientState::Closed) return;
+    Emit(BuildTermList(buf_));
 }
 
 void TerminalClient::SendInput(std::span<const uint8_t> bytes) {
@@ -48,6 +57,14 @@ void TerminalClient::Resize(TermSize size) {
     size_ = clamped;
     if (state_ != TerminalClientState::Open) return;
     Emit(BuildTermResize(buf_, termId_, size_));
+}
+
+void TerminalClient::CloseSession(uint32_t termId) {
+    if (termId == 0 || state_ == TerminalClientState::Closed) return;
+    Emit(BuildTermClose(buf_, termId));
+    if (termId != termId_) return;
+    termId_ = 0;
+    state_ = TerminalClientState::Closed;
 }
 
 void TerminalClient::Close() {
@@ -70,10 +87,11 @@ void TerminalClient::HandleMessage(std::span<const uint8_t> message) {
         case MsgType::TermOpenAck: {
             const std::optional<TermOpenAck> ack = ParseTermOpenAck(payload);
             if (!ack) return;
+            const bool hostSharesNoTerminal =
+                ack->reason == TermReason::NotShared && state_ == TerminalClientState::Idle;
             if (state_ != TerminalClientState::Opening &&
-                state_ != TerminalClientState::Reattaching)
+                state_ != TerminalClientState::Reattaching && !hostSharesNoTerminal)
                 return;
-            reason_ = ack->reason;
             if (ack->reason != TermReason::Accepted || ack->termId == 0) {
                 const bool hostMayNotHaveNoticedTheDropYet =
                     state_ == TerminalClientState::Reattaching &&
@@ -84,12 +102,21 @@ void TerminalClient::HandleMessage(std::span<const uint8_t> message) {
                     termId_ = 0;
                     state_ = TerminalClientState::Refused;
                 }
-                if (cb_.onRefused) cb_.onRefused(reason_);
+                if (cb_.onRefused) cb_.onRefused(ack->reason);
                 return;
             }
             termId_ = ack->termId;
             state_ = TerminalClientState::Open;
+            if (size_ != sentSize_) Emit(BuildTermResize(buf_, termId_, size_));
             if (cb_.onOpened) cb_.onOpened(*ack);
+            return;
+        }
+        case MsgType::TermListAck: {
+            if (state_ == TerminalClientState::Closed) return;
+            const std::optional<TermSessionList> list = ParseTermListAck(payload);
+            if (!list) return;
+            sessions_ = *list;
+            if (cb_.onSessions) cb_.onSessions(sessions_);
             return;
         }
         case MsgType::TermData:

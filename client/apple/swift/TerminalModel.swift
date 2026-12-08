@@ -1,70 +1,56 @@
 import Foundation
 import Observation
 
-nonisolated enum TermKeyCode {
-    static let char: Int32 = 0
-    static let enter: Int32 = 1
-    static let backspace: Int32 = 2
-    static let tab: Int32 = 3
-    static let escape: Int32 = 4
-    static let up: Int32 = 5
-    static let down: Int32 = 6
-    static let right: Int32 = 7
-    static let left: Int32 = 8
-    static let home: Int32 = 9
-    static let end: Int32 = 10
-    static let pageUp: Int32 = 11
-    static let pageDown: Int32 = 12
-    static let insert: Int32 = 13
-    static let delete: Int32 = 14
-    static let f1: Int32 = 15
-}
-
-struct TerminalGridSnapshot {
-    var rows = 0
-    var cols = 0
-    var cursorRow = 0
-    var cursorCol = 0
-    var cursorVisible = false
-    var revision: UInt64 = 0
-    var scrollbackRows = 0
-    var scrollOffset = 0
-    var cells: [DHTermCell] = []
-
-    func cell(_ row: Int, _ col: Int) -> DHTermCell {
-        cells[row * cols + col]
-    }
-}
-
-@MainActor protocol TerminalFeed {
-    var state: Int32 { get }
-    var message: String { get }
-    var trustVerdict: Int32 { get }
-    var fingerprint: String { get }
-
-    func answerTrust(_ accept: Bool)
-    func grid(
-        scrollOffset: UInt32, into cells: UnsafeMutablePointer<DHTermCell>?, capacity: UInt32,
-        info: inout DHTermGrid
-    ) -> Bool
-    func sendKey(_ key: Int32, codepoint: UInt32, shift: Bool, alt: Bool, ctrl: Bool)
-    func sendText(_ text: String)
-    func paste(_ text: String)
-    func resize(cols: UInt16, rows: UInt16)
-    func stop()
-}
-
 @MainActor
 final class RemoteTerminalFeed: TerminalFeed {
     private var handle: OpaquePointer?
 
-    init?(address: String, passcode: String, cols: UInt16, rows: UInt16) {
+    init?(address: String, cols: UInt16, rows: UInt16, picker: Bool = true) {
         var callbacks = DHTermCallbacks()
         callbacks.onTrustAsked = { _, _, _ in }
-        guard let opened = dh_term_open(address, passcode, cols, rows, &callbacks) else {
-            return nil
-        }
+        let opened = picker
+            ? dh_term_open_deferred(address, cols, rows, &callbacks)
+            : dh_term_open(address, cols, rows, &callbacks)
+        guard let opened else { return nil }
         handle = opened
+    }
+
+    var shellsKnown: Bool {
+        guard let handle else { return false }
+        return dh_term_sessions_known(handle)
+    }
+
+    var shells: [ShellRow] {
+        guard let handle else { return [] }
+        var rows: [ShellRow] = []
+        var info = DHTermSessionInfo()
+        for index in 0 ..< dh_term_session_count(handle) {
+            guard dh_term_session_info(handle, index, &info) else { continue }
+            rows.append(
+                ShellRow(
+                    id: info.termId,
+                    line: DeskhubClient.text(of: &info.line),
+                    resumable: info.resumable,
+                    closable: info.closable
+                )
+            )
+        }
+        return rows
+    }
+
+    func resumeShell(_ termId: UInt32) {
+        guard let handle else { return }
+        dh_term_resume(handle, termId)
+    }
+
+    func closeShell(_ termId: UInt32) {
+        guard let handle else { return }
+        dh_term_close_session(handle, termId)
+    }
+
+    func openFreshShell() {
+        guard let handle else { return }
+        dh_term_open_new(handle)
     }
 
     var state: Int32 {
@@ -75,25 +61,6 @@ final class RemoteTerminalFeed: TerminalFeed {
     var message: String {
         guard let handle else { return "" }
         return DeskhubClient.buffered(512) { dh_term_message(handle, $0, $1) }
-    }
-
-    var trustVerdict: Int32 {
-        guard let handle else { return 0 }
-        return dh_term_verdict(handle)
-    }
-
-    var fingerprint: String {
-        guard let handle else { return "" }
-        return DeskhubClient.buffered(128) { dh_term_fingerprint(handle, $0, $1) }
-    }
-
-    func answerTrust(_ accept: Bool) {
-        guard let handle else { return }
-        if accept {
-            dh_term_accept_key(handle)
-        } else {
-            dh_term_reject_key(handle)
-        }
     }
 
     func grid(
@@ -107,16 +74,6 @@ final class RemoteTerminalFeed: TerminalFeed {
     func sendKey(_ key: Int32, codepoint: UInt32, shift: Bool, alt: Bool, ctrl: Bool) {
         guard let handle else { return }
         dh_term_send_key(handle, key, codepoint, shift, alt, ctrl)
-    }
-
-    func sendText(_ text: String) {
-        guard let handle else { return }
-        dh_term_send_text(handle, text)
-    }
-
-    func paste(_ text: String) {
-        guard let handle else { return }
-        dh_term_paste(handle, text)
     }
 
     func resize(cols: UInt16, rows: UInt16) {
@@ -133,9 +90,7 @@ final class RemoteTerminalFeed: TerminalFeed {
 
 @MainActor @Observable
 final class TerminalModel {
-    static let deciding: Int32 = 2
     static let live: Int32 = 4
-    static let refused: Int32 = 6
     static let ended: Int32 = 8
 
     private var feed: (any TerminalFeed)?
@@ -147,24 +102,47 @@ final class TerminalModel {
     var state: Int32 = 0
     var message = ""
     var grid = TerminalGridSnapshot()
-    var askingTrust = false
-    var trustChanged = false
-    var trustFingerprint = ""
+    var shells: [ShellRow] = []
+    var showingPicker = false
+    private var pickerSettled = false
     var latchCtrl = false
     var latchAlt = false
     private(set) var scrollOffset = 0
 
-    var finished: Bool { state >= TerminalModel.refused }
-
-    func open(address: String, passcode: String, cols: UInt16 = 100, rows: UInt16 = 30) -> Bool {
+    func open(address: String, cols: UInt16 = 100, rows: UInt16 = 30) -> Bool {
         stop()
-        guard let opened = RemoteTerminalFeed(
-            address: address, passcode: passcode, cols: cols, rows: rows
-        ) else {
+        guard let opened = RemoteTerminalFeed(address: address, cols: cols, rows: rows) else {
             return false
         }
         attach(opened)
         return true
+    }
+
+    func resumeShell(_ termId: UInt32) {
+        showingPicker = false
+        feed?.resumeShell(termId)
+    }
+
+    func closeShell(_ termId: UInt32) {
+        feed?.closeShell(termId)
+    }
+
+    func openFreshShell() {
+        showingPicker = false
+        feed?.openFreshShell()
+    }
+
+    private func refreshShells() {
+        guard let feed, showingPicker || !pickerSettled else { return }
+        let rows = feed.shells
+        if rows != shells { shells = rows }
+        guard !pickerSettled, feed.shellsKnown else { return }
+        pickerSettled = true
+        if rows.isEmpty {
+            feed.openFreshShell()
+        } else {
+            showingPicker = true
+        }
     }
 
     func attach(_ source: any TerminalFeed) {
@@ -174,6 +152,9 @@ final class TerminalModel {
         lastOffset = -1
         lastScrollbackRows = 0
         scrollOffset = 0
+        shells = []
+        showingPicker = false
+        pickerSettled = false
         startPolling()
     }
 
@@ -197,11 +178,9 @@ final class TerminalModel {
         feed?.stop()
         feed = nil
         state = 0
-    }
-
-    func answerTrust(_ accept: Bool) {
-        askingTrust = false
-        feed?.answerTrust(accept)
+        shells = []
+        showingPicker = false
+        pickerSettled = false
     }
 
     func typeChar(_ codepoint: UInt32) {
@@ -230,18 +209,6 @@ final class TerminalModel {
         feed?.sendKey(key, codepoint: codepoint, shift: shift, alt: alt, ctrl: ctrl)
     }
 
-    func sendText(_ text: String) {
-        guard !text.isEmpty else { return }
-        scrollToBottom()
-        feed?.sendText(text)
-    }
-
-    func paste(_ text: String) {
-        guard !text.isEmpty else { return }
-        scrollToBottom()
-        feed?.paste(text)
-    }
-
     func resize(cols: Int, rows: Int) {
         guard cols > 0, rows > 0 else { return }
         feed?.resize(cols: UInt16(clamping: cols), rows: UInt16(clamping: rows))
@@ -259,12 +226,7 @@ final class TerminalModel {
         guard let feed else { return }
         state = feed.state
         message = feed.message
-
-        if state == TerminalModel.deciding, !askingTrust {
-            trustChanged = feed.trustVerdict == 2
-            trustFingerprint = feed.fingerprint
-            askingTrust = true
-        }
+        refreshShells()
 
         var info = DHTermGrid()
         _ = feed.grid(scrollOffset: UInt32(scrollOffset), into: nil, capacity: 0, info: &info)
@@ -294,7 +256,6 @@ final class TerminalModel {
             cursorRow: Int(info.cursorRow),
             cursorCol: Int(info.cursorCol),
             cursorVisible: info.cursorVisible,
-            revision: info.revision,
             scrollbackRows: Int(info.scrollbackRows),
             scrollOffset: scrollOffset,
             cells: Array(cells.prefix(needed))

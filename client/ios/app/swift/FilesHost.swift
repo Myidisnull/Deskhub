@@ -6,8 +6,6 @@ import UserNotifications
 final class FilesHost {
     static let shared = FilesHost()
 
-    let pairing = PairingAskModel()
-
     private(set) var receiving = false
     @ObservationIgnored private var activeSettings = ""
 
@@ -16,7 +14,6 @@ final class FilesHost {
     func run() async {
         while !Task.isCancelled {
             sync()
-            if receiving { pairing.drain() }
             let delivered = await ReceivedFiles.sweep(
                 keepPartFiles: receiving || BroadcastStatus.broadcastProcessAlive
             )
@@ -25,23 +22,15 @@ final class FilesHost {
         }
     }
 
-    static func askNotificationConsent() {
-        let center = UNUserNotificationCenter.current()
-        center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
-    }
-
     private static func notifyArrived(_ names: [String]) {
-        let content = UNMutableNotificationContent()
-        content.title = DeskhubClient.string(DHStrTransferArrivedTitle)
-        content.body = names.joined(separator: ", ")
-        let request = UNNotificationRequest(
-            identifier: UUID().uuidString, content: content, trigger: nil
+        SystemNotifications.post(
+            identifier: UUID().uuidString,
+            title: DeskhubClient.string(DHStrTransferArrivedTitle),
+            body: names.joined(separator: ", ")
         )
-        UNUserNotificationCenter.current().add(request)
     }
 
     func stop() {
-        pairing.clear()
         guard receiving else { return }
         dh_share_stop()
         receiving = false
@@ -56,8 +45,7 @@ final class FilesHost {
     }
 
     private static func settingsSignature() -> String {
-        let stored = dh_settings_load()
-        return DeskhubClient.cString(stored.passcode) + "@" + String(stored.port)
+        String(dh_settings_load().port)
     }
 
     private func start() {
@@ -66,10 +54,7 @@ final class FilesHost {
         ReceivedFiles.removeStaleParts()
         dh_set_transfer_dir(dir.path)
         let stored = dh_settings_load()
-        let passcode = DeskhubClient.cString(stored.passcode)
-        receiving = dh_share_start(
-            nil, 0, 0, 0, 0, UInt16(stored.port), false, passcode, false, true
-        )
+        receiving = dh_share_start(nil, 0, 0, 0, 0, UInt16(stored.port), false, false, true)
         if receiving { activeSettings = FilesHost.settingsSignature() }
     }
 }

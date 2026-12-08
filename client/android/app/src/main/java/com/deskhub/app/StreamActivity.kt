@@ -91,7 +91,6 @@ class StreamActivity : ComponentActivity() {
     private var currentSourceId by mutableIntStateOf(0)
     private var sources: List<NativeClient.Source> = emptyList()
     private var address = ""
-    private var passcode = ""
 
     private val holderCallback =
         object : SurfaceHolder.Callback {
@@ -119,22 +118,20 @@ class StreamActivity : ComponentActivity() {
         }
 
         address = intent.getStringExtra("addr").orEmpty()
-        passcode = intent.getStringExtra("passcode").orEmpty()
         currentSourceId = intent.getIntExtra("source", 0)
         sources = readSources(intent)
         screenPx = NativeClient.screenSizePx(this)
+        NativeClient.setAudioMuted(false)
         session =
             NativeClient.nativeStart(
                 address,
                 currentSourceId,
                 screenPx.first,
                 screenPx.second,
-                passcode,
             )
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                PairingPrompt()
                 StreamScreen(
                     address = address,
                     sessionKey = session,
@@ -171,7 +168,6 @@ class StreamActivity : ComponentActivity() {
                 sourceId,
                 screenPx.first,
                 screenPx.second,
-                passcode,
             )
     }
 
@@ -203,7 +199,6 @@ private fun StreamScreen(
     var endReason by remember { mutableStateOf("") }
     var videoW by remember { mutableIntStateOf(0) }
     var videoH by remember { mutableIntStateOf(0) }
-    var trustAsk by remember { mutableStateOf<Pair<Int, String>?>(null) }
 
     DisposableEffect(sessionKey) {
         sessionPhase = NativeClient.PHASE_IDLE
@@ -211,7 +206,6 @@ private fun StreamScreen(
         endReason = ""
         videoW = 0
         videoH = 0
-        trustAsk = null
         if (!started) return@DisposableEffect onDispose {}
         val listener =
             object : NativeClient.SessionListener {
@@ -234,13 +228,6 @@ private fun StreamScreen(
                 override fun onEnded(reason: String) {
                     endReason = reason
                     sessionPhase = NativeClient.PHASE_ENDED
-                }
-
-                override fun onTrustAsked(
-                    verdict: Int,
-                    fingerprint: String,
-                ) {
-                    trustAsk = verdict to fingerprint
                 }
             }
         NativeClient.sessionListener = listener
@@ -272,61 +259,6 @@ private fun StreamScreen(
         }
     }
 
-    trustAsk?.let { (verdict, fingerprint) ->
-        val changed = verdict == NativeClient.TRUST_CHANGED
-        AlertDialog(
-            onDismissRequest = {
-                NativeClient.rejectKey()
-                trustAsk = null
-            },
-            title = {
-                Text(
-                    NativeClient.string(
-                        if (changed) {
-                            NativeClient.STR_TRUST_CHANGED_TITLE
-                        } else {
-                            NativeClient.STR_TRUST_NEW_HOST_TITLE
-                        },
-                    ),
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(
-                        NativeClient.string(
-                            if (changed) {
-                                NativeClient.STR_TRUST_CHANGED_BODY
-                            } else {
-                                NativeClient.STR_TRUST_NEW_HOST_BODY
-                            },
-                        ),
-                    )
-                    Text(
-                        "${NativeClient.string(NativeClient.STR_TRUST_FINGERPRINT_LABEL)} " +
-                            fingerprint,
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        NativeClient.acceptKey()
-                        trustAsk = null
-                    },
-                ) { Text(NativeClient.string(NativeClient.STR_TRUST_ACCEPT)) }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        NativeClient.rejectKey()
-                        trustAsk = null
-                    },
-                ) { Text(NativeClient.string(NativeClient.STR_TRUST_REJECT)) }
-            },
-        )
-    }
-
     val appContext = LocalContext.current.applicationContext
     LaunchedEffect(sessionKey, streaming) {
         if (!streaming || !NativeClient.clipboardSync()) return@LaunchedEffect
@@ -338,6 +270,8 @@ private fun StreamScreen(
     }
 
     var keyboardOn by remember { mutableStateOf(false) }
+    val playsSound = remember { NativeClient.playAudio() }
+    var soundMuted by remember { mutableStateOf(false) }
     var keyView by remember { mutableStateOf<KeyInputView?>(null) }
     LaunchedEffect(keyboardOn) {
         val v = keyView ?: return@LaunchedEffect
@@ -543,9 +477,15 @@ private fun StreamScreen(
                     statusLine = statusLine,
                     streaming = streaming,
                     keyboardOn = keyboardOn,
+                    playsSound = playsSound,
+                    soundMuted = soundMuted,
                     sources = sources,
                     currentSourceId = currentSourceId,
                     onToggleKeyboard = { keyboardOn = !keyboardOn },
+                    onToggleSound = {
+                        soundMuted = !soundMuted
+                        NativeClient.setAudioMuted(soundMuted)
+                    },
                     onSwitchSource = onSwitchSource,
                     onCollapse = { controlsOpen = false },
                 )
@@ -675,9 +615,12 @@ private fun ControlPanel(
     statusLine: String,
     streaming: Boolean,
     keyboardOn: Boolean,
+    playsSound: Boolean,
+    soundMuted: Boolean,
     sources: List<NativeClient.Source>,
     currentSourceId: Int,
     onToggleKeyboard: () -> Unit,
+    onToggleSound: () -> Unit,
     onSwitchSource: (Int) -> Unit,
     onCollapse: () -> Unit,
 ) {
@@ -755,6 +698,9 @@ private fun ControlPanel(
         ) {
             OutlinedButton(onClick = onToggleKeyboard, enabled = streaming) {
                 Text(if (keyboardOn) "Hide keyboard" else "Keyboard")
+            }
+            if (playsSound) {
+                OutlinedButton(onClick = onToggleSound) { Text(NativeClient.soundButtonLabel(soundMuted)) }
             }
             if (sources.size > 1) {
                 OutlinedButton(onClick = { pickerOpen = true }) { Text("Display") }

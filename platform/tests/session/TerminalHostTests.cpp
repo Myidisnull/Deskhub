@@ -5,6 +5,7 @@
 #include "deskhub/session/client/TerminalClient.h"
 #include "deskhub/terminal/KeyEncoder.h"
 #include "deskhub/terminal/Screen.h"
+#include "deskhub/ui/Strings.h"
 #include "deskhubp/net/QuicEndpoint.h"
 #include "deskhubp/net/SessionTransport.h"
 #include "deskhubp/auth/AuthNegotiation.h"
@@ -12,14 +13,13 @@
 #include "deskhubp/client/TerminalViewer.h"
 #include "deskhubp/system/TrustStoreFile.h"
 #include "deskhubp/system/AppDataFile.h"
-#include "deskhubp/system/PairedDevicesFile.h"
+#include "deskhubp/system/AuthorizedKeysFile.h"
 #include "deskhubp/system/Clock.h"
 
 #include <atomic>
 #include <cstdio>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -30,6 +30,7 @@ namespace {
 constexpr uint16_t kTestPort = 47793;
 constexpr int kMaxRounds = 2000;
 constexpr uint32_t kPollWaitMs = 2;
+constexpr int kCursorSettleTimeoutMs = 5000;
 
 struct Viewer {
     deskhubp::QuicEndpoint endpoint{};
@@ -41,6 +42,7 @@ struct Viewer {
     std::vector<deskhub::TermReason> refusals{};
     std::vector<int32_t> exits{};
     size_t opens = 0;
+    deskhub::TermSessionList listed{};
     bool resumed = false;
 
     std::unique_ptr<deskhub::TerminalClient> client{};
@@ -57,13 +59,15 @@ struct Viewer {
             pending.insert(pending.end(), record.begin(), record.end());
     }
 
-    void BeginAuth(const deskhubp::HostIdentity& own, const deskhub::Fingerprint& hostKey,
-        std::string passcode) {
+    void BeginAuth(const deskhubp::HostIdentity& own, const deskhub::Fingerprint& hostKey) {
         deskhubp::ClientAuthConfig config;
         config.identity = own;
-        config.passcode = std::move(passcode);
         config.hostFingerprint = hostKey;
         config.clientName = "test-client";
+        const auto sessionId = endpoint.ExportAuthSessionId(conn);
+        Check(sessionId.has_value(), "the terminal client can export its QUIC session ID");
+        if (!sessionId) return;
+        config.sessionId = *sessionId;
         auth = std::make_unique<deskhubp::ClientAuth>();
         auth->Configure(std::move(config));
 
@@ -86,7 +90,7 @@ struct Viewer {
             const std::optional<deskhub::AuthResponse> response = auth->Answer(*challenge);
             if (!response) {
                 authSettled = true;
-                authCode = deskhub::AuthResultCode::WrongPasscode;
+                authCode = deskhub::AuthResultCode::NotPaired;
                 return true;
             }
             std::vector<uint8_t> out(deskhub::kMaxRecordSize);
@@ -124,6 +128,7 @@ struct Viewer {
             resumed = ack.resumed;
         };
         cb.onRefused = [this](deskhub::TermReason reason) { refusals.push_back(reason); };
+        cb.onSessions = [this](const deskhub::TermSessionList& list) { listed = list; };
         cb.onExit = [this](int32_t code) { exits.push_back(code); };
         client = std::make_unique<deskhub::TerminalClient>(std::move(cb));
     }
@@ -174,33 +179,22 @@ struct HostRig {
     deskhubp::TerminalHost term{};
     std::thread pump{};
     std::atomic<bool> stopFlag{false};
-    std::mutex mutex{};
-    std::vector<deskhubp::PairingRequest> asks{};
-    std::vector<std::pair<uint64_t, bool>> answers{};
 
     ~HostRig() {
         Stop();
     }
 
     bool Start(const deskhubp::HostIdentity& identity, uint16_t port,
-        const std::string& passcode, std::vector<std::string>* audit = nullptr) {
+        std::vector<std::string>* audit = nullptr) {
         sock.SetRecvTimeout(1);
         deskhubp::QuicSettings settings;
-        settings.certPemPath = identity.certPath;
+        settings.certPem = deskhubp::TransportCertificatePem(identity);
         settings.keyPemPath = identity.keyPath;
         if (!sock.Listen(settings, port, "127.0.0.1")) return false;
 
         deskhubp::HostAuthConfig auth;
         auth.identity = identity;
-        auth.SetPasscode(deskhubp::LoadOrCreateAuthSalt(), passcode);
-        auth.allowNewPairings = true;
         deskhubp::TransportAuthCallbacks hooks;
-        hooks.onApprovalNeeded = [this](const NetAddr& peer, const deskhub::Fingerprint& fp,
-                                     std::string_view name) {
-            const std::lock_guard<std::mutex> lock(mutex);
-            asks.push_back(deskhubp::PairingRequest{peer.Pack(),
-                deskhub::ShortFingerprint(fp), std::string(name)});
-        };
         sock.SetHostAuth(std::move(auth), std::move(hooks));
         sock.SetOnPeerGone([this](const NetAddr& peer) { term.OnPeerGone(peer); });
 
@@ -217,14 +211,6 @@ struct HostRig {
     void PumpLoop() {
         uint8_t buf[deskhub::kMaxRecordSize];
         while (!stopFlag.load(std::memory_order_acquire)) {
-            std::vector<std::pair<uint64_t, bool>> pending;
-            {
-                const std::lock_guard<std::mutex> lock(mutex);
-                pending.swap(answers);
-            }
-            for (const auto& [addrPacked, allowed] : pending)
-                sock.ApproveConnection(NetAddr::Unpack(addrPacked), allowed);
-
             NetAddr from;
             const int n = sock.RecvFrom(buf, sizeof(buf), from);
             if (n <= 0) continue;
@@ -248,18 +234,6 @@ struct HostRig {
         term.KickSession(termId);
     }
 
-    std::vector<deskhubp::PairingRequest> TakePairingRequests() {
-        const std::lock_guard<std::mutex> lock(mutex);
-        std::vector<deskhubp::PairingRequest> out;
-        out.swap(asks);
-        return out;
-    }
-
-    void AnswerPairing(uint64_t addrPacked, bool allowed) {
-        const std::lock_guard<std::mutex> lock(mutex);
-        answers.emplace_back(addrPacked, allowed);
-    }
-
     void Stop() {
         if (pump.joinable()) {
             stopFlag.store(true, std::memory_order_release);
@@ -277,22 +251,21 @@ void TestHostSharesAShell() {
         return;
     }
 
-    const std::string savedCert = deskhubp::ReadAppDataFile(deskhubp::kHostCertFileName);
     const std::string savedKey = deskhubp::ReadAppDataFile(deskhubp::kHostKeyFileName);
-    const std::string savedPaired =
-        deskhubp::ReadAppDataFile(deskhubp::kPairedDevicesFileName);
-    deskhubp::ForgetAllPairedDevices();
-    deskhubp::ForgetHostIdentity();
+    const std::string savedAuthorizedKeys =
+        deskhubp::ReadAppDataFile(deskhubp::kAuthorizedKeysFileName);
+    RevokeAllClientKeys();
+    ForgetHostIdentity();
     const deskhubp::HostIdentity clientIdentity =
-        deskhubp::LoadOrCreateHostIdentity("deskhub-client");
-    deskhubp::ForgetHostIdentity();
-    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity("deskhub-test");
+        deskhubp::LoadOrCreateHostIdentity();
+    ForgetHostIdentity();
+    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity();
     Check(identity.Valid() && clientIdentity.Valid(), "the host has an identity to present");
     if (!identity.Valid()) return;
 
     std::vector<std::string> audit;
     HostRig host;
-    const bool started = host.Start(identity, kTestPort, kTestPasscode, &audit);
+    const bool started = host.Start(identity, kTestPort, &audit);
     Check(started, "the terminal host attaches to the shared listener");
     if (!started) return;
     Check(host.Running(), "and reports itself as sharing");
@@ -315,12 +288,12 @@ void TestHostSharesAShell() {
         stranger.endpoint.Connect(deskhubp::QuicSettings{}, NetAddr{0x7F000001u, kTestPort},
             "deskhub-test", stranger.Hooks());
         stranger.PumpUntil([&stranger] { return stranger.connected; }, kMaxRounds);
-        stranger.BeginAuth(clientIdentity, identity.fingerprint, "9999");
+        stranger.BeginAuth(clientIdentity, identity.fingerprint);
         Check(stranger.PumpUntil([&stranger] { return stranger.authSettled; }, kMaxRounds),
-            "a wrong code is settled by the host");
-        Check(stranger.authCode == deskhub::AuthResultCode::WrongPasscode,
-            "and named as the reason");
-        stranger.client->Open(std::string(), deskhub::TermSize{80, 24}, "test-client");
+            "an unlisted client key is settled by the host");
+        Check(stranger.authCode == deskhub::AuthResultCode::AwaitingApproval,
+            "and only told to wait for the owner's approval");
+        stranger.client->Open(deskhub::TermSize{80, 24}, "test-client");
         stranger.Pump(200);
         Check(host.SessionCount() == 0, "asking for a shell anyway starts nothing");
     }
@@ -331,17 +304,19 @@ void TestHostSharesAShell() {
         silent.endpoint.Connect(deskhubp::QuicSettings{}, NetAddr{0x7F000001u, kTestPort},
             "deskhub-test", silent.Hooks());
         silent.PumpUntil([&silent] { return silent.connected; }, kMaxRounds);
-        silent.client->Open(std::string(), deskhub::TermSize{80, 24}, "test-client");
+        silent.client->Open(deskhub::TermSize{80, 24}, "test-client");
         silent.Pump(200);
         Check(host.SessionCount() == 0,
             "a connection that never proved itself gets no shell, however it asks");
     }
 
-    viewer.BeginAuth(clientIdentity, identity.fingerprint, kTestPasscode);
+    Check(GrantClientKey(clientIdentity),
+        "the owner grants the client key locally");
+    viewer.BeginAuth(clientIdentity, identity.fingerprint);
     Check(viewer.PumpUntil([&viewer] { return viewer.Allowed(); }, kMaxRounds),
-        "the right code proves the machine, without the code ever being sent");
+        "the permitted key signs and is admitted");
 
-    viewer.client->Open(std::string(), deskhub::TermSize{80, 24}, "test-client");
+    viewer.client->Open(deskhub::TermSize{80, 24}, "test-client");
     Check(viewer.PumpUntil([&viewer] { return viewer.opens == 1; }, kMaxRounds),
         "and the shell opens with no passcode in the request at all");
     if (viewer.opens != 1) {
@@ -377,11 +352,18 @@ void TestHostSharesAShell() {
     Check(host.Sessions().size() == 1 && host.Sessions()[0].size == deskhub::TermSize{120, 40},
         "a window resize reaches the host");
 
+    viewer.client->RequestList();
+    Check(viewer.PumpUntil([&viewer] { return viewer.listed.sessions.size() == 1; }, kMaxRounds),
+        "the host answers a listing with the shell it is keeping");
+    Check(viewer.listed.sessions[0].state == deskhub::TerminalState::Live &&
+              viewer.listed.sessions[0].clientName == "test-client",
+        "naming its state and who opened it");
+
     viewer.client->Close();
     Check(viewer.PumpUntil([&host] { return host.SessionCount() == 0; }, kMaxRounds),
         "closing the shell from the client ends the session on the host");
 
-    viewer.client->Open(std::string(), deskhub::TermSize{80, 24}, "test-client");
+    viewer.client->Open(deskhub::TermSize{80, 24}, "test-client");
     if (viewer.PumpUntil([&viewer] { return viewer.opens == 2; }, kMaxRounds)) {
         const std::vector<deskhub::TerminalRecord> open = host.Sessions();
         Check(open.size() == 1, "a second shell opens after the first one ended");
@@ -396,12 +378,11 @@ void TestHostSharesAShell() {
     Check(!host.Running(), "and the host stops sharing cleanly");
     viewer.endpoint.Close();
 
-    if (!savedCert.empty()) deskhubp::WriteAppDataFile(deskhubp::kHostCertFileName, savedCert);
     if (!savedKey.empty()) deskhubp::WriteAppDataFile(deskhubp::kHostKeyFileName, savedKey);
-    if (savedPaired.empty())
-        deskhubp::RemoveAppDataFile(deskhubp::kPairedDevicesFileName);
+    if (savedAuthorizedKeys.empty())
+        deskhubp::RemoveAppDataFile(deskhubp::kAuthorizedKeysFileName);
     else
-        deskhubp::WriteAppDataFile(deskhubp::kPairedDevicesFileName, savedPaired);
+        deskhubp::WriteAppDataFile(deskhubp::kAuthorizedKeysFileName, savedAuthorizedKeys);
 }
 
 bool WaitFor(const std::function<bool()>& done, int millis) {
@@ -467,6 +448,230 @@ void TypeLocalChar(deskhubp::TerminalHost& term, uint32_t termId, char32_t ch) {
     term.SendLocalKey(termId, key);
 }
 
+void TypeLocalLine(deskhubp::TerminalHost& term, uint32_t termId, std::string_view line) {
+    for (const char ch : line) TypeLocalChar(term, termId, char32_t(ch));
+    deskhub::term::TermKeyEvent enter;
+    enter.key = deskhub::term::TermKey::Enter;
+    term.SendLocalKey(termId, enter);
+}
+
+void TestDroppedShellWaitsForItsClient() {
+    std::printf("[termhost] a client that vanishes keeps its shell, and a second one picks it up...\n");
+    if (!deskhubp::QuicAvailable() || deskhubp::DefaultShell().empty()) {
+        std::printf("[termhost] skipped: this build has no QUIC library or no shell to host\n");
+        return;
+    }
+
+    const std::string savedKey = deskhubp::ReadAppDataFile(deskhubp::kHostKeyFileName);
+    const std::string savedAuthorizedKeys =
+        deskhubp::ReadAppDataFile(deskhubp::kAuthorizedKeysFileName);
+    RevokeAllClientKeys();
+    ForgetHostIdentity();
+    const deskhubp::HostIdentity clientIdentity =
+        deskhubp::LoadOrCreateHostIdentity();
+    ForgetHostIdentity();
+    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity();
+    Check(identity.Valid() && clientIdentity.Valid(), "the host has an identity to present");
+    if (!identity.Valid()) return;
+
+    HostRig host;
+    if (!host.Start(identity, kTestPort)) {
+        Check(false, "the terminal host attaches to the shared listener");
+        return;
+    }
+
+    Check(GrantClientKey(clientIdentity),
+        "the first client key is authorized");
+    Viewer first;
+    first.Start();
+    first.endpoint.Connect(deskhubp::QuicSettings{}, NetAddr{0x7F000001u, kTestPort},
+        "deskhub-test", first.Hooks());
+    if (!first.PumpUntil([&first] { return first.connected; }, kMaxRounds)) {
+        Check(false, "the first client dials in");
+        host.Stop();
+        return;
+    }
+    first.BeginAuth(clientIdentity, identity.fingerprint);
+    if (!first.PumpUntil([&first] { return first.Allowed(); }, kMaxRounds)) {
+        Check(false, "and proves itself");
+        host.Stop();
+        return;
+    }
+    first.client->Open(deskhub::TermSize{80, 24}, "first-client");
+    if (!first.PumpUntil([&first] { return first.opens == 1; }, kMaxRounds)) {
+        Check(false, "and opens a shell");
+        host.Stop();
+        return;
+    }
+    const uint32_t id = host.Sessions()[0].termId;
+    first.Type("echo kept-shell-marker\n");
+    Check(first.PumpUntil(
+              [&first] {
+                  return first.screen.Text().find("kept-shell-marker") !=
+                         std::string::npos;
+              },
+              kMaxRounds * 3),
+        "which runs and shows its output");
+
+    first.endpoint.Close();
+    Check(WaitFor(
+              [&host, id] {
+                  const std::vector<deskhub::TerminalRecord> kept = host.Sessions();
+                  return kept.size() == 1 && kept[0].termId == id &&
+                         kept[0].state == deskhub::TerminalState::Detached;
+              },
+              10000),
+        "losing the client detaches the shell instead of ending it");
+
+    Viewer second;
+    second.Start();
+    second.endpoint.Connect(deskhubp::QuicSettings{}, NetAddr{0x7F000001u, kTestPort},
+        "deskhub-test", second.Hooks());
+    if (!second.PumpUntil([&second] { return second.connected; }, kMaxRounds)) {
+        Check(false, "a second client dials in");
+        host.Stop();
+        return;
+    }
+    second.BeginAuth(clientIdentity, identity.fingerprint);
+    if (!second.PumpUntil([&second] { return second.Allowed(); }, kMaxRounds)) {
+        Check(false, "and proves itself too");
+        host.Stop();
+        return;
+    }
+    second.client->RequestList();
+    Check(second.PumpUntil(
+              [&second, id] {
+                  for (const deskhub::TermSessionEntry& e : second.listed.sessions)
+                      if (e.termId == id && e.state == deskhub::TerminalState::Detached)
+                          return true;
+                  return false;
+              },
+              kMaxRounds),
+        "it sees the shell the first one left behind");
+    second.client->Resume(id, deskhub::TermSize{80, 24});
+    Check(second.PumpUntil([&second] { return second.opens == 1 && second.resumed; }, kMaxRounds),
+        "and picks it back up instead of starting over");
+    Check(second.PumpUntil(
+              [&second] {
+                  return second.screen.Text().find("kept-shell-marker") !=
+                         std::string::npos;
+              },
+              kMaxRounds * 3),
+        "with the old output repainted on its grid");
+
+    host.Stop();
+    second.endpoint.Close();
+
+    if (!savedKey.empty()) deskhubp::WriteAppDataFile(deskhubp::kHostKeyFileName, savedKey);
+    if (savedAuthorizedKeys.empty())
+        deskhubp::RemoveAppDataFile(deskhubp::kAuthorizedKeysFileName);
+    else
+        deskhubp::WriteAppDataFile(deskhubp::kAuthorizedKeysFileName, savedAuthorizedKeys);
+}
+
+void TestAnotherClientClosesAShell() {
+    std::printf("[termhost] any admitted client can end a shell, and the one in it is told...\n");
+    if (!deskhubp::QuicAvailable() || deskhubp::DefaultShell().empty()) {
+        std::printf("[termhost] skipped: this build has no QUIC library or no shell to host\n");
+        return;
+    }
+
+    const std::string savedKey = deskhubp::ReadAppDataFile(deskhubp::kHostKeyFileName);
+    const std::string savedAuthorizedKeys =
+        deskhubp::ReadAppDataFile(deskhubp::kAuthorizedKeysFileName);
+    RevokeAllClientKeys();
+    ForgetHostIdentity();
+    const deskhubp::HostIdentity clientIdentity =
+        deskhubp::LoadOrCreateHostIdentity();
+    ForgetHostIdentity();
+    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity();
+    Check(identity.Valid() && clientIdentity.Valid(), "the host has an identity to present");
+    if (!identity.Valid()) return;
+
+    HostRig host;
+    if (!host.Start(identity, kTestPort)) {
+        Check(false, "the terminal host attaches to the shared listener");
+        return;
+    }
+
+    Check(GrantClientKey(clientIdentity),
+        "the owner client key is authorized");
+    Viewer owner;
+    owner.Start();
+    owner.endpoint.Connect(deskhubp::QuicSettings{}, NetAddr{0x7F000001u, kTestPort},
+        "deskhub-test", owner.Hooks());
+    if (!owner.PumpUntil([&owner] { return owner.connected; }, kMaxRounds)) {
+        Check(false, "the client holding the shell dials in");
+        host.Stop();
+        return;
+    }
+    owner.BeginAuth(clientIdentity, identity.fingerprint);
+    if (!owner.PumpUntil([&owner] { return owner.Allowed(); }, kMaxRounds)) {
+        Check(false, "and proves itself");
+        host.Stop();
+        return;
+    }
+    owner.client->Open(deskhub::TermSize{80, 24}, "owner-client");
+    if (!owner.PumpUntil([&owner] { return owner.opens == 1; }, kMaxRounds)) {
+        Check(false, "and opens a shell");
+        host.Stop();
+        return;
+    }
+    const uint32_t id = host.Sessions()[0].termId;
+
+    Viewer other;
+    other.Start();
+    other.endpoint.Connect(deskhubp::QuicSettings{}, NetAddr{0x7F000001u, kTestPort},
+        "deskhub-test", other.Hooks());
+    if (!other.PumpUntil([&other] { return other.connected; }, kMaxRounds)) {
+        Check(false, "a second client dials in");
+        host.Stop();
+        return;
+    }
+    other.BeginAuth(clientIdentity, identity.fingerprint);
+    if (!other.PumpUntil([&other] { return other.Allowed(); }, kMaxRounds)) {
+        Check(false, "and proves itself too");
+        host.Stop();
+        return;
+    }
+
+    other.client->RequestList();
+    Check(other.PumpUntil(
+              [&other, id] {
+                  for (const deskhub::TermSessionEntry& e : other.listed.sessions)
+                      if (e.termId == id && e.state == deskhub::TerminalState::Live) return true;
+                  return false;
+              },
+              kMaxRounds),
+        "it sees the shell the first one is sitting in");
+
+    other.client->CloseSession(id);
+    const auto bothPump = [&owner, &other](const std::function<bool()>& done, int rounds) {
+        for (int i = 0; i < rounds; ++i) {
+            if (done()) return true;
+            owner.Pump(1);
+            other.Pump(1);
+        }
+        return done();
+    };
+    Check(bothPump([&host] { return host.SessionCount() == 0; }, kMaxRounds),
+        "closing it by id ends the shell even though another machine opened it");
+    Check(bothPump([&owner] { return !owner.exits.empty(); }, kMaxRounds),
+        "and the machine that was typing in it is told its shell ended");
+    Check(other.client->State() != deskhub::TerminalClientState::Closed,
+        "while the machine that closed it carries on");
+
+    host.Stop();
+    owner.endpoint.Close();
+    other.endpoint.Close();
+
+    if (!savedKey.empty()) deskhubp::WriteAppDataFile(deskhubp::kHostKeyFileName, savedKey);
+    if (savedAuthorizedKeys.empty())
+        deskhubp::RemoveAppDataFile(deskhubp::kAuthorizedKeysFileName);
+    else
+        deskhubp::WriteAppDataFile(deskhubp::kAuthorizedKeysFileName, savedAuthorizedKeys);
+}
+
 void TestHostStopsAndAttachesShell() {
     std::printf("[termhost] the host takes a shell over and carries on where it stood...\n");
     if (!deskhubp::QuicAvailable() || deskhubp::DefaultShell().empty()) {
@@ -474,32 +679,33 @@ void TestHostStopsAndAttachesShell() {
         return;
     }
 
-    const std::string savedCert = deskhubp::ReadAppDataFile(deskhubp::kHostCertFileName);
     const std::string savedKey = deskhubp::ReadAppDataFile(deskhubp::kHostKeyFileName);
-    const std::string savedPaired =
-        deskhubp::ReadAppDataFile(deskhubp::kPairedDevicesFileName);
-    deskhubp::ForgetAllPairedDevices();
-    deskhubp::ForgetHostIdentity();
+    const std::string savedAuthorizedKeys =
+        deskhubp::ReadAppDataFile(deskhubp::kAuthorizedKeysFileName);
+    RevokeAllClientKeys();
+    ForgetHostIdentity();
     const deskhubp::HostIdentity clientIdentity =
-        deskhubp::LoadOrCreateHostIdentity("deskhub-client");
-    deskhubp::ForgetHostIdentity();
-    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity("deskhub-test");
+        deskhubp::LoadOrCreateHostIdentity();
+    ForgetHostIdentity();
+    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity();
     if (!identity.Valid() || !clientIdentity.Valid()) return;
 
     HostRig host;
-    if (!host.Start(identity, uint16_t(kTestPort + 4), kTestPasscode)) {
+    if (!host.Start(identity, uint16_t(kTestPort + 4))) {
         Check(false, "the terminal host starts");
         return;
     }
 
+    Check(GrantClientKey(clientIdentity),
+        "the client key is authorized");
     Viewer viewer;
     viewer.Start();
     viewer.endpoint.Connect(deskhubp::QuicSettings{},
         NetAddr{0x7F000001u, uint16_t(kTestPort + 4)}, "deskhub-test", viewer.Hooks());
     viewer.PumpUntil([&viewer] { return viewer.connected; }, kMaxRounds);
-    viewer.BeginAuth(clientIdentity, identity.fingerprint, kTestPasscode);
+    viewer.BeginAuth(clientIdentity, identity.fingerprint);
     viewer.PumpUntil([&viewer] { return viewer.Allowed(); }, kMaxRounds);
-    viewer.client->Open(std::string(), deskhub::TermSize{80, 24}, "test-client");
+    viewer.client->Open(deskhub::TermSize{80, 24}, "test-client");
     if (!viewer.PumpUntil([&viewer] { return viewer.opens == 1; }, kMaxRounds)) {
         Check(false, "the shell opens for the remote client");
         host.Stop();
@@ -532,7 +738,7 @@ void TestHostStopsAndAttachesShell() {
     viewer.Type("echo deskhub-intruder\n");
     viewer.Pump(400);
 
-    host.term.SendLocalText(termId, "echo deskhub-after-take\n");
+    TypeLocalLine(host.term, termId, "echo deskhub-after-take");
     Check(WaitFor(
               [&host, termId] {
                   return LocalSnapshotHasWholeRow(host.term, termId, "deskhub-after-take");
@@ -588,30 +794,28 @@ void TestHostStopsAndAttachesShell() {
     host.Stop();
     viewer.endpoint.Close();
 
-    if (!savedCert.empty()) deskhubp::WriteAppDataFile(deskhubp::kHostCertFileName, savedCert);
     if (!savedKey.empty()) deskhubp::WriteAppDataFile(deskhubp::kHostKeyFileName, savedKey);
-    if (savedPaired.empty())
-        deskhubp::RemoveAppDataFile(deskhubp::kPairedDevicesFileName);
+    if (savedAuthorizedKeys.empty())
+        deskhubp::RemoveAppDataFile(deskhubp::kAuthorizedKeysFileName);
     else
-        deskhubp::WriteAppDataFile(deskhubp::kPairedDevicesFileName, savedPaired);
+        deskhubp::WriteAppDataFile(deskhubp::kAuthorizedKeysFileName, savedAuthorizedKeys);
 }
 
 void TestViewerTrustsThenRunsAShell() {
-    std::printf("[termhost] the passcode settles a new key, and the shell runs...\n");
+    std::printf("[termhost] a pinned host key and client auth open the shell...\n");
     if (!deskhubp::QuicAvailable() || deskhubp::DefaultShell().empty()) {
         std::printf("[termhost] skipped: this build has no QUIC library or no shell to host\n");
         return;
     }
 
-    const std::string savedCert = deskhubp::ReadAppDataFile(deskhubp::kHostCertFileName);
     const std::string savedKey = deskhubp::ReadAppDataFile(deskhubp::kHostKeyFileName);
     const std::string savedTrust = deskhubp::ReadAppDataFile(deskhubp::kTrustStoreFileName);
-    deskhubp::ForgetHostIdentity();
+    ForgetHostIdentity();
     deskhubp::RemoveAppDataFile(deskhubp::kTrustStoreFileName);
 
-    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity("deskhub-test");
+    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity();
     HostRig host;
-    if (!host.Start(identity, uint16_t(kTestPort + 1), kTestPasscode)) {
+    if (!host.Start(identity, uint16_t(kTestPort + 1))) {
         Check(false, "the terminal host starts");
         return;
     }
@@ -619,9 +823,15 @@ void TestViewerTrustsThenRunsAShell() {
     deskhubp::TerminalViewerConfig viewerConfig;
     viewerConfig.host = NetAddr{0x7F000001u, uint16_t(kTestPort + 1)};
     viewerConfig.hostLabel = "deskhub-test";
-    viewerConfig.passcode = kTestPasscode;
     viewerConfig.clientName = "shared-viewer";
     viewerConfig.size = deskhub::TermSize{80, 24};
+    const auto clientKey = deskhubp::LoadOrCreateHostIdentity();
+    Check(clientKey.Valid() &&
+              GrantClientKey(clientKey),
+        "the viewer key is authorized before connecting");
+    Check(deskhubp::RememberTrustedHost(identity.fingerprint, viewerConfig.hostLabel,
+              viewerConfig.host.ToString(), NowUnixSeconds()),
+        "the host public key is pinned before connecting");
 
     std::atomic<int> trustAsks{0};
     std::atomic<int> redraws{0};
@@ -633,15 +843,15 @@ void TestViewerTrustsThenRunsAShell() {
     Check(viewer.Start(viewerConfig, std::move(hooks)), "the viewer starts");
     Check(WaitFor([&viewer] { return viewer.State() == deskhubp::TerminalViewerState::Live; },
               20000),
-        "a stranger guarded by a passcode opens without stopping to ask about its key");
-    Check(trustAsks == 0, "so the user is never shown a fingerprint they would only click past");
+        "a host with a configured key opens a terminal session");
+    Check(trustAsks == 0, "no trust popup is shown while connecting");
     Check(viewer.Verdict() == deskhub::TrustVerdict::Trusted,
-        "the accepted passcode is what settled it");
+        "the configured host key is trusted");
     Check(viewer.Fingerprint() == deskhub::FormatFingerprint(identity.fingerprint),
         "and the key it settled on is the one the host actually holds");
-    Check(deskhubp::CheckTrustedHost(viewerConfig.host.ToString(), identity.fingerprint) ==
+    Check(deskhubp::CheckTrustedHost(identity.fingerprint) ==
               deskhub::TrustVerdict::Trusted,
-        "which is written down, so the next visit needs no passcode to recognise it");
+        "the saved key is still present for the next visit");
 
     viewer.SendText("echo deskhub-viewer-ok\n");
     Check(WaitFor(
@@ -664,8 +874,13 @@ void TestViewerTrustsThenRunsAShell() {
               shot.cells.size() == size_t(shot.size.rows) * shot.size.cols,
         "the snapshot holds one cell per position");
     Check(shot.At(999, 999) == deskhub::term::Cell{}, "and reading outside it is blank, not a crash");
-    Check(shot.scrollOffset == 0 && shot.cursor.visible,
-        "the live view is at the bottom, with the cursor on it");
+    Check(WaitFor(
+              [&viewer] {
+                  const deskhubp::TerminalSnapshot live = viewer.Snapshot();
+                  return live.scrollOffset == 0 && live.cursor.visible;
+              },
+              kCursorSettleTimeoutMs),
+        "the live view is at the bottom, with the cursor on it once the shell stops repainting");
 
     const std::string marker = "deskhub-scrollback-marker";
     viewer.SendText("echo " + marker + "\n");
@@ -687,11 +902,10 @@ void TestViewerTrustsThenRunsAShell() {
 
     const deskhub::TrustStore trusted = deskhubp::LoadTrustStore();
     Check(trusted.Size() == 1, "the machine we trusted was written down");
-    Check(deskhubp::CheckTrustedHost(viewerConfig.host.ToString(), identity.fingerprint) ==
+    Check(deskhubp::CheckTrustedHost(identity.fingerprint) ==
               deskhub::TrustVerdict::Trusted,
         "so the next connection will not ask again");
 
-    if (!savedCert.empty()) deskhubp::WriteAppDataFile(deskhubp::kHostCertFileName, savedCert);
     if (!savedKey.empty()) deskhubp::WriteAppDataFile(deskhubp::kHostKeyFileName, savedKey);
     if (savedTrust.empty())
         deskhubp::RemoveAppDataFile(deskhubp::kTrustStoreFileName);
@@ -710,186 +924,69 @@ void TestHostRefusesWithoutListener() {
     Check(true, "stopping one that never started is safe");
 }
 
-void TestTheTwoCasesAPasscodeCannotSettle() {
-    std::printf("[termhost] no passcode, or a key that changed, still goes to the user...\n");
+void TestUnknownClientAndChangedHostKeyAreDenied() {
+    std::printf("[termhost] unlisted clients and changed host keys are denied...\n");
     if (!deskhubp::QuicAvailable() || deskhubp::DefaultShell().empty()) return;
 
-    const std::string savedCert = deskhubp::ReadAppDataFile(deskhubp::kHostCertFileName);
     const std::string savedKey = deskhubp::ReadAppDataFile(deskhubp::kHostKeyFileName);
     const std::string savedTrust = deskhubp::ReadAppDataFile(deskhubp::kTrustStoreFileName);
-    const std::string savedPaired = deskhubp::ReadAppDataFile(deskhubp::kPairedDevicesFileName);
-    deskhubp::ForgetHostIdentity();
+    const std::string savedAuthorizedKeys = deskhubp::ReadAppDataFile(deskhubp::kAuthorizedKeysFileName);
+    ForgetHostIdentity();
     deskhubp::RemoveAppDataFile(deskhubp::kTrustStoreFileName);
-    deskhubp::ForgetAllPairedDevices();
+    RevokeAllClientKeys();
 
-    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity("deskhub-test");
+    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity();
     HostRig host;
-    if (host.Start(identity, uint16_t(kTestPort + 2), std::string())) {
-        deskhubp::TerminalViewerConfig open;
-        open.host = NetAddr{0x7F000001u, uint16_t(kTestPort + 2)};
-        open.hostLabel = "deskhub-test";
-        open.clientName = "shared-viewer";
-        open.size = deskhub::TermSize{80, 24};
+    if (identity.Valid() && host.Start(identity, uint16_t(kTestPort + 2))) {
+        deskhubp::TerminalViewerConfig config;
+        config.host = NetAddr{0x7F000001u, uint16_t(kTestPort + 2)};
+        config.hostLabel = "deskhub-test";
+        config.clientName = "unlisted-viewer";
+        config.size = deskhub::TermSize{80, 24};
+        Check(deskhubp::RememberTrustedHost(identity.fingerprint, config.hostLabel,
+                  config.host.ToString(), NowUnixSeconds()),
+            "the host key is pinned before testing client access");
 
-        std::atomic<int> asks{0};
-        deskhubp::TerminalViewerCallbacks hooks;
-        hooks.onTrustAsked = [&asks](deskhub::TrustVerdict, std::string_view) { ++asks; };
-
-        deskhubp::TerminalViewer viewer;
-        Check(viewer.Start(open, std::move(hooks)), "a viewer with no passcode starts");
-        Check(!WaitFor([&viewer] {
-            return viewer.State() == deskhubp::TerminalViewerState::Live;
-        },
-                  3000),
-            "and never reaches a shell while nobody at the host has said yes");
-        Check(asks == 0, "its own user is not asked to vouch for a machine they cannot check");
-        Check(host.SessionCount() == 0, "and no shell was started for it");
-
-        const std::vector<deskhubp::PairingRequest> question = host.TakePairingRequests();
-        Check(question.size() == 1, "the question is queued for the person at the host instead");
-        Check(!question.empty() && question[0].name == "shared-viewer",
-            "named after the machine that is asking");
-        if (!question.empty()) {
-            host.AnswerPairing(question[0].addrPacked, false);
-            Check(WaitFor([&viewer] {
-                return viewer.State() == deskhubp::TerminalViewerState::Refused;
-            },
-                      15000),
-                "saying no turns that machine away");
-            Check(deskhubp::LoadPairedDevices().Size() == 0, "and pairs nothing");
-        }
-        viewer.Stop();
-
-        deskhubp::TerminalViewer approved;
-        Check(approved.Start(open, deskhubp::TerminalViewerCallbacks{}),
-            "the machine can ask again");
-        std::vector<deskhubp::PairingRequest> retry;
-        Check(WaitFor([&host, &retry] {
-            const std::vector<deskhubp::PairingRequest> got = host.TakePairingRequests();
-            retry.insert(retry.end(), got.begin(), got.end());
-            return !retry.empty();
+        deskhubp::TerminalViewer unlisted;
+        Check(unlisted.Start(config, deskhubp::TerminalViewerCallbacks{}),
+            "an unlisted viewer can begin a connection");
+        Check(WaitFor([&unlisted, &config] {
+            return unlisted.Message() == deskhub::ui::AwaitingApprovalLine(config.hostLabel);
         },
                   15000),
-            "and the host queues a fresh question");
-        if (!retry.empty()) {
-            host.AnswerPairing(retry[0].addrPacked, true);
-            Check(WaitFor([&approved] {
-                return approved.State() == deskhubp::TerminalViewerState::Live;
-            },
-                      20000),
-                "saying yes opens the shell");
-            Check(host.SessionCount() == 1, "which the host lists");
-            Check(deskhubp::LoadPairedDevices().Size() == 1,
-                "and the machine is written down as paired");
-        }
-        approved.Stop();
+            "an unlisted client key waits for the owner's approval, with no popup");
+        Check(host.SessionCount() == 0, "no shell opens for the unlisted key");
+        unlisted.Stop();
+
+        Check(deskhubp::ForgetTrustedHost(identity.fingerprint), "the host pin is dropped");
+        deskhub::Fingerprint stale = identity.fingerprint;
+        stale.bytes[0] ^= 0xff;
+        Check(deskhubp::RememberTrustedHost(stale, config.hostLabel, config.host.ToString(),
+                  NowUnixSeconds()),
+            "another machine's key is on record for the same address");
+        deskhubp::TerminalViewer changed;
+        Check(changed.Start(config, deskhubp::TerminalViewerCallbacks{}),
+            "the viewer begins a connection to the untrusted machine");
+        Check(WaitFor([&changed] {
+            return changed.State() == deskhubp::TerminalViewerState::Failed;
+        },
+                  15000),
+            "an untrusted host key is rejected before client auth");
+        Check(changed.Verdict() == deskhub::TrustVerdict::Unknown,
+            "the failure is identified as a host this machine does not know");
+        changed.Stop();
         host.Stop();
     }
 
-    deskhub::Fingerprint impostor = identity.fingerprint;
-    impostor.bytes[0] = uint8_t(impostor.bytes[0] ^ 0xFF);
-    const std::string endpoint = NetAddr{0x7F000001u, uint16_t(kTestPort + 2)}.ToString();
-    Check(deskhubp::RememberTrustedHost(endpoint, "deskhub-test", impostor, 1),
-        "the client has met this address before, holding a different key");
-    Check(deskhubp::CheckTrustedHost(endpoint, identity.fingerprint) ==
-              deskhub::TrustVerdict::Changed,
-        "so the key the host now presents reads as changed, not as a first meeting");
-
-    HostRig second;
-    if (second.Start(identity, uint16_t(kTestPort + 2), kTestPasscode)) {
-        deskhubp::TerminalViewerConfig withCode;
-        withCode.host = NetAddr{0x7F000001u, uint16_t(kTestPort + 2)};
-        withCode.hostLabel = "deskhub-test";
-        withCode.passcode = kTestPasscode;
-        withCode.clientName = "shared-viewer";
-        withCode.size = deskhub::TermSize{80, 24};
-
-        std::atomic<int> asks{0};
-        deskhubp::TerminalViewerCallbacks hooks;
-        hooks.onTrustAsked = [&asks](deskhub::TrustVerdict, std::string_view) { ++asks; };
-
-        deskhubp::TerminalViewer viewer;
-        Check(viewer.Start(withCode, std::move(hooks)), "a viewer that knows the passcode starts");
-        Check(WaitFor([&viewer] {
-            return viewer.State() == deskhubp::TerminalViewerState::Deciding;
-        },
-                  15000),
-            "and is still stopped, because a passcode cannot answer a changed key");
-        Check(WaitFor([&asks] { return asks.load() == 1; }, 5000), "the warning is raised");
-        Check(viewer.Verdict() == deskhub::TrustVerdict::Changed, "as a change, not a stranger");
-        viewer.RejectFingerprint();
-        viewer.Stop();
-        second.Stop();
-    }
-
-    if (!savedCert.empty()) deskhubp::WriteAppDataFile(deskhubp::kHostCertFileName, savedCert);
     if (!savedKey.empty()) deskhubp::WriteAppDataFile(deskhubp::kHostKeyFileName, savedKey);
     if (savedTrust.empty())
         deskhubp::RemoveAppDataFile(deskhubp::kTrustStoreFileName);
     else
         deskhubp::WriteAppDataFile(deskhubp::kTrustStoreFileName, savedTrust);
-    if (savedPaired.empty())
-        deskhubp::RemoveAppDataFile(deskhubp::kPairedDevicesFileName);
+    if (savedAuthorizedKeys.empty())
+        deskhubp::RemoveAppDataFile(deskhubp::kAuthorizedKeysFileName);
     else
-        deskhubp::WriteAppDataFile(deskhubp::kPairedDevicesFileName, savedPaired);
-}
-
-void TestWrongGuessesLockTheHost() {
-    std::printf("[termhost] three wrong passcodes lock the host for a while...\n");
-    if (!deskhubp::QuicAvailable()) {
-        std::printf("[termhost] skipped: this build has no QUIC library\n");
-        return;
-    }
-
-    const std::string savedCert = deskhubp::ReadAppDataFile(deskhubp::kHostCertFileName);
-    const std::string savedKey = deskhubp::ReadAppDataFile(deskhubp::kHostKeyFileName);
-    const std::string savedPaired = deskhubp::ReadAppDataFile(deskhubp::kPairedDevicesFileName);
-    deskhubp::ForgetAllPairedDevices();
-    deskhubp::ForgetHostIdentity();
-    const deskhubp::HostIdentity clientIdentity =
-        deskhubp::LoadOrCreateHostIdentity("deskhub-client");
-    deskhubp::ForgetHostIdentity();
-    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity("deskhub-test");
-    if (!identity.Valid() || !clientIdentity.Valid()) return;
-
-    HostRig host;
-    if (!host.Start(identity, uint16_t(kTestPort + 3), kTestPasscode)) {
-        Check(false, "the terminal host starts");
-        return;
-    }
-
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        Viewer stranger;
-        stranger.Start();
-        stranger.endpoint.Connect(deskhubp::QuicSettings{},
-            NetAddr{0x7F000001u, uint16_t(kTestPort + 3)}, "deskhub-test", stranger.Hooks());
-        stranger.PumpUntil([&stranger] { return stranger.connected; }, kMaxRounds);
-        stranger.BeginAuth(clientIdentity, identity.fingerprint, "0000");
-        stranger.PumpUntil([&stranger] { return stranger.authSettled; }, kMaxRounds);
-        Check(stranger.authCode == deskhub::AuthResultCode::WrongPasscode,
-            "a wrong code is named as wrong while the door is still open");
-        stranger.endpoint.Close();
-    }
-
-    Viewer lockedOut;
-    lockedOut.Start();
-    lockedOut.endpoint.Connect(deskhubp::QuicSettings{},
-        NetAddr{0x7F000001u, uint16_t(kTestPort + 3)}, "deskhub-test", lockedOut.Hooks());
-    lockedOut.PumpUntil([&lockedOut] { return lockedOut.connected; }, kMaxRounds);
-    lockedOut.BeginAuth(clientIdentity, identity.fingerprint, kTestPasscode);
-    lockedOut.PumpUntil([&lockedOut] { return lockedOut.authSettled; }, kMaxRounds);
-    Check(lockedOut.authCode == deskhub::AuthResultCode::Locked,
-        "after three wrong guesses even the right code is told to wait");
-    Check(host.SessionCount() == 0, "and nothing opened");
-    lockedOut.endpoint.Close();
-
-    host.Stop();
-    if (!savedCert.empty()) deskhubp::WriteAppDataFile(deskhubp::kHostCertFileName, savedCert);
-    if (!savedKey.empty()) deskhubp::WriteAppDataFile(deskhubp::kHostKeyFileName, savedKey);
-    if (savedPaired.empty())
-        deskhubp::RemoveAppDataFile(deskhubp::kPairedDevicesFileName);
-    else
-        deskhubp::WriteAppDataFile(deskhubp::kPairedDevicesFileName, savedPaired);
+        deskhubp::WriteAppDataFile(deskhubp::kAuthorizedKeysFileName, savedAuthorizedKeys);
 }
 
 void TestAFloodOfOutputNeverTearsTheStream() {
@@ -899,29 +996,30 @@ void TestAFloodOfOutputNeverTearsTheStream() {
         return;
     }
 
-    const std::string savedCert = deskhubp::ReadAppDataFile(deskhubp::kHostCertFileName);
     const std::string savedKey = deskhubp::ReadAppDataFile(deskhubp::kHostKeyFileName);
-    const std::string savedPaired =
-        deskhubp::ReadAppDataFile(deskhubp::kPairedDevicesFileName);
-    deskhubp::ForgetAllPairedDevices();
-    deskhubp::ForgetHostIdentity();
+    const std::string savedAuthorizedKeys =
+        deskhubp::ReadAppDataFile(deskhubp::kAuthorizedKeysFileName);
+    RevokeAllClientKeys();
+    ForgetHostIdentity();
     const deskhubp::HostIdentity clientIdentity =
-        deskhubp::LoadOrCreateHostIdentity("deskhub-client");
-    deskhubp::ForgetHostIdentity();
-    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity("deskhub-test");
+        deskhubp::LoadOrCreateHostIdentity();
+    ForgetHostIdentity();
+    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity();
 
     const uint16_t port = uint16_t(kTestPort + 5);
     HostRig host;
     if (identity.Valid() && clientIdentity.Valid() &&
-        host.Start(identity, port, kTestPasscode)) {
+        host.Start(identity, port)) {
+        Check(GrantClientKey(clientIdentity),
+            "the high-output client key is authorized");
         Viewer viewer;
         viewer.Start();
         viewer.endpoint.Connect(deskhubp::QuicSettings{}, NetAddr{0x7F000001u, port},
             "deskhub-test", viewer.Hooks());
         viewer.PumpUntil([&viewer] { return viewer.connected; }, kMaxRounds);
-        viewer.BeginAuth(clientIdentity, identity.fingerprint, kTestPasscode);
+        viewer.BeginAuth(clientIdentity, identity.fingerprint);
         viewer.PumpUntil([&viewer] { return viewer.Allowed(); }, kMaxRounds);
-        viewer.client->Open(std::string(), deskhub::TermSize{80, 24}, "test-client");
+        viewer.client->Open(deskhub::TermSize{80, 24}, "test-client");
 
         if (viewer.PumpUntil([&viewer] { return viewer.opens == 1; }, kMaxRounds)) {
             viewer.PumpUntil([] { return false; }, 400);
@@ -944,12 +1042,11 @@ void TestAFloodOfOutputNeverTearsTheStream() {
     }
 
     host.Stop();
-    if (!savedCert.empty()) deskhubp::WriteAppDataFile(deskhubp::kHostCertFileName, savedCert);
     if (!savedKey.empty()) deskhubp::WriteAppDataFile(deskhubp::kHostKeyFileName, savedKey);
-    if (savedPaired.empty())
-        deskhubp::RemoveAppDataFile(deskhubp::kPairedDevicesFileName);
+    if (savedAuthorizedKeys.empty())
+        deskhubp::RemoveAppDataFile(deskhubp::kAuthorizedKeysFileName);
     else
-        deskhubp::WriteAppDataFile(deskhubp::kPairedDevicesFileName, savedPaired);
+        deskhubp::WriteAppDataFile(deskhubp::kAuthorizedKeysFileName, savedAuthorizedKeys);
 }
 
 }
@@ -957,9 +1054,10 @@ void TestAFloodOfOutputNeverTearsTheStream() {
 void RunTerminalHostTests() {
     TestHostRefusesWithoutListener();
     TestHostSharesAShell();
+    TestDroppedShellWaitsForItsClient();
+    TestAnotherClientClosesAShell();
     TestHostStopsAndAttachesShell();
     TestViewerTrustsThenRunsAShell();
-    TestTheTwoCasesAPasscodeCannotSettle();
-    TestWrongGuessesLockTheHost();
+    TestUnknownClientAndChangedHostKeyAreDenied();
     TestAFloodOfOutputNeverTearsTheStream();
 }

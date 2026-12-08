@@ -8,6 +8,15 @@ if(NOT EXISTS "${NVENC_INTERFACE_DIR}/nvEncodeAPI.h")
         "or point NVENC_INTERFACE_DIR at it")
 endif()
 
+add_library(deskhub_win_secure STATIC
+    secure/OverlappedPipe.cpp
+)
+target_compile_definitions(deskhub_win_secure PUBLIC UNICODE _UNICODE)
+target_include_directories(deskhub_win_secure PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(deskhub_win_secure PUBLIC core)
+deskhub_target_warnings(deskhub_win_secure)
+deskhub_target_hardening(deskhub_win_secure)
+
 add_library(deskhub_win_core STATIC
     SharingHost.cpp
     ElevatedShare.cpp
@@ -29,6 +38,10 @@ add_library(deskhub_win_core STATIC
     decode/WinVideoDecoder.cpp
 
     input/InputInjector.cpp
+
+    secure/SecureDesktopLink.cpp
+    secure/ServiceControlPipe.cpp
+    secure/UnattendedAccess.cpp
 )
 
 target_compile_definitions(deskhub_win_core PUBLIC UNICODE _UNICODE)
@@ -36,17 +49,18 @@ target_include_directories(deskhub_win_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${NVENC_INTERFACE_DIR}"
 )
-target_link_libraries(deskhub_win_core PUBLIC core platform)
+target_link_libraries(deskhub_win_core PUBLIC core platform deskhub_win_secure)
 target_link_libraries(deskhub_win_core PUBLIC ws2_32 iphlpapi)
 
 deskhub_target_warnings(deskhub_win_core)
+deskhub_target_hardening(deskhub_win_core)
 if(MSVC)
     target_compile_options(deskhub_win_core PUBLIC /utf-8)
-    target_compile_options(deskhub_win_core PRIVATE /sdl)
 endif()
 
 add_library(deskhub_win_view STATIC
     ../win32/FileSendWindow.cpp
+    ../win32/FlatButton.cpp
     ../win32/Viewer.cpp
     ../win32/ViewerInput.cpp
     ScreenFfiWin.cpp
@@ -54,8 +68,8 @@ add_library(deskhub_win_view STATIC
 target_include_directories(deskhub_win_view PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../win32")
 target_link_libraries(deskhub_win_view PUBLIC deskhub_win_core comctl32 comdlg32)
 deskhub_target_warnings(deskhub_win_view)
+deskhub_target_hardening(deskhub_win_view)
 if(MSVC)
-    target_compile_options(deskhub_win_view PRIVATE /sdl)
     target_link_options(deskhub_win_view INTERFACE
         "/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'")
 endif()

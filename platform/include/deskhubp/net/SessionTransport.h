@@ -1,7 +1,8 @@
 #pragma once
+#include "deskhub/auth/AuthDeadlines.h"
+#include "deskhub/auth/FailureLimiter.h"
 #include "deskhub/net/TrustStore.h"
 #include "deskhub/protocol/RecordStream.h"
-#include "deskhub/session/host/AuthThrottle.h"
 #include "deskhubp/net/QuicEndpoint.h"
 #include "deskhubp/auth/AuthNegotiation.h"
 
@@ -21,11 +22,6 @@
 
 namespace deskhubp {
 
-enum class VideoPath : uint8_t {
-    RawUdp = 0,
-    QuicDatagram = 1,
-};
-
 enum class Lane : uint8_t {
     Realtime = 0,
     Interactive = 1,
@@ -35,6 +31,10 @@ enum class Lane : uint8_t {
 inline constexpr size_t kLaneCount = 3;
 inline constexpr size_t kMaxBulkQueued = 64;
 inline constexpr unsigned kBulkEveryNthPop = 8;
+inline constexpr size_t kMaxPendingAuth = 8;
+inline constexpr uint64_t kAuthResponseTimeoutUs = 10'000'000;
+inline constexpr uint64_t kRefusalLingerUs = 2'000'000;
+inline constexpr uint32_t kClientAuthTimeoutMs = uint32_t(kAuthResponseTimeoutUs / 1000) + 5'000;
 
 struct TransportMessage {
     NetAddr from{};
@@ -44,8 +44,6 @@ struct TransportMessage {
 struct TransportAuthCallbacks {
     std::function<void(const NetAddr&, const deskhub::Fingerprint&, std::string_view name)>
         onPaired;
-    std::function<void(const NetAddr&, const deskhub::Fingerprint&, std::string_view name)>
-        onApprovalNeeded;
     std::function<void(const NetAddr&, deskhub::AuthResultCode)> onRefused;
 };
 
@@ -68,21 +66,17 @@ public:
 
     void SetHostAuth(HostAuthConfig config, TransportAuthCallbacks callbacks);
     bool RunClientAuth(const NetAddr& server, ClientAuthConfig config, uint32_t timeoutMs,
-        deskhub::AuthResultCode& outCode, bool& outHostProvedPasscode,
-        const std::atomic<bool>* cancel = nullptr);
+        deskhub::AuthResultCode& outCode, const std::atomic<bool>* cancel = nullptr);
     bool SendKeepalive(const NetAddr& peer);
-    void ApproveConnection(const NetAddr& peer, bool allowed);
     bool Authenticated(const NetAddr& peer) const;
     bool PeerAuth(const NetAddr& peer, deskhub::Fingerprint& fp, std::string& name) const;
+    bool PeerForgotThisDevice(const NetAddr& peer) const;
 
     bool SendRecord(const NetAddr& to, std::span<const uint8_t> message);
     bool SendRecordOn(const NetAddr& to, uint64_t streamId, std::span<const uint8_t> message);
 
     void SetBulkReady(std::function<bool()> fn);
     size_t BulkQueued() const;
-
-    void SetVideoPath(VideoPath path);
-    VideoPath videoPath() const;
 
     void SetOnPeerGone(std::function<void(const NetAddr&)> fn);
     void SetOnStreamBroken(std::function<void(const NetAddr&, uint64_t streamId)> fn);
@@ -99,7 +93,7 @@ public:
 private:
     QuicCallbacks MakeCallbacks();
     void OnStream(QuicConnId conn, uint64_t stream, std::span<const uint8_t> bytes);
-    void Deliver(const NetAddr& from, std::span<const uint8_t> message, bool overQuic);
+    void Deliver(const NetAddr& from, std::span<const uint8_t> message);
     bool BulkBlocked() const;
     bool BulkServable() const;
     std::deque<TransportMessage>* NextLane();
@@ -107,9 +101,20 @@ private:
     void ReportBrokenStreams();
     bool SendReliable(const NetAddr& to, uint64_t streamId,
         std::span<const uint8_t> message);
+    bool AdmitConnection(const NetAddr& peer);
     bool HandleHostAuth(const NetAddr& from, std::span<const uint8_t> message);
+    void HandleAuthStart(const NetAddr& from, std::span<const uint8_t> payload);
+    void HandleAuthResponse(const NetAddr& from, std::span<const uint8_t> payload);
+    void RefuseAfterReply(const NetAddr& peer);
     void SendAuth(const NetAddr& to, std::span<const uint8_t> message);
     void SettleHostAuth(const NetAddr& peer, HostAuth& auth, const deskhub::AuthResult& result);
+    void ForgetPeerAuth(const NetAddr& peer);
+    void DropQueuedFrom(const NetAddr& peer);
+    void RevokeForgottenPeers();
+    void ExpirePendingAuth(uint64_t nowUs);
+    std::optional<TransportMessage> TakeAuthMessage();
+    std::optional<deskhub::AuthResultCode> ClosedDuringAuth(const NetAddr& server) const;
+    void PollForAuth();
 
     QuicEndpoint endpoint_;
     std::map<uint64_t, deskhub::RecordStream> framers_;
@@ -118,15 +123,18 @@ private:
     std::vector<std::pair<NetAddr, uint64_t>> brokenStreams_;
     std::atomic<size_t> bulkDepth_{0};
     std::map<uint64_t, std::unique_ptr<HostAuth>> hostAuth_;
+    deskhub::AuthFailureLimiter authFailures_{};
+    deskhub::AuthDeadlines pendingAuth_{kMaxPendingAuth};
+    uint64_t lastPendingCapLogUs_ = 0;
     std::map<uint64_t, bool> authenticated_;
-    deskhub::AuthThrottle authThrottle_{};
     HostAuthConfig hostAuthConfig_{};
     TransportAuthCallbacks authCallbacks_{};
     bool hostAuthOn_ = false;
-    bool clientAuthOn_ = false;
+    std::atomic<bool> clientAuthOn_{false};
+    uint64_t authorizedGenerationSeen_ = 0;
+    uint64_t nextAuthorizedCheckUs_ = 0;
     std::function<void(const NetAddr&)> onPeerGone_;
     std::function<void(const NetAddr&, uint64_t streamId)> onStreamBroken_;
-    VideoPath videoPath_ = VideoPath::QuicDatagram;
     std::function<bool()> bulkReady_;
     unsigned sinceBulkPop_ = 0;
     uint32_t recvWaitMs_ = 10;

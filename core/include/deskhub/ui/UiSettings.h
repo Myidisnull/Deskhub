@@ -15,7 +15,6 @@ struct UiSettings {
     uint32_t port = kDeskhubPort;
     bool allowInput = true;
     bool clientControl = true;
-    std::string passcode{};
     std::string deviceName{};
     std::string bindIp{};
     bool autostart = false;
@@ -25,7 +24,9 @@ struct UiSettings {
     bool playAudio = true;
     bool startHidden = false;
     bool keepAwake = true;
-    bool allowNewPairings = true;
+    bool unattended = false;
+    bool shareTerminal = true;
+    bool shareFiles = true;
     std::string transferDir{};
 
     bool operator==(const UiSettings&) const = default;
@@ -42,5 +43,7 @@ std::string TruncateSettingsPath(std::string_view path);
 
 UiSettings ParseUiSettings(std::string_view text);
 std::string SerializeUiSettings(const UiSettings& settings);
+std::string StripRetiredUiSettings(std::string_view text);
+UiSettings UnattendedHostSettings(const UiSettings& settings);
 
 }

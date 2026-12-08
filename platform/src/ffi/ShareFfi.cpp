@@ -12,7 +12,8 @@
 #include "deskhub/media/QualityPreset.h"
 #include "deskhub/protocol/Wire.h"
 #include "deskhub/ui/HostRows.h"
-#include "deskhubp/ffi/DiscoveryFfi.h"
+#include "deskhubp/ffi/DevicesFfi.h"
+#include "deskhubp/ffi/SettingsFfi.h"
 #include "deskhubp/ffi/FfiText.h"
 #include "deskhubp/ffi/TermGridFill.h"
 #include "deskhubp/media/DisplayEnum.h"
@@ -22,6 +23,7 @@
 #include "deskhubp/host/FileHost.h"
 #include "deskhubp/host/TerminalHost.h"
 #include "deskhubp/system/FileStore.h"
+#include "deskhubp/system/FolderOpen.h"
 #include "deskhubp/system/UiSettingsStore.h"
 
 namespace {
@@ -51,6 +53,37 @@ ShareSource ToShareSource(const DHShareSource& s) {
     return a;
 }
 
+std::filesystem::path FilesFolder() {
+    std::filesystem::path folder;
+    {
+        std::unique_lock<std::mutex> lk(g_agentMutex, std::try_to_lock);
+        if (lk.owns_lock() && g_files) folder = g_files->Directory();
+    }
+    if (!folder.empty()) return folder;
+    const std::string chosen = deskhubp::LoadUiSettings().transferDir;
+    return chosen.empty() ? deskhubp::DefaultTransferDir() : deskhubp::FfiPath(chosen.c_str());
+}
+
+}
+
+int dh_host_columns(DHHostColumn* out, int capacity) {
+    const int count = int(deskhub::ui::kHostColumns.size());
+    if (!out || capacity <= 0) return count;
+    const int filled = capacity < count ? capacity : count;
+    for (int i = 0; i < filled; ++i) {
+        const deskhub::ui::HostColumn& column = deskhub::ui::kHostColumns[size_t(i)];
+        deskhubp::CopyToBuf(out[i].title, sizeof(out[i].title), column.title);
+        out[i].width = column.width;
+        out[i].trailing = column.align == deskhub::ui::ColumnAlign::Trailing;
+        out[i].mono = column.mono;
+    }
+    return filled;
+}
+
+DHHostTableMetrics dh_host_table_metrics(void) {
+    return DHHostTableMetrics{deskhub::ui::kHostCellGap, deskhub::ui::kHostRowHeight,
+        deskhub::ui::kHostHeaderHeight, deskhub::ui::kHostRowBarWidth,
+        deskhub::ui::kHostActionWidth, deskhub::ui::kHostRuleMargin};
 }
 
 DHShareDefaults dh_share_default_options(void) {
@@ -83,8 +116,7 @@ int dh_share_list_sources(DHShareSource* out, int capacity) {
 }
 
 bool dh_share_start(const DHShareSource* sources, int count, uint32_t fps, uint32_t bitrate_mbps,
-    uint32_t max_dim, uint16_t port, bool allow_input, const char* passcode, bool terminal,
-    bool files) {
+    uint32_t max_dim, uint16_t port, bool allow_input, bool terminal, bool files) {
     if ((!sources || count <= 0) && !terminal && !files) return false;
 
     std::vector<ShareSource> list;
@@ -101,10 +133,6 @@ bool dh_share_start(const DHShareSource* sources, int count, uint32_t fps, uint3
     opt.allowInput = allow_input;
     opt.terminal = terminal;
     opt.files = files;
-    const std::string typedPasscode = passcode ? passcode : "";
-    opt.passcode = typedPasscode.empty() || deskhub::IsValidPasscode(typedPasscode)
-                       ? typedPasscode
-                       : deskhubp::HostPasscode();
     std::filesystem::path transferDir;
     {
         const deskhub::ui::UiSettings stored = deskhubp::LoadUiSettings();
@@ -114,7 +142,6 @@ bool dh_share_start(const DHShareSource* sources, int count, uint32_t fps, uint3
         opt.clipboardSync = stored.clipboardSync;
         opt.audio = stored.shareAudio;
         opt.deviceName = stored.deviceName;
-        opt.allowNewPairings = stored.allowNewPairings;
     }
 
     std::lock_guard<std::mutex> lk(g_agentMutex);
@@ -167,11 +194,6 @@ bool dh_share_audio_running(void) {
     return g_audioTarget != nullptr && g_audioTarget->audioRunning();
 }
 
-bool dh_share_terminal_active(void) {
-    std::unique_lock<std::mutex> lk(g_agentMutex, std::try_to_lock);
-    return lk.owns_lock() && g_terminal && g_terminal->Running();
-}
-
 bool dh_share_files_active(void) {
     std::unique_lock<std::mutex> lk(g_agentMutex, std::try_to_lock);
     return lk.owns_lock() && g_files && g_files->Running();
@@ -182,22 +204,12 @@ void dh_share_stop_files(void) {
     if (g_files) g_files->Stop();
 }
 
-int dh_share_files_dir(char* out, int capacity) {
-    if (!out || capacity <= 0) return 0;
-    out[0] = '\0';
-    std::filesystem::path folder;
-    {
-        std::unique_lock<std::mutex> lk(g_agentMutex, std::try_to_lock);
-        if (lk.owns_lock() && g_files) folder = g_files->Directory();
-    }
-    if (folder.empty()) {
-        const std::string chosen = deskhubp::LoadUiSettings().transferDir;
-        folder = chosen.empty() ? deskhubp::DefaultTransferDir()
-                                : deskhubp::FfiPath(chosen.c_str());
-    }
-    const std::u8string text = folder.u8string();
-    deskhubp::CopyToBuf(out, size_t(capacity), std::string(text.begin(), text.end()));
-    return int(std::strlen(out));
+int dh_share_files_folder(char* out, int capacity) {
+    return deskhubp::FillText(out, capacity, deskhubp::PathText(FilesFolder()));
+}
+
+bool dh_share_open_files_folder(void) {
+    return deskhubp::OpenFolder(FilesFolder());
 }
 
 void dh_share_kick_shell(uint32_t term_id) {
@@ -244,38 +256,9 @@ void dh_share_local_send_key(uint32_t term_id, int32_t key, uint32_t codepoint, 
     if (g_terminal) g_terminal->SendLocalKey(term_id, event);
 }
 
-void dh_share_local_send_text(uint32_t term_id, const char* utf8) {
-    if (utf8 == nullptr || *utf8 == '\0') return;
-    std::lock_guard<std::mutex> lk(g_agentMutex);
-    if (g_terminal) g_terminal->SendLocalText(term_id, utf8);
-}
-
 void dh_share_local_resize(uint32_t term_id, uint16_t cols, uint16_t rows) {
     std::lock_guard<std::mutex> lk(g_agentMutex);
     if (g_terminal) g_terminal->ResizeLocal(term_id, deskhub::TermSize{cols, rows});
-}
-
-int dh_share_take_pairing_requests(DHPairingRequest* out, int capacity) {
-    if (!out || capacity <= 0) return 0;
-    std::vector<deskhubp::PairingRequest> requests;
-    {
-        std::unique_lock<std::mutex> lk(g_agentMutex, std::try_to_lock);
-        if (!lk.owns_lock() || !g_agent) return 0;
-        requests = g_agent->TakePairingRequests(size_t(capacity));
-    }
-    const int count = int(requests.size()) < capacity ? int(requests.size()) : capacity;
-    for (int i = 0; i < count; ++i) {
-        out[i].addrPacked = requests[size_t(i)].addrPacked;
-        deskhubp::CopyToBuf(out[i].shortKey, sizeof(out[i].shortKey),
-            requests[size_t(i)].shortKey);
-        deskhubp::CopyToBuf(out[i].name, sizeof(out[i].name), requests[size_t(i)].name);
-    }
-    return count;
-}
-
-void dh_share_answer_pairing(uint64_t addr_packed, bool allowed) {
-    std::lock_guard<std::mutex> lk(g_agentMutex);
-    if (g_agent) g_agent->AnswerPairing(addr_packed, allowed);
 }
 
 void dh_share_stop_source(uint8_t source_id) {
@@ -383,6 +366,11 @@ int dh_share_clip_take(char* out, int capacity) {
     if (!text) return 0;
     deskhubp::CopyToBuf(out, size_t(capacity), *text);
     return int(std::strlen(out));
+}
+
+void dh_share_set_clipboard_sync(bool on) {
+    std::lock_guard<std::mutex> lk(g_agentMutex);
+    if (g_agent) g_agent->SetClipboardSync(on);
 }
 
 int dh_share_bind_warning(char* out, int capacity) {

@@ -16,10 +16,9 @@ enum class Verb {
     Version,
     Displays,
     Sources,
-    Scan,
-    Probe,
     Devices,
     Trust,
+    Host,
     Settings,
     Share,
     Shell,
@@ -27,26 +26,25 @@ enum class Verb {
     Send,
 };
 
-enum class PairingPolicy { Deny,
-    Allow,
-    Ask };
-
 enum class DevicesAction { List,
+    Add,
+    Public,
     Forget,
-    ForgetAll };
+    ForgetAll,
+    Requests,
+    Approve,
+    Deny };
 
 enum class TrustAction { List,
+    Add,
+    Public,
     Forget,
-    ForgetAll };
+    ForgetAll,
+    Update };
 
 enum class SettingsAction { List,
     Get,
     Set };
-
-enum class PasscodeSource { Absent,
-    Literal,
-    Stdin,
-    File };
 
 enum class ExitCode {
     Ok = 0,
@@ -54,19 +52,16 @@ enum class ExitCode {
     Usage = 2,
     Unreachable = 3,
     Refused = 4,
-    KeyChanged = 5,
     NothingToShare = 6,
-    PermissionMissing = 7,
     BindFailed = 8,
     Unsupported = 9,
     Interrupted = 130,
 };
 
-inline constexpr uint32_t kDefaultTimeoutMs = 400;
-inline constexpr uint32_t kMaxTimeoutMs = 60000;
 inline constexpr uint32_t kDefaultStatusIntervalMs = 5000;
 inline constexpr uint32_t kMinStatusIntervalMs = 200;
 inline constexpr uint32_t kMaxStatusIntervalMs = 3600000;
+inline constexpr uint32_t kMaxApprovalWaitSeconds = 600;
 
 inline constexpr const char* kEveryDisplay = "all";
 
@@ -74,6 +69,11 @@ struct ConnectOptions {
     std::vector<std::string> sources{};
     bool control = true;
     std::optional<bool> audio{};
+};
+
+struct ShellOptions {
+    bool list = false;
+    uint32_t resumeId = 0;
 };
 
 struct SendOptions {
@@ -86,16 +86,15 @@ struct ShareOptions {
     bool terminal = false;
     bool files = false;
     std::optional<std::string> filesDir{};
-    PairingPolicy pairing = PairingPolicy::Deny;
     uint32_t statusIntervalMs = kDefaultStatusIntervalMs;
     bool status = true;
+    bool qr = false;
 
     std::optional<uint32_t> fps{};
     std::optional<uint32_t> bitrateMbps{};
     std::optional<uint32_t> maxDim{};
     std::optional<bool> allowInput{};
     std::optional<bool> audio{};
-    std::optional<bool> allowNewPairings{};
     std::optional<std::string> bindIp{};
 };
 
@@ -107,15 +106,18 @@ struct Command {
     bool json = false;
     bool quiet = false;
     bool verbose = false;
+    bool accessSyntax = false;
+    std::optional<std::string> configDir{};
 
     std::string address{};
+    std::string profileAlias{};
+    std::string pairingInvite{};
     uint16_t port = kDeskhubPort;
     bool portGiven = false;
-    uint32_t timeoutMs = kDefaultTimeoutMs;
 
-    PasscodeSource passcodeSource = PasscodeSource::Absent;
-    std::string passcode{};
     std::optional<std::string> deviceName{};
+    bool acceptNewHostKey = false;
+    std::optional<uint32_t> approvalWaitSeconds{};
 
     DevicesAction devices = DevicesAction::List;
     TrustAction trust = TrustAction::List;
@@ -128,6 +130,7 @@ struct Command {
     ShareOptions share{};
     ConnectOptions connect{};
     SendOptions send{};
+    ShellOptions shell{};
 };
 
 ui::UiSettings ApplyShareOptions(const Command& command, ui::UiSettings settings);

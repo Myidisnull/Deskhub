@@ -8,6 +8,7 @@ extern "C" {
 #endif
 
 typedef struct DHTermSession DHTermSession;
+typedef struct DHTermSessionInfo DHTermSessionInfo;
 
 typedef enum {
     DHTermIdle = 0,
@@ -51,15 +52,6 @@ typedef enum {
     DHTermKeyF12 = 26,
 } DHTermKeyCode;
 
-#define DH_TERM_ATTR_BOLD (1u << 0)
-#define DH_TERM_ATTR_DIM (1u << 1)
-#define DH_TERM_ATTR_ITALIC (1u << 2)
-#define DH_TERM_ATTR_UNDERLINE (1u << 3)
-#define DH_TERM_ATTR_BLINK (1u << 4)
-#define DH_TERM_ATTR_REVERSE (1u << 5)
-#define DH_TERM_ATTR_HIDDEN (1u << 6)
-#define DH_TERM_ATTR_STRIKE (1u << 7)
-
 typedef struct {
     uint32_t codepoint;
     uint8_t fgR, fgG, fgB;
@@ -82,11 +74,43 @@ typedef struct {
     void (*onState)(int32_t state, const char* message, void* user);
     void (*onRedraw)(void* user);
     void (*onTrustAsked)(int32_t verdict, const char* fingerprint, void* user);
+    void (*onSessions)(const DHTermSessionInfo* infos, uint32_t count, void* user);
     void* user;
 } DHTermCallbacks;
 
-DHTermSession* dh_term_open(const char* address, const char* passcode, uint16_t cols,
-    uint16_t rows, const DHTermCallbacks* callbacks);
+#define DH_TERM_NAME_LEN 65
+#define DH_TERM_LINE_LEN 192
+
+struct DHTermSessionInfo {
+    uint32_t termId;
+    int32_t state;
+    uint16_t cols;
+    uint16_t rows;
+    char name[DH_TERM_NAME_LEN];
+    char line[DH_TERM_LINE_LEN];
+    bool resumable;
+    bool closable;
+};
+
+DHTermSession* dh_term_open(const char* address, uint16_t cols, uint16_t rows,
+    const DHTermCallbacks* callbacks);
+
+DHTermSession* dh_term_open_deferred(const char* address, uint16_t cols, uint16_t rows,
+    const DHTermCallbacks* callbacks);
+
+void dh_term_open_new(DHTermSession* s);
+
+void dh_term_resume(DHTermSession* s, uint32_t termId);
+
+void dh_term_close_session(DHTermSession* s, uint32_t termId);
+
+void dh_term_request_sessions(DHTermSession* s);
+
+bool dh_term_sessions_known(DHTermSession* s);
+
+uint32_t dh_term_session_count(DHTermSession* s);
+
+bool dh_term_session_info(DHTermSession* s, uint32_t index, DHTermSessionInfo* out);
 
 void dh_term_stop(DHTermSession* s);
 
@@ -109,8 +133,6 @@ void dh_term_send_key(DHTermSession* s, int32_t key, uint32_t codepoint, bool sh
     bool ctrl);
 
 void dh_term_send_text(DHTermSession* s, const char* utf8);
-
-void dh_term_paste(DHTermSession* s, const char* utf8);
 
 void dh_term_resize(DHTermSession* s, uint16_t cols, uint16_t rows);
 

@@ -57,20 +57,31 @@ int main() {
     std::printf("--- net: pre-session source query over loopback ---\n");
     RunSourceQueryTests();
 
-    std::printf("--- net: host probe + device status poller over loopback ---\n");
-    RunHostProbeTests();
-
-    std::printf("--- net: which neighbours a LAN scan would knock on ---\n");
-    RunLanScannerTests();
-
     std::printf("--- system: app data files next to the logs ---\n");
     RunAppDataFileTests();
 
+    std::printf("--- system: the machine folder a root daemon keeps ---\n");
+    RunMachineFolderTests();
+
+    std::printf("--- net: Unix socket between the app and the daemon ---\n");
+    RunLocalSocketTests();
+
     std::printf("--- system: the host's own key pair and the machines it trusts ---\n");
     RunHostIdentityTests();
+    RunAccessRequestsFileTests();
+    RunPairingTokenFileTests();
 
     std::printf("--- system: proving which machine, and that it knows the code ---\n");
     RunAuthProofTests();
+
+    std::printf("--- host: what the app hands the daemon for access before sign-in ---\n");
+    RunUnattendedPushTests();
+
+    std::printf("--- host: the daemon that keeps access before sign-in ---\n");
+    RunUnattendedDaemonTests();
+
+    std::printf("--- client: saved hosts and their pinned keys ---\n");
+    RunHostProfilesTests();
 
     std::printf("--- session: pairing a machine, and letting it back in later ---\n");
     RunAuthNegotiationTests();
@@ -80,6 +91,9 @@ int main() {
 
     std::printf("--- net: the session transport the host and viewer loops speak through ---\n");
     RunSessionTransportTests();
+
+    std::printf("--- net: admission lives and dies with its connection ---\n");
+    RunTransportAdmissionTests();
 
     std::printf("--- session: the one link every client surface shares ---\n");
     RunHostLinkTests();
@@ -93,9 +107,6 @@ int main() {
 
     std::printf("--- session: files from a viewer to the host, over QUIC ---\n");
     RunFileTransferPlatformTests();
-
-    RunSharingHostTests();
-    RunDiscoveryFfiTests();
 
     std::printf("--- ffi: string handover to the managed clients ---\n");
     RunFfiTextTests();

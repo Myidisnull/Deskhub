@@ -16,44 +16,29 @@ void TestWireRoundtrip() {
     std::printf("[wire] round-trip HELLO / HELLO_ACK / PING / REQUEST_KEYFRAME...\n");
     uint8_t buf[kMaxDatagram];
 
-    Hello h{0xDEADBEEF, kCodecMaskH264, 2560, 1440, 120, 0x0001};
-    h.passcode = "0417";
+    Hello h{0xDEADBEEF, 2560, 1440, 0x0001};
     size_t n = BuildHello(buf, h);
-    Check(n == kCommonHeaderSize + 14 + kPasscodeDigits + 1, "HELLO size");
+    Check(n == kCommonHeaderSize + 12, "HELLO size");
     auto ch = ParseCommonHeader(std::span<const uint8_t>(buf, n));
     Check(ch && ch->type == MsgType::Hello && ch->sessionId == 0, "HELLO header");
     auto hp = ParseHello(PayloadOf(std::span<const uint8_t>(buf, n)));
-    Check(hp && hp->clientId == h.clientId && hp->codecMask == h.codecMask &&
+    Check(hp && hp->clientId == h.clientId &&
               hp->maxWidth == h.maxWidth && hp->maxHeight == h.maxHeight &&
-              hp->desiredFps == h.desiredFps && hp->features == h.features,
+              hp->features == h.features,
         "HELLO payload");
-    Check(hp && hp->passcode == "0417", "HELLO carries the passcode with leading zero");
     Check(hp && hp->clientName.empty(), "HELLO without a name parses as empty");
 
-    h.passcode.clear();
-    n = BuildHello(buf, h);
-    hp = ParseHello(PayloadOf(std::span<const uint8_t>(buf, n)));
-    Check(hp && hp->passcode.empty(), "HELLO without a passcode parses as empty");
-
-    h.passcode = "12ab";
-    n = BuildHello(buf, h);
-    hp = ParseHello(PayloadOf(std::span<const uint8_t>(buf, n)));
-    Check(hp && hp->passcode.empty(), "an invalid passcode is never put on the wire");
-
-    h.passcode = "0417";
     h.clientName =
         "Ph\xC3\xB2ng kh\xC3\xA1"
         "ch";
     n = BuildHello(buf, h);
-    Check(n == kCommonHeaderSize + 14 + kPasscodeDigits + 1 + h.clientName.size(),
+    Check(n == kCommonHeaderSize + 12 + h.clientName.size(),
         "HELLO size grows by the name bytes");
     hp = ParseHello(PayloadOf(std::span<const uint8_t>(buf, n)));
     Check(hp && hp->clientName == h.clientName, "HELLO carries the UTF-8 client name");
-    Check(hp && hp->passcode == "0417", "the passcode still parses in front of the name");
 
-    hp = ParseHello(PayloadOf(std::span<const uint8_t>(buf, kCommonHeaderSize + 18)));
-    Check(hp && hp->clientName.empty() && hp->passcode == "0417",
-        "a legacy 18-byte HELLO parses with an empty name");
+    hp = ParseHello(PayloadOf(std::span<const uint8_t>(buf, kCommonHeaderSize + 12)));
+    Check(hp && hp->clientName.empty(), "a name longer than the datagram is dropped");
 
     std::string longName;
     while (longName.size() < kMaxClientNameBytes + 20) longName += "\xE1\xBA\xA1";
@@ -72,26 +57,12 @@ void TestWireRoundtrip() {
     Check(hp && hp->clientName == "a btab", "control characters are stripped from the name");
     h.clientName.clear();
 
-    Check(IsValidPasscode("0000") && IsValidPasscode("9999"), "all-digit passcodes are valid");
-    Check(!IsValidPasscode("123") && !IsValidPasscode("12345") && !IsValidPasscode("12a4"),
-        "wrong length or non-digits are invalid");
-
-    Check(PasscodeFromRandom(0) == "0000" && PasscodeFromRandom(kPasscodeRange - 1) == "9999",
-        "the generator spans the whole 4-digit range");
-    Check(PasscodeFromRandom(417) == "0417", "a small draw keeps its leading zeros");
-    Check(PasscodeFromRandom(kPasscodeRange) == "0000" &&
-              PasscodeFromRandom(0xFFFFFFFFu) == "7295",
-        "draws past the range wrap instead of overflowing");
-    for (uint32_t seed = 0; seed < 5000; seed += 7)
-        Check(IsValidPasscode(PasscodeFromRandom(seed * 2654435761u)),
-            "every generated passcode passes validation");
-
-    HelloAck a{0xCAFE0001, Codec::H264, 1920, 1080, 60, 20'000'000, 123'456'789'012ull};
+    HelloAck a{0xCAFE0001, 1920, 1080, 60, 20'000'000};
     n = BuildHelloAck(buf, a);
     auto ap = ParseHelloAck(PayloadOf(std::span<const uint8_t>(buf, n)));
-    Check(ap && ap->sessionId == a.sessionId && ap->codec == a.codec &&
+    Check(ap && ap->sessionId == a.sessionId && !ap->rejected &&
               ap->width == a.width && ap->height == a.height && ap->fps == a.fps &&
-              ap->bitrateBps == a.bitrateBps && ap->timebaseUs == a.timebaseUs,
+              ap->bitrateBps == a.bitrateBps,
         "HELLO_ACK payload");
 
     PingPong p{7, 999'999'999'999ull};
@@ -159,16 +130,31 @@ void TestSourceListWire() {
     Check(ch && !HostCapsOfFlags(ch->flags).acceptsInput &&
               !HostCapsOfFlags(ch->flags).terminal,
         "a host that says nothing promises nothing");
+    Check(ParseSourceListHostName(PayloadOf(std::span<const uint8_t>(buf, n))).empty(),
+        "a host that gives no name sends an empty one");
 
-    Hello h{0xDEADBEEF, kCodecMaskH264, 2560, 1440, 120, 0, 5};
+    n = BuildSourceList(buf, in, HostCaps{}, "Office PC");
+    const auto payload = PayloadOf(std::span<const uint8_t>(buf, n));
+    Check(ParseSourceListHostName(payload) == "Office PC",
+        "SOURCE_LIST carries the host's device name after the sources");
+    Check(ParseSourceList(payload, out) == in.size(), "and the sources still parse beside it");
+    n = BuildSourceList(buf, {}, HostCaps{}, std::string(200, 'x'));
+    Check(ParseSourceListHostName(PayloadOf(std::span<const uint8_t>(buf, n))).size() ==
+              kMaxClientNameBytes,
+        "an over-long host name is cut to the device-name limit");
+    n = BuildSourceList(buf, {}, HostCaps{}, "tab\there");
+    Check(ParseSourceListHostName(PayloadOf(std::span<const uint8_t>(buf, n))) == "tab here",
+        "control characters never reach the screen");
+    Check(ParseSourceListHostName(PayloadOf(std::span<const uint8_t>(buf, n - 1))).empty(),
+        "a truncated host name is dropped rather than read past the end");
+
+    Hello h{0xDEADBEEF, 2560, 1440, 0, 5};
     n = BuildHello(buf, h);
     auto hp = ParseHello(PayloadOf(std::span<const uint8_t>(buf, n)));
     Check(hp && hp->sourceId == 5, "HELLO carries sourceId");
 
-    const uint8_t legacy13[13] = {0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01, 0x0A, 0x00,
-        0x05, 0xA0, 120, 0x00, 0x00};
-    auto old = ParseHello(std::span<const uint8_t>(legacy13, sizeof(legacy13)));
-    Check(old && old->sourceId == 0, "13-byte HELLO still parses as source 0");
+    Check(!ParseHello(PayloadOf(std::span<const uint8_t>(buf, n - 1))).has_value(),
+        "a HELLO cut before its name length is refused");
 }
 
 void TestOversizedPacketsRejected() {
@@ -314,19 +300,19 @@ void TestWireCoverage() {
     }
     Check(PayloadOf(std::span<const uint8_t>(buf, 4)).empty(), "PayloadOf on short datagram = empty");
 
-    Check(!ParseHello(std::span<const uint8_t>(buf, 12)).has_value(), "short HELLO");
-    Check(!ParseHelloAck(std::span<const uint8_t>(buf, 21)).has_value(), "short HELLO_ACK");
+    Check(!ParseHello(std::span<const uint8_t>(buf, 11)).has_value(), "short HELLO");
+    Check(!ParseHelloAck(std::span<const uint8_t>(buf, 14)).has_value(), "short HELLO_ACK");
     Check(!ParsePingPong(std::span<const uint8_t>(buf, 11)).has_value(), "short PING");
-    Check(!ParseFeedback(std::span<const uint8_t>(buf, 8)).has_value(), "short FEEDBACK");
+    Check(!ParseFeedback(std::span<const uint8_t>(buf, 6)).has_value(), "short FEEDBACK");
     Check(!ParseReconfig(std::span<const uint8_t>(buf, 7)).has_value(), "short RECONFIG");
     Check(!ParseSetFocus(std::span<const uint8_t>(buf, 0)).has_value(), "empty SET_FOCUS");
     SourceInfo so[kMaxSources];
     Check(ParseSourceList(std::span<const uint8_t>(buf, 0), so) == 0,
         "empty SOURCE_LIST -> 0");
 
-    size_t n = BuildFeedback(buf, 7, Feedback{10, 5, 33, 1234});
+    size_t n = BuildFeedback(buf, 7, Feedback{5, 33, 1234});
     auto fb = ParseFeedback(PayloadOf(std::span<const uint8_t>(buf, n)));
-    Check(fb && fb->lostFrames == 10 && fb->lossPct == 5 && fb->rttMs == 33 &&
+    Check(fb && fb->lossPct == 5 && fb->rttMs == 33 &&
               fb->recvBitrateKbps == 1234,
         "FEEDBACK round-trip");
 
@@ -335,13 +321,8 @@ void TestWireCoverage() {
     Check(rc && rc->width == 1280 && rc->height == 720 && rc->bitrateBps == 5'000'000 &&
               rc->fps == 30,
         "RECONFIG round-trip (with fps)");
-
-    {
-        const uint8_t legacy[8] = {0x05, 0x00, 0x02, 0xD0, 0x00, 0x4C, 0x4B, 0x40};
-        auto old = ParseReconfig(std::span<const uint8_t>(legacy, 8));
-        Check(old && old->width == 0x0500 && old->height == 0x02D0 && old->fps == 0,
-            "8-byte RECONFIG from an old host still parses, fps = 0 = unspecified");
-    }
+    Check(!ParseReconfig(PayloadOf(std::span<const uint8_t>(buf, n - 1))).has_value(),
+        "a RECONFIG without its fps byte is refused");
 
     n = BuildSetFocus(buf, 7, true);
     auto sf = ParseSetFocus(PayloadOf(std::span<const uint8_t>(buf, n)));
@@ -468,31 +449,34 @@ void TestSourceListTruncation() {
 }
 
 void TestHelloAckReserved() {
-    std::printf("[wire] HELLO_ACK: reserved bytes stay, reason keeps its offset...\n");
+    std::printf("[wire] HELLO_ACK: a rejection carries its reason...\n");
     uint8_t buf[kMaxDatagram];
 
     HelloAck a{};
     a.sessionId = 0x1234;
-    a.codec = Codec::H264;
     a.width = 2560;
     a.height = 1600;
     a.fps = 60;
     a.bitrateBps = 20'000'000;
-    a.timebaseUs = 0x1122334455667788ull;
+    a.rejected = true;
     a.reason = RejectReason::Busy;
     const size_t n = BuildHelloAck(buf, a);
     const auto pl = PayloadOf(std::span<const uint8_t>(buf, n));
-    Check(pl.size() == 25, "HELLO_ACK is still 25 bytes");
-    Check(pl[22] == 0 && pl[23] == 0, "the reserved bytes go out as zero");
-    Check(pl[24] == uint8_t(RejectReason::Busy), "reason still sits at offset 24");
+    Check(pl.size() == 15, "HELLO_ACK is 15 bytes");
+    Check(pl[4] == 1, "the rejected flag sits at offset 4");
+    Check(pl[14] == uint8_t(RejectReason::Busy), "and the reason at offset 14");
 
     const auto got = ParseHelloAck(pl);
-    Check(got && got->timebaseUs == a.timebaseUs, "the fields before the reserved bytes survive");
-    Check(got && got->reason == RejectReason::Busy, "reason round-trip");
+    Check(got && got->bitrateBps == a.bitrateBps, "every field survives");
+    Check(got && got->rejected && got->reason == RejectReason::Busy, "reason round-trip");
 
-    const auto old = ParseHelloAck(pl.first(22));
-    Check(old.has_value(), "a 22-byte HELLO_ACK still parses");
-    Check(old && old->reason == RejectReason::None, "a host too old to say why is read as None");
+    Check(!ParseHelloAck(pl.first(14)).has_value(), "a HELLO_ACK without its reason is refused");
+    std::vector<uint8_t> bad(pl.begin(), pl.end());
+    bad[4] = 2;
+    Check(!ParseHelloAck(bad).has_value(), "a rejected flag other than 0 or 1 is refused");
+    bad[4] = 1;
+    bad[14] = uint8_t(RejectReason::Busy) + 1;
+    Check(!ParseHelloAck(bad).has_value(), "and so is a reason this version does not know");
 }
 
 void TestParseGarbage() {
@@ -579,11 +563,11 @@ void TestRecordFraming() {
 }
 
 void TestPacketClassification() {
-    std::printf("[wire] QUIC and beacon packets share a port and stay apart...\n");
+    std::printf("[wire] QUIC and plain source-list packets share a port and stay apart...\n");
     uint8_t buf[kMaxDatagram];
     const size_t n = BuildListSources(buf);
     Check(ClassifyPacket(std::span<const uint8_t>(buf, n)) == PacketKind::Deskhub,
-        "a beacon query is a Deskhub packet");
+        "a source-list query is a Deskhub packet");
 
     const uint8_t longHeader[16] = {0xC3, 0x00, 0x00, 0x00, 0x01};
     Check(ClassifyPacket(longHeader) == PacketKind::Quic, "a QUIC long header is QUIC");
@@ -601,10 +585,11 @@ void TestPacketClassification() {
               PacketKind::Unknown,
         "a Deskhub packet too short for a header is not claimed either");
 
-    const uint8_t legacy[kCommonHeaderSize] = {1, uint8_t(MsgType::ListSources)};
-    Check(ClassifyPacket(legacy) == PacketKind::Deskhub,
-        "a 4.x packet still classifies as ours so it can be answered with a version error");
-    Check(!ParseCommonHeader(legacy).has_value(), "...but it does not parse as version 2");
+    const uint8_t older[kCommonHeaderSize] = {kProtocolVersion - 1,
+        uint8_t(MsgType::ListSources)};
+    Check(ClassifyPacket(older) == PacketKind::Unknown,
+        "an older version is not claimed as ours either");
+    Check(!ParseCommonHeader(older).has_value(), "and does not parse");
 
     for (int i = 0; i < 2000; ++i) {
         std::vector<uint8_t> d(1 + Rnd() % 64);
@@ -624,23 +609,15 @@ void TestTerminalWire() {
     TermOpen open;
     open.size = TermSize{120, 40};
     open.resumeId = 0;
-    open.passcode = "0417";
     open.clientName = "Pixel 9";
     size_t n = BuildTermOpen(buf, open);
     auto h = ParseCommonHeader(std::span<const uint8_t>(buf, n));
     Check(h && h->type == MsgType::TermOpen && h->chan == Chan::Terminal,
         "TERM_OPEN rides the terminal channel");
     auto op = ParseTermOpen(PayloadOf(std::span<const uint8_t>(buf, n)));
-    Check(op && op->size == open.size && op->passcode == "0417" &&
-              op->clientName == "Pixel 9" && op->resumeId == 0,
+    Check(op && op->size == open.size && op->clientName == "Pixel 9" && op->resumeId == 0,
         "TERM_OPEN round-trip");
 
-    open.passcode = "abcd";
-    n = BuildTermOpen(buf, open);
-    op = ParseTermOpen(PayloadOf(std::span<const uint8_t>(buf, n)));
-    Check(op && op->passcode.empty(), "an invalid passcode never goes on the wire");
-
-    open.passcode = "0417";
     open.resumeId = 0xABCD1234;
     n = BuildTermOpen(buf, open);
     op = ParseTermOpen(PayloadOf(std::span<const uint8_t>(buf, n)));
@@ -698,7 +675,7 @@ void TestTerminalWire() {
               BuildTermExit(tiny, 1, 0) == 0,
         "every terminal builder refuses a buffer too small to hold it");
 
-    Check(!ParseTermOpen(std::span<const uint8_t>(buf, 12)).has_value(), "short TERM_OPEN");
+    Check(!ParseTermOpen(std::span<const uint8_t>(buf, 8)).has_value(), "short TERM_OPEN");
     Check(!ParseTermOpenAck(std::span<const uint8_t>(buf, 5)).has_value(), "short TERM_OPEN_ACK");
     Check(!ParseTermResize(std::span<const uint8_t>(buf, 3)).has_value(), "short TERM_RESIZE");
     Check(!ParseTermExit(std::span<const uint8_t>(buf, 3)).has_value(), "short TERM_EXIT");
@@ -718,9 +695,52 @@ void TestTerminalWire() {
         ParseTermOpenAck(d);
         ParseTermResize(d);
         ParseTermExit(d);
+        ParseTermListAck(d);
         ReadRecord(d);
         ClassifyPacket(d);
     }
+    TermSessionList offered;
+    TermSessionEntry kept;
+    kept.termId = 7;
+    kept.state = TerminalState::Detached;
+    kept.size = TermSize{80, 24};
+    kept.clientName = "Pixel 9";
+    offered.sessions.push_back(kept);
+    TermSessionEntry live;
+    live.termId = 9;
+    offered.sessions.push_back(live);
+    const size_t ln = BuildTermListAck(buf, offered);
+    Check(ln != 0, "a session listing fits the datagram");
+    const auto lh = ParseCommonHeader(std::span<const uint8_t>(buf, ln));
+    Check(lh && lh->type == MsgType::TermListAck && lh->chan == Chan::Terminal,
+        "TERM_LIST_ACK rides the terminal channel");
+    const auto parsed = ParseTermListAck(PayloadOf(std::span<const uint8_t>(buf, ln)));
+    Check(parsed && parsed->sessions.size() == 2, "both sessions come back");
+    Check(parsed && parsed->sessions[0].termId == 7 &&
+              parsed->sessions[0].state == TerminalState::Detached &&
+              parsed->sessions[0].size == TermSize{80, 24} &&
+              parsed->sessions[0].clientName == "Pixel 9",
+        "a kept shell round-trips with its state, size and owner");
+    Check(parsed && parsed->sessions[1].termId == 9 &&
+              parsed->sessions[1].state == TerminalState::Live &&
+              parsed->sessions[1].clientName.empty(),
+        "and a fresh one keeps its defaults");
+
+    const size_t lq = BuildTermList(buf);
+    const auto lqh = ParseCommonHeader(std::span<const uint8_t>(buf, lq));
+    Check(lq != 0 && lqh && lqh->type == MsgType::TermList && lqh->chan == Chan::Terminal,
+        "TERM_LIST asks on the terminal channel with no payload at all");
+    Check(BuildTermList(tiny) == 0, "even the listing needs room for its header");
+
+    const uint8_t badState[] = {1, 0, 7, 0, 0, 0, 5, 80, 0, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    Check(!ParseTermListAck(badState).has_value(), "a state no shell can be in is rejected");
+    const uint8_t badCount[] = {uint8_t(kMaxTermListEntries + 1), 0};
+    Check(!ParseTermListAck(badCount).has_value(), "a listing larger than any host keeps is rejected");
+    const uint8_t cutShort[] = {1, 0, 7, 0, 0, 0, 1};
+    Check(!ParseTermListAck(cutShort).has_value(), "a listing cut mid-entry is rejected");
+    const uint8_t nameOverrun[] = {1, 0, 7, 0, 0, 0, 1, 80, 0, 24, 0, 0, 0, 0, 0, 0, 0, 0, 5, 'a', 'b'};
+    Check(!ParseTermListAck(nameOverrun).has_value(), "a name longer than the payload is rejected");
+    Check(!ParseTermListAck(std::span<const uint8_t>(buf, 1)).has_value(), "short TERM_LIST_ACK");
     Check(true, "the terminal parsers survived 300 garbage payloads");
 }
 
@@ -728,116 +748,138 @@ void TestTerminalWire() {
 
 namespace {
 
-void TestStateEventClassification() {
-    std::printf("[wire] only keys and mouse buttons carry pressed state...\n");
-    Check(IsStateEvent(InputType::Key), "a key press is a state event");
-    Check(IsStateEvent(InputType::MouseButton), "a mouse button is a state event");
-    Check(!IsStateEvent(InputType::MouseMove), "a mouse move is not");
-    Check(!IsStateEvent(InputType::MouseWheel), "a wheel tick is not");
-}
-
 }
 
 void TestAuthWire() {
-    std::printf("[wire] the pairing handshake survives the wire, and junk does not...\n");
+    std::printf("[wire] versioned key authentication survives the wire, and old layouts do not...\n");
     uint8_t buf[kMaxDatagram];
 
     AuthStart start;
     start.publicKey.assign(91, 0x31);
     start.clientName = "manh laptop";
-    start.hasPasscode = true;
     size_t n = BuildAuthStart(buf, start);
     Check(n > 0, "a machine announces the key it holds");
     std::optional<AuthStart> gotStart = ParseAuthStart(PayloadOf(std::span<const uint8_t>(buf, n)));
     Check(gotStart && gotStart->publicKey == start.publicKey,
         "and the key arrives byte for byte - the host hashes it to get the fingerprint");
     Check(gotStart && gotStart->clientName == "manh laptop", "so does the name it goes by");
-    Check(gotStart && gotStart->hasPasscode, "and whether it brought a passcode to prove");
+    Check(gotStart && gotStart->pairingToken.empty(), "and a plain offer carries no token");
+    Check(buf[kCommonHeaderSize] == 0 && GetU16(buf + kCommonHeaderSize + 1) == 91 &&
+              buf[n - 2] == 0 && buf[n - 1] == kAuthVersion,
+        "the compatibility prefix is fixed, an empty token length follows the name, then the "
+        "auth version");
 
-    start.hasPasscode = false;
+    AuthStart invited = start;
+    invited.pairingToken.assign(kPairingTokenBytes, 0x5A);
+    const size_t tokened = BuildAuthStart(buf, invited);
+    Check(tokened == n + kPairingTokenBytes, "a pairing token adds exactly its own bytes");
+    const std::optional<AuthStart> gotInvited =
+        ParseAuthStart(PayloadOf(std::span<const uint8_t>(buf, tokened)));
+    Check(gotInvited && gotInvited->pairingToken == invited.pairingToken &&
+              gotInvited->publicKey == start.publicKey && gotInvited->clientName == start.clientName,
+        "the token arrives whole beside the key and name");
+    invited.pairingToken.resize(kPairingTokenBytes - 1);
+    Check(BuildAuthStart(buf, invited) == 0, "a token of the wrong length cannot be sent");
+    buf[kCommonHeaderSize + 1 + 2 + 91 + 1 + 11] = kPairingTokenBytes - 1;
+    Check(!ParseAuthStart(PayloadOf(std::span<const uint8_t>(buf, tokened))).has_value(),
+        "nor received");
     n = BuildAuthStart(buf, start);
-    gotStart = ParseAuthStart(PayloadOf(std::span<const uint8_t>(buf, n)));
-    Check(gotStart && !gotStart->hasPasscode,
-        "a machine with no code says so, and the host will ask its user instead");
-
-    Check(buf[kCommonHeaderSize] == 0 && GetU16(buf + kCommonHeaderSize + 1) == 91,
-        "the flag leads the payload and the key length follows it");
-    buf[kCommonHeaderSize] = 2;
+    buf[n - 1] = kAuthVersion - 1;
     Check(!ParseAuthStart(PayloadOf(std::span<const uint8_t>(buf, n))).has_value(),
-        "a flag value we never defined is refused, keeping the byte reserved");
+        "a different auth version is refused");
+    buf[n - 1] = kAuthVersion;
+    buf[kCommonHeaderSize] = 1;
+    Check(!ParseAuthStart(PayloadOf(std::span<const uint8_t>(buf, n))).has_value(),
+        "the old passcode flag is refused even with a version suffix");
     buf[kCommonHeaderSize] = 0;
 
     const size_t startPayload = n - kCommonHeaderSize;
     for (size_t cut = 0; cut < startPayload; ++cut)
-        Check(!ParseAuthStart(std::span<const uint8_t>(buf + kCommonHeaderSize, cut))
-                      .has_value() ||
-                  cut >= 1 + 2 + start.publicKey.size() + 1,
+        Check(!ParseAuthStart(std::span<const uint8_t>(buf + kCommonHeaderSize, cut)).has_value(),
             "a truncated key offer is refused rather than half-read");
 
-    std::vector<uint8_t> legacy(2 + start.publicKey.size() + 1);
-    PutU16(legacy.data(), uint16_t(start.publicKey.size()));
-    std::memcpy(legacy.data() + 2, start.publicKey.data(), start.publicKey.size());
-    legacy[2 + start.publicKey.size()] = 0;
+    std::vector<uint8_t> legacy(buf + kCommonHeaderSize, buf + n - 1);
     Check(!ParseAuthStart(legacy).has_value(),
-        "the old layout without the flag byte cannot be mistaken for the new one");
+        "the old layout without an auth version cannot be mistaken for the new one");
 
     AuthStart keyless;
     keyless.clientName = "no key at all";
     Check(BuildAuthStart(buf, keyless) == 0, "a machine with no key cannot even ask");
 
     AuthChallenge challenge;
-    challenge.mode = AuthMode::Passcode;
-    challenge.nonce.fill(0x5A);
-    challenge.salt.fill(0x11);
-    challenge.spake.assign(32, 0xAB);
+    challenge.mode = AuthMode::Signature;
     n = BuildAuthChallenge(buf, challenge);
-    Check(n > 0, "the host answers with what it wants proved");
+    Check(n > 0, "the host issues a signature challenge");
     std::optional<AuthChallenge> gotChallenge =
         ParseAuthChallenge(PayloadOf(std::span<const uint8_t>(buf, n)));
-    Check(gotChallenge && gotChallenge->mode == AuthMode::Passcode, "the mode round-trips");
-    Check(gotChallenge && gotChallenge->nonce == challenge.nonce &&
-              gotChallenge->salt == challenge.salt,
-        "so do the nonce and the salt");
-    Check(gotChallenge && gotChallenge->spake == challenge.spake,
-        "and the SPAKE2 message it carries");
-
-    AuthChallenge tooBig = challenge;
-    tooBig.spake.assign(kMaxAuthBlobBytes + 1, 0);
-    Check(BuildAuthChallenge(buf, tooBig) == 0, "an oversized blob is refused at build time");
+    Check(gotChallenge && gotChallenge->mode == AuthMode::Signature,
+        "the mode round-trips without a separate challenge nonce");
+    challenge.mode = AuthMode::ConfigError;
+    n = BuildAuthChallenge(buf, challenge);
+    gotChallenge = ParseAuthChallenge(PayloadOf(std::span<const uint8_t>(buf, n)));
+    Check(gotChallenge && gotChallenge->mode == AuthMode::ConfigError,
+        "a broken host authorization file has a distinct challenge mode");
+    challenge.mode = AuthMode::AwaitingApproval;
+    n = BuildAuthChallenge(buf, challenge);
+    gotChallenge = ParseAuthChallenge(PayloadOf(std::span<const uint8_t>(buf, n)));
+    Check(gotChallenge && gotChallenge->mode == AuthMode::AwaitingApproval,
+        "a host waiting for its owner to approve says so in the challenge");
+    AuthResult local;
+    local.code = AuthResultCode::LocalKeyUnavailable;
+    Check(BuildAuthResult(buf, local) == 0, "a client-side verdict is never sent");
+    challenge.mode = AuthMode::Signature;
+    n = BuildAuthChallenge(buf, challenge);
+    buf[kCommonHeaderSize] = uint8_t(AuthMode::Signature);
+    Check(!ParseAuthChallenge(PayloadOf(std::span<const uint8_t>(buf, n))),
+        "an old challenge is refused");
+    buf[kCommonHeaderSize] = kAuthVersion;
 
     AuthResponse response;
     response.proof.assign(64, 0xC3);
-    response.confirm.fill(0x77);
     n = BuildAuthResponse(buf, response);
     Check(n > 0, "the client answers with its proof");
     std::optional<AuthResponse> gotResponse =
         ParseAuthResponse(PayloadOf(std::span<const uint8_t>(buf, n)));
-    Check(gotResponse && gotResponse->proof == response.proof &&
-              gotResponse->confirm == response.confirm,
-        "both the proof and the confirmation come back whole");
+    Check(gotResponse && gotResponse->proof == response.proof,
+        "the signature comes back whole");
 
     AuthResult result;
-    result.code = AuthResultCode::WrongPasscode;
-    result.confirm.fill(0x42);
+    result.code = AuthResultCode::NotPaired;
     n = BuildAuthResult(buf, result);
     std::optional<AuthResult> gotResult =
         ParseAuthResult(PayloadOf(std::span<const uint8_t>(buf, n)));
-    Check(gotResult && gotResult->code == AuthResultCode::WrongPasscode,
+    Check(gotResult && gotResult->code == AuthResultCode::NotPaired,
         "and the verdict says which of the refusals it was");
 
-    result.code = AuthResultCode::Locked;
+    result.code = AuthResultCode::VersionMismatch;
     n = BuildAuthResult(buf, result);
     gotResult = ParseAuthResult(PayloadOf(std::span<const uint8_t>(buf, n)));
-    Check(gotResult && gotResult->code == AuthResultCode::Locked,
-        "a lockout verdict survives the trip too");
+    Check(gotResult && gotResult->code == AuthResultCode::VersionMismatch,
+        "an incompatible auth version survives the trip too");
+    result.code = AuthResultCode::BadSignature;
+    n = BuildAuthResult(buf, result);
+    gotResult = ParseAuthResult(PayloadOf(std::span<const uint8_t>(buf, n)));
+    Check(gotResult && gotResult->code == AuthResultCode::BadSignature,
+        "an invalid signature has a stable wire result");
+    result.code = AuthResultCode::AwaitingApproval;
+    n = BuildAuthResult(buf, result);
+    gotResult = ParseAuthResult(PayloadOf(std::span<const uint8_t>(buf, n)));
+    Check(gotResult && gotResult->code == AuthResultCode::AwaitingApproval,
+        "a proven key waiting for approval hears so in the verdict");
+    result.code = AuthResultCode::UntrustedHost;
+    Check(BuildAuthResult(buf, result) == 0, "a client-side outcome is never sent");
+    const uint8_t clientOnlyCode[2] = {kAuthVersion, uint8_t(AuthResultCode::LocalKeyUnavailable)};
+    Check(!ParseAuthResult(clientOnlyCode).has_value(), "nor accepted from the wire");
+    result.code = AuthResultCode::BadSignature;
+    n = BuildAuthResult(buf, result);
 
     for (size_t cut = 0; cut < n; ++cut)
-        Check(!ParseAuthResult(std::span<const uint8_t>(buf, cut)).has_value() || cut >= 1 + kAuthMacBytes,
+        Check(!ParseAuthResult(std::span<const uint8_t>(buf, cut)).has_value(),
             "a truncated verdict is refused rather than half-read");
 
-    const uint8_t badMode[1 + kAuthNonceBytes + kAuthSaltBytes + 2] = {0xFF};
+    uint8_t badMode[2] = {kAuthVersion, 0xFF};
     Check(!ParseAuthChallenge(badMode).has_value(), "a mode we do not know is refused");
-    const uint8_t badCode[1 + kAuthMacBytes] = {0xFF};
+    const uint8_t badCode[2] = {kAuthVersion, 0xFF};
     Check(!ParseAuthResult(badCode).has_value(), "so is a verdict we do not know");
 }
 
@@ -914,12 +956,12 @@ void TestAudioWire() {
     Check(!HostCapsOfFlags(uint8_t(kHostAcceptsInput | kHostSharesTerminal)).audio,
         "a 5.0.x host that knows no audio decodes as silent");
 
-    Hello wantsAudio{7, kCodecMaskH264, 1920, 1080, 60, kClientWantsAudio};
+    Hello wantsAudio{7, 1920, 1080, kClientWantsAudio};
     n = BuildHello(buf, wantsAudio);
     const auto back = ParseHello(PayloadOf(std::span<const uint8_t>(buf, n)));
     Check(back && (back->features & kClientWantsAudio) != 0,
         "a viewer asking for sound says so in the features it already sends");
-    Hello silent{7, kCodecMaskH264, 1920, 1080, 60, 0};
+    Hello silent{7, 1920, 1080, 0};
     n = BuildHello(buf, silent);
     const auto quiet = ParseHello(PayloadOf(std::span<const uint8_t>(buf, n)));
     Check(quiet && (quiet->features & kClientWantsAudio) == 0,
@@ -933,7 +975,7 @@ void TestFileWire() {
     FileOffer offer;
     offer.batchId = 77;
     offer.files.push_back(TransferFile{0, "empty.bin"});
-    offer.files.push_back(TransferFile{1234567, "Ảnh.png"});
+    offer.files.push_back(TransferFile{1234567, "áº¢nh.png"});
     size_t n = BuildFileOffer(buf, offer);
     Check(n > 0, "an offer is built");
     auto header = ParseCommonHeader(std::span<const uint8_t>(buf, n));
@@ -942,7 +984,7 @@ void TestFileWire() {
     const auto backOffer = ParseFileOffer(PayloadOf(std::span<const uint8_t>(buf, n)));
     Check(backOffer && backOffer->batchId == 77 && backOffer->files.size() == 2,
         "the offer parses back");
-    Check(backOffer->files[1].size == 1234567 && backOffer->files[1].name == "Ảnh.png",
+    Check(backOffer->files[1].size == 1234567 && backOffer->files[1].name == "áº¢nh.png",
         "with sizes and UTF-8 names intact");
 
     Check(BuildFileOffer(buf, FileOffer{1, {}}) == 0, "an empty batch is not built");
@@ -1017,7 +1059,6 @@ void TestFileWire() {
 
 void RunWireTests() {
     TestWireRoundtrip();
-    TestStateEventClassification();
     TestSourceListWire();
     TestOversizedPacketsRejected();
     TestNackWire();

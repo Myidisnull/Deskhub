@@ -1,73 +1,52 @@
 import SwiftUI
 
 struct ConnectView: View {
-    @Bindable var model: AppModel
+    private static let recentPollInterval = Duration.seconds(1)
+    private static let portFieldWidth: CGFloat = 110
+    private static let queryingCardWidth: CGFloat = 270
 
-    @State private var prompting: DeviceListRow?
-    @State private var promptPasscode = ""
-    @State private var promptPort = ""
+    @Bindable var model: AppModel
+    @State private var scanning = false
+    @State private var cameraDenied = false
 
     private var connected: Bool { model.connect.authed != nil }
+    private var busy: Bool { model.connect.isConnecting }
 
-    private var connectedRow: DeviceListRow? {
-        model.discovery.devices.first {
-            DeskhubClient.sameDeviceAddr($0.addr, model.connect.acceptedAddress)
-        }
-    }
-
-    private var liveColor: Color {
-        connectedRow?.online == false ? DeskhubPalette.offline : DeskhubPalette.online
+    private var addressReady: Bool {
+        !model.connect.address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !busy
     }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                deskhubHeading(DeskhubClient.string(DHStrClientHeading))
+            VStack(alignment: .leading, spacing: iosPageSpacing) {
+                iosHeading(DeskhubClient.string(DHStrClientHeading))
 
                 if connected {
                     connectedHeader
                     sessionButtons
-
-                    Toggle(
-                        DeskhubClient.string(DHStrRequestControlLabel),
-                        isOn: $model.settings.clientControl
-                    )
-                    .onChange(of: model.settings.clientControl) { _, _ in model.settings.save() }
                 } else {
                     addressFields
-
-                    Button(action: model.beginConnect) {
-                        Text(DeskhubClient.string(DHStrConnectButton)).deskhubPrimaryLabel()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .tint(DeskhubPalette.accent)
-                    .disabled(model.connect.address.isEmpty || model.connect.isConnecting)
-
-                    deskhubHeadingRow(DeskhubClient.string(DHStrDevicesHeading)) {
-                        model.discovery.refreshStatus()
-                        model.discovery.rescanNow()
-                    }
+                    connectButtons
+                    iosHeading(DeskhubClient.string(DHStrDevicesHeading))
                     DeviceListView(
-                        heading: "",
-                        note: model.discovery.scanStatus,
-                        rows: model.discovery.devices,
-                        enabled: !model.connect.isConnecting,
+                        rows: model.recent.devices,
+                        enabled: !busy,
                         onPick: pick
                     )
+                    .foregroundStyle(DeskhubPalette.muted)
                 }
             }
-            .padding()
+            .padding(iosPagePadding)
         }
         .overlay {
-            if model.connect.isConnecting {
-                queryingOverlay
+            if busy {
+                queryingDialog
             }
         }
         .alert(
             "Deskhub",
             isPresented: Binding(
-                get: { !model.connect.connectError.isEmpty && !model.connect.isConnecting },
+                get: { !model.connect.connectError.isEmpty && !busy },
                 set: { shown in if !shown { model.connect.connectError = "" } }
             )
         ) {
@@ -75,143 +54,145 @@ struct ConnectView: View {
         } message: {
             Text(model.connect.connectError)
         }
-        .sheet(item: $prompting) { row in
-            PasscodePromptSheet(
-                address: row.addr,
-                port: $promptPort,
-                passcode: $promptPasscode,
-                onCancel: { prompting = nil },
-                onConnect: { confirmPrompt(row) }
-            )
+        .hostTrustAlert(model.connect) { model.beginConnect(to: $0) }
+        .fullScreenCover(isPresented: $scanning) {
+            QrScannerView { model.beginConnect(invite: $0) }
         }
-        .task { model.discovery.start() }
+        .task { await pollRecent() }
     }
 
     private var connectedHeader: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: iosPageSpacing) {
             HStack(spacing: 12) {
                 Text(model.connect.acceptedAddress)
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(.system(size: iosSectionSize, weight: .medium))
                     .foregroundStyle(DeskhubPalette.heading)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer(minLength: 0)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Button(DeskhubClient.string(DHStrDisconnectButton), action: model.dropHost)
-                    .buttonStyle(.borderedProminent)
-                    .tint(DeskhubPalette.accent)
+                    .buttonStyle(.iosFilled())
             }
 
             HStack(spacing: 8) {
                 Circle()
-                    .fill(liveColor)
+                    .fill(DeskhubPalette.online)
                     .frame(width: 10, height: 10)
                 Text(DeskhubClient.string(DHStrConnectedPickSession))
                     .fontWeight(.semibold)
-                    .foregroundStyle(liveColor)
-                Spacer(minLength: 0)
-                if let ping = connectedRow?.ping, !ping.isEmpty {
-                    Text(ping)
-                        .fontWeight(.semibold)
-                        .foregroundStyle(liveColor)
-                        .monospacedDigit()
-                }
+                    .foregroundStyle(DeskhubPalette.online)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }
 
     private var sessionButtons: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Button(action: model.openDesktop) {
-                Text(DeskhubClient.string(DHStrOpenDesktopLabel)).deskhubPrimaryLabel()
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.large)
-            .disabled(!model.connect.canOpenDesktop)
+        VStack(alignment: .leading, spacing: iosPageSpacing) {
+            Button(DeskhubClient.string(DHStrOpenDesktopLabel), action: model.openDesktop)
+                .buttonStyle(.iosOutlined(fullWidth: true))
+                .disabled(!model.connect.canOpenDesktop)
 
-            Button(action: model.openShell) {
-                Text(DeskhubClient.string(DHStrOpenShellLabel)).deskhubPrimaryLabel()
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.large)
-            .disabled(!model.connect.canOpenShell)
+            Toggle(
+                DeskhubClient.string(DHStrRequestControlLabel),
+                isOn: $model.settings.clientControl
+            )
+            .tint(DeskhubPalette.accent)
+            .onChange(of: model.settings.clientControl) { _, _ in model.settings.save() }
 
-            Button(action: model.openFileSend) {
-                Text(DeskhubClient.string(DHStrOpenFilesLabel)).deskhubPrimaryLabel()
+            if model.connect.canOpenShell {
+                Button(DeskhubClient.string(DHStrOpenShellLabel), action: model.openShell)
+                    .buttonStyle(.iosOutlined(fullWidth: true))
             }
-            .buttonStyle(.bordered)
-            .controlSize(.large)
-            .disabled(!model.connect.canOpenFiles)
+
+            if model.connect.canOpenFiles {
+                Button(DeskhubClient.string(DHStrOpenFilesLabel), action: model.openFileSend)
+                    .buttonStyle(.iosOutlined(fullWidth: true))
+            }
         }
     }
 
     private var addressFields: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 12) {
-                TextField(
-                    DeskhubClient.string(DHStrClientIpPlaceholder),
-                    text: $model.connect.address
-                )
-                .textFieldStyle(.roundedBorder)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .keyboardType(.numbersAndPunctuation)
-                .submitLabel(.go)
-                .onSubmit(model.beginConnect)
+        HStack(alignment: .top, spacing: 12) {
+            TextField(
+                DeskhubClient.string(DHStrClientIpPrompt),
+                text: $model.connect.address
+            )
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .keyboardType(.numbersAndPunctuation)
+            .submitLabel(.go)
+            .onSubmit(model.beginConnect)
+            .iosFieldBorder()
 
-                TextField(
-                    DeskhubClient.string(DHStrUdpPortLabel), text: $model.connect.port
-                )
-                .textFieldStyle(.roundedBorder)
+            TextField(DeskhubClient.string(DHStrUdpPortLabel), text: $model.connect.port)
                 .keyboardType(.numberPad)
-                .frame(width: 90)
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                PasscodeField(
-                    passcode: $model.connect.passcode,
-                    prompt: DeskhubClient.string(DHStrClientPasscodePrompt)
-                )
-
-                Text(DeskhubClient.string(DHStrClientPasscodeHint))
-                    .font(.caption)
-                    .foregroundStyle(DeskhubPalette.muted)
-            }
-
-            TextField("Your name", text: $model.connect.deviceName)
-                .textFieldStyle(.roundedBorder)
-                .autocorrectionDisabled()
                 .submitLabel(.go)
                 .onSubmit(model.beginConnect)
+                .onChange(of: model.connect.port) { _, typed in
+                    let limited = DigitsOnly.limit(typed, to: DigitsOnly.portLength)
+                    if limited != typed { model.connect.port = limited }
+                }
+                .iosFieldBorder()
+                .frame(width: ConnectView.portFieldWidth)
+        }
+        .disabled(busy)
+    }
+
+    private var connectButtons: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                Button(DeskhubClient.string(DHStrConnectButton), action: model.beginConnect)
+                    .buttonStyle(.iosFilled(fullWidth: true))
+                    .disabled(!addressReady)
+                Button(DeskhubClient.string(DHStrScanQrAction), action: scanQr)
+                    .buttonStyle(.iosOutlined())
+                    .disabled(busy)
+            }
+            if cameraDenied {
+                iosError(DeskhubClient.string(DHStrCameraDenied))
+            }
         }
     }
 
-    private var queryingOverlay: some View {
+    private var queryingDialog: some View {
         ZStack {
-            Color.black.opacity(0.45).ignoresSafeArea()
-            VStack(spacing: 16) {
+            Color.black.opacity(0.45)
+                .ignoresSafeArea()
+                .onTapGesture(perform: model.cancelConnect)
+            VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 12) {
                     ProgressView()
                     Text(DeskhubClient.string(DHStrQueryingSources))
                 }
-                Button("Cancel", action: model.dropHost)
+                if !model.connect.waitingStatus.isEmpty {
+                    iosNote(model.connect.waitingStatus)
+                }
+                HStack {
+                    Spacer(minLength: 0)
+                    Button(DeskhubClient.string(DHStrCancelAction), action: model.cancelConnect)
+                        .buttonStyle(.iosText())
+                }
             }
-            .padding(24)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+            .padding(20)
+            .frame(width: ConnectView.queryingCardWidth)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+        }
+    }
+
+    private func scanQr() {
+        Task {
+            let granted = await CameraAccess.request()
+            cameraDenied = !granted
+            if granted { scanning = true }
+        }
+    }
+
+    private func pollRecent() async {
+        while !Task.isCancelled {
+            await model.recent.reload()
+            try? await Task.sleep(for: ConnectView.recentPollInterval)
         }
     }
 
     private func pick(_ row: DeviceListRow) {
-        promptPasscode = DeskhubClient.isValidPasscode(row.passcode)
-            ? row.passcode : model.connect.passcode
-        promptPort = DeskhubClient.addressPortText(row.addr)
-        prompting = row
-    }
-
-    private func confirmPrompt(_ row: DeviceListRow) {
-        prompting = nil
-        let addr = DeskhubClient.composeAddress(
-            DeskhubClient.addressHost(row.addr), portText: promptPort
-        )
-        model.beginConnect(to: addr, passcode: promptPasscode)
+        model.beginConnect(to: row.addr)
     }
 }

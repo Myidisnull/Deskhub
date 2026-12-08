@@ -23,7 +23,7 @@ final class ScreenSession: @unchecked Sendable {
     }
 
     static func start(
-        address: String, sourceId: UInt8, passcode: String, handlers: ScreenSessionHandlers
+        address: String, sourceId: UInt8, handlers: ScreenSessionHandlers
     ) -> ScreenSession? {
         let box = Unmanaged.passRetained(HandlerBox(handlers)).toOpaque()
 
@@ -44,7 +44,7 @@ final class ScreenSession: @unchecked Sendable {
             )
         }
 
-        guard let handle = dh_screen_start(address, sourceId, nil, &callbacks, passcode) else {
+        guard let handle = dh_screen_start(address, sourceId, nil, &callbacks) else {
             Unmanaged<HandlerBox>.fromOpaque(box).release()
             return nil
         }
@@ -54,14 +54,6 @@ final class ScreenSession: @unchecked Sendable {
     func stop() {
         dh_screen_stop(handle)
         Unmanaged<HandlerBox>.fromOpaque(handlerBox).release()
-    }
-
-    func acceptKey() {
-        dh_screen_accept_key(handle)
-    }
-
-    func rejectKey() {
-        dh_screen_reject_key(handle)
     }
 
     func setLayer(_ layer: AVSampleBufferDisplayLayer?) {
@@ -87,10 +79,6 @@ final class ScreenSession: @unchecked Sendable {
 
     func mouseMove(nx: Int32, ny: Int32) {
         dh_screen_mouse_move(handle, nx, ny)
-    }
-
-    func mouseMoveRel(dx: Int32, dy: Int32) {
-        dh_screen_mouse_move_rel(handle, dx, dy)
     }
 
     func mouseButton(_ button: MouseButton, down: Bool) {
@@ -125,15 +113,13 @@ final class ScreenSession: @unchecked Sendable {
         Phase(rawValue: Int(dh_screen_phase(handle).rawValue)) ?? .idle
     }
 
-    func linkHealth() -> DHLinkHealth {
-        var raw = DHLinkHealth()
-        dh_screen_link_health(handle, &raw)
-        return raw
-    }
-
     func offerClipboard(_ text: String) {
         guard !text.isEmpty else { return }
         dh_screen_clip_offer(handle, text)
+    }
+
+    func setAudioMuted(_ muted: Bool) {
+        dh_screen_set_audio_muted(handle, muted)
     }
 
     func takeClipboard() -> String? {

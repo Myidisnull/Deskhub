@@ -4,9 +4,11 @@ PACKAGE_NAME = CredentialsManager::AppfileConfig.try_fetch_value(:package_name)
 APP_VERSION = File.read(File.expand_path("../../../VERSION", __dir__)).strip
 
 platform :android do
-  desc "Build a Release AAB (signed with the keystore from env) and upload to Play internal"
+  desc "Build a Release AAB (signed with the keystore from env) and submit it to a Play track (production unless PLAY_TRACK says otherwise)"
   lane :release do
     version_code = ENV.fetch("BUILD_NUMBER", "1")
+    track = ENV.fetch("PLAY_TRACK", "").strip
+    track = "production" if track.empty?
     gradle_props = {
       "applicationId" => PACKAGE_NAME,
       "versionName" => APP_VERSION,
@@ -25,8 +27,10 @@ platform :android do
       properties: gradle_props
     )
 
+    UI.message("Submit versionCode #{version_code} (#{APP_VERSION}) to the #{track} track")
     upload_to_play_store(
-      track: "internal",
+      track: track,
+      release_status: "completed",
       package_name: PACKAGE_NAME,
       aab: "app/build/outputs/bundle/release/app-release.aab",
       skip_upload_apk: true,
@@ -34,24 +38,6 @@ platform :android do
       skip_upload_metadata: true,
       skip_upload_images: true,
       skip_upload_screenshots: true
-    )
-
-    promote_track = ENV.fetch("PLAY_PROMOTE_TRACK", "").strip
-    next if promote_track.empty?
-
-    UI.message("Promote versionCode #{version_code}: internal -> #{promote_track}")
-    upload_to_play_store(
-      package_name: PACKAGE_NAME,
-      json_key_data: ENV.fetch("PLAY_JSON_KEY"),
-      track: "internal",
-      version_code: version_code.to_i,
-      track_promote_to: promote_track,
-      skip_upload_aab: true,
-      skip_upload_apk: true,
-      skip_upload_metadata: true,
-      skip_upload_images: true,
-      skip_upload_screenshots: true,
-      skip_upload_changelogs: true
     )
   end
 

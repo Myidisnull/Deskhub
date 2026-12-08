@@ -1,6 +1,4 @@
-• Sound — hear what the computer you are watching is playing
-• Files both ways: send them to the computer, and take what it sends back. Photos to Pictures/Deskhub, videos to Movies/Deskhub, the rest to Download/Deskhub, with a notification
-• Your phone takes files from the moment the app is open
-• Connect once, then choose: its screen, a shell, or file transfer
-• Live ping and a Disconnect button; a dropped session reattaches itself
-• Stability and streaming fixes
+Deskhub 9.4.2
+• Clipboard sync turns on and off at once, even while a computer is already sharing, with no reconnect
+• Sound shared from a Windows computer no longer plays as static
+• Works with every computer on Deskhub 9

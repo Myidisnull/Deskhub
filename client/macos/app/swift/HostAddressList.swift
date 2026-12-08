@@ -1,4 +1,3 @@
-import AppKit
 import SwiftUI
 
 struct HostAddressList: View {
@@ -14,16 +13,14 @@ struct HostAddressList: View {
                 Text(DeskhubClient.string(DHStrNoNetworkAddress)).foregroundStyle(.secondary)
             }
         } else {
-            ForEach(addresses) { addr in
-                HStack(spacing: 14) {
-                    Text(addr.name).frame(width: 150, alignment: .leading).lineLimit(1)
-                    Text(addr.ip).fontWeight(.bold).textSelection(.enabled)
-                    Spacer(minLength: 0)
-                    Button(DeskhubClient.string(DHStrCopyButton)) {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(addr.ip, forType: .string)
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(addresses) { addr in
+                    HStack(spacing: 14) {
+                        Text(addr.name).frame(width: 150, alignment: .leading).lineLimit(1)
+                        Text(addr.ip).fontWeight(.bold).textSelection(.enabled)
+                        CopyButton { addr.ip }
+                            .frame(width: 84)
                     }
-                    .frame(width: 84)
                 }
             }
         }

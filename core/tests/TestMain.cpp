@@ -12,6 +12,11 @@ int main() {
     std::printf("--- wire ---\n");
     RunWireTests();
 
+    std::printf("--- authentication transcript ---\n");
+    RunAuthDeadlinesTests();
+    RunAuthFailureLimiterTests();
+    RunAuthTranscriptTests();
+
     std::printf("--- transport: reassembler ---\n");
     RunReassemblerTests();
     RunAudioJitterBufferTests();
@@ -34,6 +39,7 @@ int main() {
 
     std::printf("--- session: clipboard sync (chunking, dedupe, echo suppression) ---\n");
     RunClipboardSyncTests();
+    RunClipboardInboxTests();
 
     std::printf("--- session: host feedback policy (bitrate, FEC, quality, NACK) ---\n");
     RunViewerFeedbackTests();
@@ -68,14 +74,14 @@ int main() {
     std::printf("--- transfer: client-to-host file batches (offer, chunks, checksums) ---\n");
     RunFileTransferTests();
 
+    std::printf("--- qr ---\n");
+    RunQrCodeTests();
+
     std::printf("--- session: keeping a link alive and getting it back ---\n");
     RunLinkRecoveryTests();
 
     std::printf("--- session: the link's own ping, loss and quality reading ---\n");
     RunLinkPulseTests();
-
-    std::printf("--- session: passcode attempt throttle ---\n");
-    RunAuthThrottleTests();
 
     std::printf("--- input ---\n");
     RunInputTests();
@@ -99,7 +105,7 @@ int main() {
     RunPointerMapTests();
 
     std::printf("--- input: viewer pointer lock ---\n");
-    RunPointerLockStateTests();
+    RunLocalCursorTests();
 
     std::printf("--- input: touch trackpad cursor ---\n");
     RunTrackpadCursorTests();
@@ -124,6 +130,9 @@ int main() {
 
     std::printf("--- diag: window counters + log line formatting ---\n");
     RunDiagTests();
+
+    std::printf("--- diag: session log retention ---\n");
+    RunLogRetentionTests();
 
     std::printf("--- media: encoder/decoder signature contract ---\n");
     RunMediaContractTests();
@@ -163,12 +172,16 @@ int main() {
 
     std::printf("--- media: PCM ring (drop-oldest, silence padding) ---\n");
     RunPcmRingTests();
+    RunAudioMuteTests();
 
-    std::printf("--- beacon (pre-session LIST_SOURCES + PING) ---\n");
-    RunBeaconTests();
+    std::printf("--- source list for authenticated viewers (LIST_SOURCES + PING) ---\n");
+    RunSourceListResponderTests();
 
-    std::printf("--- net: which addresses a LAN scan should try ---\n");
-    RunLanScanTests();
+    std::printf("--- session: secure desktop agent wire ---\n");
+    RunSecureDesktopWireTests();
+
+    std::printf("--- session: the request stream a root daemon reads from the app ---\n");
+    RunUnattendedControlTests();
 
     std::printf("--- net: dotted-quad IPv4 parsing ---\n");
     RunIpv4Tests();
@@ -180,7 +193,11 @@ int main() {
     RunTrustStoreTests();
 
     std::printf("--- net: which machines this host has paired with ---\n");
-    RunPairedDevicesTests();
+    RunPublicKeyTextTests();
+    RunBase64Tests();
+    RunAccessRequestsTests();
+    RunPairingInviteTests();
+    RunPairingTokensTests();
 
     std::printf("--- terminal: the VT escape-sequence parser ---\n");
     RunVtParserTests();
@@ -208,13 +225,20 @@ int main() {
 
     std::printf("--- ui: host table rows (displays, viewers, cells) ---\n");
     RunHostRowsTests();
-    RunDeviceRowsTests();
+
+    std::printf("--- ui: the shells a host is keeping, as a client sees them ---\n");
+    RunShellPickerTests();
 
     std::printf("--- ui: what a file transfer looks like while it runs ---\n");
     RunTransferViewTests();
 
     std::printf("--- ui: recent devices list (parse, touch, cap) ---\n");
     RunRecentDevicesTests();
+
+    std::printf("--- ui: saved hosts (name, address, pinned key) ---\n");
+    RunHostProfilesTests();
+
+    std::printf("--- ui: this machine's client keys ---\n");
 
     std::printf("--- ui: persisted share settings ---\n");
     RunUiSettingsTests();
@@ -225,8 +249,11 @@ int main() {
     std::printf("--- ui: waiting for the desktop before an automatic share ---\n");
     RunAutoShareGateTests();
 
-    std::printf("--- ui: passcodes stored on disk ---\n");
-    RunSecretTextTests();
+    std::printf("--- ui: one colour theme for every app ---\n");
+    RunThemeTests();
+
+    std::printf("--- ui: one settings page layout for every desktop ---\n");
+    RunSettingsLayoutTests();
 
     std::printf("--- cli: the command line every desktop shares ---\n");
     RunCliCommandTests();

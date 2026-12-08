@@ -8,12 +8,14 @@
 #include "deskhubp/system/HostIdentity.h"
 
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace {
 
 constexpr uint16_t kTestPort = 47791;
+constexpr uint16_t kReconnectPort = 47875;
 constexpr int kMaxRounds = 400;
 
 struct Peer {
@@ -21,7 +23,6 @@ struct Peer {
     deskhubp::QuicConnId conn = 0;
     std::string stream{};
     std::vector<std::vector<uint8_t>> datagrams{};
-    std::vector<std::vector<uint8_t>> foreign{};
     std::vector<uint64_t> broken{};
     bool connected = false;
     bool closed = false;
@@ -40,9 +41,6 @@ deskhubp::QuicCallbacks HooksFor(Peer& peer) {
     };
     hooks.onDatagram = [&peer](deskhubp::QuicConnId, std::span<const uint8_t> bytes) {
         peer.datagrams.emplace_back(bytes.begin(), bytes.end());
-    };
-    hooks.onForeignDatagram = [&peer](const NetAddr&, std::span<const uint8_t> bytes) {
-        peer.foreign.emplace_back(bytes.begin(), bytes.end());
     };
     hooks.onStreamBroken = [&peer](deskhubp::QuicConnId, uint64_t stream) {
         peer.broken.push_back(stream);
@@ -64,10 +62,9 @@ void TestHandshakeStreamAndDatagram() {
         return;
     }
 
-    const std::string savedCert = deskhubp::ReadAppDataFile(deskhubp::kHostCertFileName);
     const std::string savedKey = deskhubp::ReadAppDataFile(deskhubp::kHostKeyFileName);
-    deskhubp::ForgetHostIdentity();
-    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity("deskhub-test");
+    ForgetHostIdentity();
+    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity();
     Check(identity.Valid(), "the host has an identity to present");
     if (!identity.Valid()) return;
 
@@ -75,13 +72,13 @@ void TestHandshakeStreamAndDatagram() {
     Peer client;
 
     deskhubp::QuicSettings serverSettings;
-    serverSettings.certPemPath = identity.certPath;
+    serverSettings.certPem = deskhubp::TransportCertificatePem(identity);
     serverSettings.keyPemPath = identity.keyPath;
     const bool listening =
         server.endpoint.Listen(serverSettings, "127.0.0.1", kTestPort, HooksFor(server));
     Check(listening, "the host binds its own UDP port");
     if (!listening) return;
-    Check(server.endpoint.IsServer() && server.endpoint.IsOpen(), "and is open as a server");
+    Check(server.endpoint.IsOpen(), "and is open as a server");
 
     const NetAddr target{0x7F000001u, kTestPort};
     deskhubp::QuicSettings clientSettings;
@@ -95,7 +92,6 @@ void TestHandshakeStreamAndDatagram() {
     Check(client.connected && server.connected, "the TLS handshake completes over real sockets");
     if (!client.connected || !server.connected) return;
 
-    Check(server.endpoint.ConnectionCount() == 1, "the host sees exactly one client");
     Check(client.endpoint.Established(client.conn), "the client agrees it is established");
 
     const auto fingerprint = client.endpoint.PeerFingerprint(client.conn);
@@ -103,8 +99,15 @@ void TestHandshakeStreamAndDatagram() {
     Check(fingerprint && *fingerprint == identity.fingerprint,
         "and its fingerprint is the one the host published - this is what TOFU compares");
 
+    const auto clientSession = client.endpoint.ExportAuthSessionId(client.conn);
+    const auto hostSession = server.endpoint.ExportAuthSessionId(server.conn);
+    Check(clientSession && hostSession && *clientSession == *hostSession,
+        "both peers export the same TLS session identifier for authentication");
+    Check(!client.endpoint.ExportAuthSessionId(0).has_value(),
+        "an unknown connection has no authentication session identifier");
+
     const std::string payload = "terminal: echo hello";
-    Check(client.endpoint.SendStream(client.conn, deskhubp::kQuicFirstTerminalStream,
+    Check(client.endpoint.SendStream(client.conn, deskhubp::kQuicControlStream,
               std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(payload.data()),
                   payload.size())),
         "a stream write is accepted");
@@ -120,13 +123,13 @@ void TestHandshakeStreamAndDatagram() {
     Check(server.datagrams.size() == 1 && server.datagrams[0].size() == frame.size(),
         "and it arrives whole on the video path");
 
-    uint8_t beacon[deskhub::kMaxDatagram];
-    const size_t beaconSize = deskhub::BuildListSources(beacon);
-    Check(client.endpoint.SendRaw(target, std::span<const uint8_t>(beacon, beaconSize)),
-        "a plain beacon packet can share the port");
-    for (int i = 0; i < kMaxRounds && server.foreign.empty(); ++i) Pump(client, server, 1);
-    Check(server.foreign.size() == 1 && server.foreign[0].size() == beaconSize,
-        "and reaches the beacon handler instead of the QUIC connection");
+    uint8_t sourceList[deskhub::kMaxDatagram];
+    const size_t querySize = deskhub::BuildListSources(sourceList);
+    Check(client.endpoint.SendRaw(target, std::span<const uint8_t>(sourceList, querySize)),
+        "a legacy plaintext discovery packet reaches the UDP port");
+    Pump(client, server, 50);
+    Check(server.datagrams.size() == 1,
+        "the legacy discovery packet is ignored by the QUIC endpoint");
     Check(server.stream == payload, "without disturbing the stream");
 
     client.endpoint.CloseConnection(client.conn, 0, "done");
@@ -136,7 +139,6 @@ void TestHandshakeStreamAndDatagram() {
     server.endpoint.Close();
     Check(!client.endpoint.IsOpen() && !server.endpoint.IsOpen(), "both endpoints close cleanly");
 
-    if (!savedCert.empty()) deskhubp::WriteAppDataFile(deskhubp::kHostCertFileName, savedCert);
     if (!savedKey.empty()) deskhubp::WriteAppDataFile(deskhubp::kHostKeyFileName, savedKey);
 }
 
@@ -147,17 +149,16 @@ void TestARefusedStreamIsResetNotTruncated() {
         return;
     }
 
-    const std::string savedCert = deskhubp::ReadAppDataFile(deskhubp::kHostCertFileName);
     const std::string savedKey = deskhubp::ReadAppDataFile(deskhubp::kHostKeyFileName);
-    deskhubp::ForgetHostIdentity();
-    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity("deskhub-test");
+    ForgetHostIdentity();
+    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity();
     if (!identity.Valid()) return;
 
     Peer server;
     Peer client;
 
     deskhubp::QuicSettings serverSettings;
-    serverSettings.certPemPath = identity.certPath;
+    serverSettings.certPem = deskhubp::TransportCertificatePem(identity);
     serverSettings.keyPemPath = identity.keyPath;
     if (!server.endpoint.Listen(serverSettings, "127.0.0.1", uint16_t(kTestPort + 1),
             HooksFor(server)))
@@ -201,7 +202,6 @@ void TestARefusedStreamIsResetNotTruncated() {
     client.endpoint.Close();
     server.endpoint.Close();
 
-    if (!savedCert.empty()) deskhubp::WriteAppDataFile(deskhubp::kHostCertFileName, savedCert);
     if (!savedKey.empty()) deskhubp::WriteAppDataFile(deskhubp::kHostKeyFileName, savedKey);
 }
 
@@ -212,17 +212,16 @@ void TestAFloodedStreamIsDrainedInBoundedSlices() {
         return;
     }
 
-    const std::string savedCert = deskhubp::ReadAppDataFile(deskhubp::kHostCertFileName);
     const std::string savedKey = deskhubp::ReadAppDataFile(deskhubp::kHostKeyFileName);
-    deskhubp::ForgetHostIdentity();
-    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity("deskhub-test");
+    ForgetHostIdentity();
+    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity();
     if (!identity.Valid()) return;
 
     Peer server;
     Peer client;
 
     deskhubp::QuicSettings serverSettings;
-    serverSettings.certPemPath = identity.certPath;
+    serverSettings.certPem = deskhubp::TransportCertificatePem(identity);
     serverSettings.keyPemPath = identity.keyPath;
     if (!server.endpoint.Listen(serverSettings, "127.0.0.1", uint16_t(kTestPort + 2),
             HooksFor(server)))
@@ -241,10 +240,10 @@ void TestAFloodedStreamIsDrainedInBoundedSlices() {
     constexpr size_t kSliceBudget = 64u << 10;
     std::string flood(kFloodBytes, '\0');
     for (size_t i = 0; i < flood.size(); ++i) flood[i] = char('a' + i % 23);
-    Check(client.endpoint.SendStream(client.conn, deskhubp::kQuicFirstTerminalStream,
+    Check(client.endpoint.SendStream(client.conn, deskhubp::kQuicControlStream,
               std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(flood.data()),
                   flood.size())),
-        "half a megabyte is accepted for the terminal stream");
+        "half a megabyte is accepted for the control stream");
 
     size_t biggestSlice = 0;
     size_t passesWithData = 0;
@@ -268,15 +267,13 @@ void TestAFloodedStreamIsDrainedInBoundedSlices() {
     client.endpoint.Close();
     server.endpoint.Close();
 
-    if (!savedCert.empty()) deskhubp::WriteAppDataFile(deskhubp::kHostCertFileName, savedCert);
     if (!savedKey.empty()) deskhubp::WriteAppDataFile(deskhubp::kHostKeyFileName, savedKey);
 }
 
 void TestUnstartedEndpointIsHarmless() {
     std::printf("[quic] an endpoint that never started refuses everything quietly...\n");
     deskhubp::QuicEndpoint idle;
-    Check(!idle.IsOpen() && idle.ConnectionCount() == 0, "it holds no connections");
-    Check(idle.FirstConnection() == 0 && idle.Connections().empty(), "and names none");
+    Check(!idle.IsOpen(), "it holds no connections");
     const uint8_t byte = 1;
     Check(!idle.SendStream(0, 0, std::span<const uint8_t>(&byte, 1)), "a stream write fails");
     Check(!idle.SendDatagram(0, std::span<const uint8_t>(&byte, 1)), "a datagram write fails");
@@ -289,6 +286,55 @@ void TestUnstartedEndpointIsHarmless() {
     Check(true, "polling and closing it does nothing at all");
 }
 
+std::optional<deskhub::AuthSessionId> DialAndExport(Peer& server, const NetAddr& target) {
+    Peer client;
+    if (!client.endpoint.Connect(deskhubp::QuicSettings{}, target, "deskhub-test",
+            HooksFor(client)))
+        return std::nullopt;
+    server.connected = false;
+    for (int i = 0; i < kMaxRounds && !(server.connected && client.connected); ++i)
+        Pump(client, server, 1);
+    if (!client.connected || !server.connected) return std::nullopt;
+    const auto clientSession = client.endpoint.ExportAuthSessionId(client.conn);
+    const auto hostSession = server.endpoint.ExportAuthSessionId(server.conn);
+    client.endpoint.CloseConnection(client.conn, 0, "done");
+    Pump(client, server, 20);
+    client.endpoint.Close();
+    if (!clientSession || !hostSession || *clientSession != *hostSession) return std::nullopt;
+    return clientSession;
+}
+
+void TestEveryConnectionBindsItsOwnAuthSession() {
+    std::printf("[quic] a reconnect gets a fresh auth session, never a resumed one...\n");
+    if (!deskhubp::QuicAvailable()) return;
+
+    const std::string savedKey = deskhubp::ReadAppDataFile(deskhubp::kHostKeyFileName);
+    ForgetHostIdentity();
+    const deskhubp::HostIdentity identity = deskhubp::LoadOrCreateHostIdentity();
+    Check(identity.Valid(), "the host has an identity to present");
+
+    Peer server;
+    deskhubp::QuicSettings settings;
+    settings.certPem = deskhubp::TransportCertificatePem(identity);
+    settings.keyPemPath = identity.keyPath;
+    const NetAddr target{0x7F000001u, kReconnectPort};
+    const bool listening = identity.Valid() &&
+                           server.endpoint.Listen(settings, "127.0.0.1", target.port,
+                               HooksFor(server));
+    Check(listening, "the host listens");
+    if (listening) {
+        const auto first = DialAndExport(server, target);
+        const auto second = DialAndExport(server, target);
+        Check(first.has_value() && second.has_value(),
+            "both connections complete a full handshake and agree on their session id");
+        Check(first && second && *first != *second,
+            "a reconnect exports a different id, so no proof carries over to it");
+        server.endpoint.Close();
+    }
+
+    if (!savedKey.empty()) deskhubp::WriteAppDataFile(deskhubp::kHostKeyFileName, savedKey);
+}
+
 }
 
 void RunQuicEndpointTests() {
@@ -296,4 +342,5 @@ void RunQuicEndpointTests() {
     TestARefusedStreamIsResetNotTruncated();
     TestAFloodedStreamIsDrainedInBoundedSlices();
     TestUnstartedEndpointIsHarmless();
+    TestEveryConnectionBindsItsOwnAuthSession();
 }

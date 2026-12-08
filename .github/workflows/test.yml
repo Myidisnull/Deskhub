@@ -48,7 +48,7 @@ jobs:
           cache-key: host-${{ matrix.os }}
 
       - name: Configure (app off — this job only tests core/platform/integration)
-        run: cmake --preset ${{ matrix.preset }} -DDESKHUB_LINUX_APP=OFF
+        run: cmake --preset ${{ matrix.preset }} -DDESKHUB_LINUX_APP=OFF -DDESKHUB_WINDOWS_APP=OFF
 
       - name: Build the three test binaries and the perf harness
         shell: bash
@@ -58,15 +58,11 @@ jobs:
             { grep -iE "error|warning C[0-9]|LNK[0-9]" build.log | tail -40 | sed 's/^/::error::/' || true
               exit 1; }
 
-      - name: Ask Windows to keep a dump when a test dies by fail-fast, which runs no in-process handler and so prints no stack
+      - uses: ./.github/actions/windows-crash-dumps
         if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
-          New-Item -Path $key -Force | Out-Null
-          Set-ItemProperty -Path $key -Name DumpFolder -Value "$env:RUNNER_TEMP\crash-dumps" -Type ExpandString
-          Set-ItemProperty -Path $key -Name DumpType -Value 2 -Type DWord
-          Set-ItemProperty -Path $key -Name DumpCount -Value 2 -Type DWord
+        with:
+          folder: ${{ runner.temp }}/crash-dumps
+          keep: '2'
 
       - name: Run them through CTest
         env:
@@ -81,13 +77,17 @@ jobs:
           $found = Test-Path "$env:RUNNER_TEMP\crash-dumps\*.dmp"
           "found=$($found.ToString().ToLower())" >> $env:GITHUB_OUTPUT
 
-      - name: Upload the crash dump beside the symbols without which nothing can read it
+      - name: Upload the crash dump beside the symbols without which nothing can read it - CTest runs all three suites here, so ship all three or the dump lands next to symbols for a binary that did not crash
         if: failure() && runner.os == 'Windows' && steps.crash-dump.outputs.found == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: crash-dumps-${{ matrix.os }}-${{ matrix.preset }}
           path: |
             ${{ runner.temp }}/crash-dumps
+            out/build/${{ matrix.preset }}/core/core_tests.exe
+            out/build/${{ matrix.preset }}/core/core_tests.pdb
+            out/build/${{ matrix.preset }}/platform/platform_tests.exe
+            out/build/${{ matrix.preset }}/platform/platform_tests.pdb
             out/build/${{ matrix.preset }}/tests/integration/integration_tests.exe
             out/build/${{ matrix.preset }}/tests/integration/integration_tests.pdb
           if-no-files-found: ignore
@@ -121,21 +121,17 @@ jobs:
           cache-key: host-windows-latest
 
       - name: Configure (app off - this job only runs the integration suite)
-        run: cmake --preset x64-release -DDESKHUB_LINUX_APP=OFF
+        run: cmake --preset x64-release -DDESKHUB_LINUX_APP=OFF -DDESKHUB_WINDOWS_APP=OFF
 
       - name: Build the integration suite
         run: cmake --build --preset x64-release --target integration_tests
 
-      - name: Keep a dump, since the fastfail this hunts runs no in-process handler and so prints no stack
-        shell: pwsh
-        run: |
-          $dumps = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
-          New-Item -Path $dumps -Force | Out-Null
-          Set-ItemProperty -Path $dumps -Name DumpFolder -Value "$env:RUNNER_TEMP\crash-dumps" -Type ExpandString
-          Set-ItemProperty -Path $dumps -Name DumpType -Value 2 -Type DWord
-          Set-ItemProperty -Path $dumps -Name DumpCount -Value 4 -Type DWord
+      - uses: ./.github/actions/windows-crash-dumps
+        with:
+          folder: ${{ runner.temp }}/crash-dumps
+          keep: '4'
 
-      - name: Run the whole suite three more times, failing only on a crash - this is the one build that reproduces the stack corruption, and one run in three is not enough to see it
+      - name: Run the whole suite three more times, failing only on a crash - this build reproduces the teardown crash most often, and one run in three is not enough to see it
         shell: pwsh
         env:
           DESKHUB_CRASH_DUMP_DIR: ${{ runner.temp }}/crash-dumps
@@ -148,7 +144,7 @@ jobs:
             Write-Host "===== repeat run $i exit $code ====="
             if ($code -ne 0 -and $code -ne 1) {
               $null = & "$env:GITHUB_WORKSPACE/scripts/wait-for-crash-dump.ps1" -Folder "$env:RUNNER_TEMP\crash-dumps"
-              throw "integration_tests died with 0x$('{0:x8}' -f $code). The stack above names the frame the corruption landed in, not the write that caused it - download the crash-dumps-windows-repeat artifact and read the dump, or wait for the nightly page heap job to fault on the write itself."
+              throw "integration_tests died with 0x$('{0:x8}' -f $code). Expect no stack above it: 0xc0000409 and 0xc0000374 are both fastfails, and a fastfail never reaches the SetUnhandledExceptionFilter in tests/integration/TestMain.cpp, so a crash dump is all this job can leave. Do not wait on the nightly page heap job either - the last crash of this kind was a use-after-free of a connection the QUIC service loop kept using after a callback had freed it, not a write past an allocation, and the page heap guards only the latter, so it stayed green throughout. Read the crash-dumps-windows-repeat artifact, or the windows asan job, which is what named that frame."
             }
           }
 
@@ -162,7 +158,7 @@ jobs:
 
       - name: Upload the crash dump beside the symbols without which nothing can read it
         if: failure() && steps.crash-dump.outputs.found == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: crash-dumps-windows-repeat
           path: |
@@ -173,9 +169,15 @@ jobs:
           retention-days: 7
 
   asan-windows:
-    name: windows-latest · asan
+    name: windows-latest · asan ${{ matrix.suite }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { suite: integration, target: integration_tests, exe: tests/integration/integration_tests.exe }
+          - { suite: platform,    target: platform_tests,    exe: platform/platform_tests.exe }
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -193,11 +195,11 @@ jobs:
         with:
           cache-key: host-windows-latest
 
-      - name: Configure (app off - this job only runs the integration suite)
+      - name: Configure (app off - this job runs one suite under ASan; platform_tests is here too because the corruption has landed in it as often as in integration_tests, and nothing else on Windows instruments it)
         run: cmake --preset asan-msvc -DDESKHUB_LINUX_APP=OFF
 
-      - name: Build the integration suite
-        run: cmake --build --preset asan-msvc --target integration_tests
+      - name: Build the ${{ matrix.suite }} suite
+        run: cmake --build --preset asan-msvc --target ${{ matrix.target }}
 
       - name: Run the suite under AddressSanitizer, the only Windows build that can name the write itself rather than the frame it landed in
         shell: pwsh
@@ -205,7 +207,7 @@ jobs:
           ASAN_OPTIONS: detect_stack_use_after_return=1:exitcode=42
           DESKHUB_CRASH_DUMP_DIR: ${{ runner.temp }}/crash-dumps
         run: |
-          $exe = 'out/build/asan-msvc/tests/integration/integration_tests.exe'
+          $exe = 'out/build/asan-msvc/${{ matrix.exe }}'
           for ($i = 1; $i -le 3; $i++) {
             Write-Host "===== asan run $i ====="
             & $exe
@@ -215,7 +217,7 @@ jobs:
               throw "AddressSanitizer reported a bad access. The report above names the file and line of the write - that is what the x64-release crash dump cannot give, so start there."
             }
             if ($code -ne 0 -and $code -ne 1) {
-              throw "integration_tests died with 0x$('{0:x8}' -f $code) under ASan without an ASan report, so the corruption is one ASan does not instrument."
+              throw "${{ matrix.target }} died with 0x$('{0:x8}' -f $code) under ASan without an ASan report, so the corruption is one ASan does not instrument."
             }
           }
 
@@ -401,7 +403,7 @@ jobs:
 
       - name: Upload crash reproducers
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-crashes
           path: |
@@ -534,13 +536,13 @@ jobs:
 
       - name: Share the coverage line with the pull-request report
         if: github.event_name == 'pull_request'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-summary
           path: coverage-summary.txt
 
       - name: Upload coverage report
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-report
           path: out/coverage

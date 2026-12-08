@@ -7,6 +7,7 @@ QUICHE_COMMIT=55886df3be579579207104c8e645825b6347a209
 ANDROID_API=24
 PREFIX="$PWD/third_party/quiche"
 SRC="$PREFIX/src"
+EXPORTER_PATCH="$PWD/patches/quiche-key-exporter.patch"
 
 ANDROID_TARGETS=(aarch64-linux-android x86_64-linux-android)
 APPLE_TARGETS=(aarch64-apple-darwin x86_64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim)
@@ -50,6 +51,14 @@ fetch_source() {
         exit 1
     fi
     echo "$QUICHE_COMMIT" >"$SRC/.commit"
+}
+
+apply_exporter_patch() {
+    if git -C "$SRC" apply --reverse --check "$EXPORTER_PATCH" >/dev/null 2>&1; then
+        return 0
+    fi
+    git -C "$SRC" apply --check "$EXPORTER_PATCH"
+    git -C "$SRC" apply "$EXPORTER_PATCH"
 }
 
 export_boringssl_headers() {
@@ -192,6 +201,10 @@ prefer_android_sdk_cmake() {
     export CMAKE_GENERATOR=Ninja
 }
 
+bindgen_args_single_ndk_resource() {
+    printf '%s' "--target=$1 -isystem$2 -nobuiltininc"
+}
+
 build_android_with_ndk_clang() {
     local target=$1
     local triple_u triple_upper ndk prebuilt bin resource clang_target
@@ -225,7 +238,8 @@ build_android_with_ndk_clang() {
     export "CXXFLAGS_$triple_u=--target=$clang_target"
     export "CARGO_TARGET_${triple_upper}_LINKER=$bin/clang.exe"
     export "CARGO_TARGET_${triple_upper}_RUSTFLAGS=-Clink-arg=--target=$clang_target"
-    export BINDGEN_EXTRA_CLANG_ARGS="--target=$clang_target -isystem$resource"
+    BINDGEN_EXTRA_CLANG_ARGS="$(bindgen_args_single_ndk_resource "$clang_target" "$resource")"
+    export BINDGEN_EXTRA_CLANG_ARGS
     prefer_runtime_checks "$target"
 
     cargo build --release --target "$target" -p quiche --features ffi >/dev/null
@@ -237,8 +251,8 @@ build_target() {
     local stamp="$out/.stamp"
     local artifact want
     artifact=$(artifact_of "$target")
-    want="$QUICHE_COMMIT"
-    is_msvc_target "$target" && want="$QUICHE_COMMIT+crt-static"
+    want="$QUICHE_COMMIT+$(git hash-object "$EXPORTER_PATCH")"
+    is_msvc_target "$target" && want="$want+crt-static"
     rust_checks_wanted && want="$want+checks"
 
     if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ] && [ -f "$out/$artifact" ]; then
@@ -246,7 +260,7 @@ build_target() {
         return 0
     fi
 
-    rustup target add "$target" >/dev/null 2>&1 || true
+    rustup target add "$target" >/dev/null
     if is_msvc_target "$target"; then
         prefer_msvc_tools
         prefer_nasm
@@ -315,6 +329,7 @@ while IFS= read -r target; do
 done < <(resolve_targets "${REQUESTED[@]}")
 
 fetch_source
+apply_exporter_patch
 mkdir -p "$PREFIX/include"
 cp "$SRC/quiche/include/quiche.h" "$PREFIX/include/quiche.h"
 
@@ -326,9 +341,14 @@ make_macos_universal() {
     [ "$(uname -s)" = "Darwin" ] || return 0
     local arm="$PREFIX/aarch64-apple-darwin/libquiche.a"
     local x64="$PREFIX/x86_64-apple-darwin/libquiche.a"
+    local universal="$PREFIX/macos-universal/libquiche.a"
     [ -f "$arm" ] && [ -f "$x64" ] || return 0
+    if [ "$universal" -nt "$arm" ] && [ "$universal" -nt "$x64" ]; then
+        echo "[ok]      quiche $QUICHE_VERSION (macos-universal) is newer than both slices"
+        return 0
+    fi
     mkdir -p "$PREFIX/macos-universal"
-    lipo -create "$arm" "$x64" -output "$PREFIX/macos-universal/libquiche.a"
+    lipo -create "$arm" "$x64" -output "$universal"
     echo "[ok]      quiche $QUICHE_VERSION (macos-universal) = arm64 + x86_64"
 }
 make_macos_universal

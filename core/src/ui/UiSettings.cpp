@@ -3,7 +3,6 @@
 #include <optional>
 
 #include "deskhub/net/Ipv4.h"
-#include "deskhub/ui/SecretText.h"
 #include "deskhub/ui/Strings.h"
 
 namespace deskhub::ui {
@@ -21,12 +20,18 @@ std::optional<uint32_t> ParseUint(std::string_view s) {
     return uint32_t(v);
 }
 
+constexpr std::string_view kRetiredSettingsKeys[] = {"passcode"};
+
+bool IsRetiredSettingsLine(std::string_view line) {
+    const size_t eq = line.find('=');
+    if (eq == std::string_view::npos) return false;
+    const std::string key = TrimAscii(line.substr(0, eq));
+    for (std::string_view retired : kRetiredSettingsKeys)
+        if (key == retired) return true;
+    return false;
+}
+
 void ApplyKeyValue(UiSettings& out, std::string_view key, std::string_view value) {
-    if (key == "passcode") {
-        const std::string decoded = DecodeSecret(value);
-        if (IsValidPasscode(decoded)) out.passcode = decoded;
-        return;
-    }
     if (key == "name") {
         out.deviceName = TruncateDeviceName(value);
         return;
@@ -55,7 +60,9 @@ void ApplyKeyValue(UiSettings& out, std::string_view key, std::string_view value
     if (key == "play_audio") out.playAudio = *v != 0;
     if (key == "start_hidden") out.startHidden = *v != 0;
     if (key == "keep_awake") out.keepAwake = *v != 0;
-    if (key == "allow_new_pairings") out.allowNewPairings = *v != 0;
+    if (key == "unattended") out.unattended = *v != 0;
+    if (key == "share_terminal") out.shareTerminal = *v != 0;
+    if (key == "share_files") out.shareFiles = *v != 0;
 }
 
 }
@@ -102,6 +109,20 @@ UiSettings ParseUiSettings(std::string_view text) {
     return out;
 }
 
+std::string StripRetiredUiSettings(std::string_view text) {
+    std::string kept;
+    kept.reserve(text.size());
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t end = text.find('\n', pos);
+        end = end == std::string_view::npos ? text.size() : end + 1;
+        const std::string_view line = text.substr(pos, end - pos);
+        if (!IsRetiredSettingsLine(line)) kept += line;
+        pos = end;
+    }
+    return kept;
+}
+
 std::string SerializeUiSettings(const UiSettings& settings) {
     std::string out;
     out += "fps=" + std::to_string(settings.fps) + '\n';
@@ -110,9 +131,6 @@ std::string SerializeUiSettings(const UiSettings& settings) {
     out += "port=" + std::to_string(settings.port) + '\n';
     out += std::string("allow_input=") + (settings.allowInput ? "1" : "0") + '\n';
     out += std::string("client_control=") + (settings.clientControl ? "1" : "0") + '\n';
-    out += "passcode=";
-    if (IsValidPasscode(settings.passcode)) out += EncodeSecret(settings.passcode);
-    out += '\n';
     out += "name=" + TruncateDeviceName(settings.deviceName) + '\n';
     out += "bind_ip=";
     if (ParseIPv4(settings.bindIp)) out += settings.bindIp;
@@ -124,9 +142,24 @@ std::string SerializeUiSettings(const UiSettings& settings) {
     out += std::string("play_audio=") + (settings.playAudio ? "1" : "0") + '\n';
     out += std::string("start_hidden=") + (settings.startHidden ? "1" : "0") + '\n';
     out += std::string("keep_awake=") + (settings.keepAwake ? "1" : "0") + '\n';
-    out += std::string("allow_new_pairings=") + (settings.allowNewPairings ? "1" : "0") + '\n';
+    out += std::string("unattended=") + (settings.unattended ? "1" : "0") + '\n';
+    out += std::string("share_terminal=") + (settings.shareTerminal ? "1" : "0") + '\n';
+    out += std::string("share_files=") + (settings.shareFiles ? "1" : "0") + '\n';
     out += "transfer_dir=" + TruncateSettingsPath(settings.transferDir) + '\n';
     return out;
+}
+
+UiSettings UnattendedHostSettings(const UiSettings& settings) {
+    UiSettings forHost = settings;
+    forHost.shareAudio = false;
+    forHost.playAudio = false;
+    forHost.clipboardSync = false;
+    forHost.autostart = false;
+    forHost.autoShare = false;
+    forHost.startHidden = false;
+    forHost.shareTerminal = false;
+    forHost.shareFiles = false;
+    return forHost;
 }
 
 }

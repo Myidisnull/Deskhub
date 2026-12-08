@@ -7,12 +7,14 @@ struct HomeView: View {
     var body: some View {
         TabView(selection: $page) {
             ConnectView(model: model)
+                .iosPageBackground()
                 .tabItem {
                     Label(DeskhubClient.string(DHStrSidebarClient), systemImage: "display")
                 }
                 .tag(0)
 
             SharingView(model: model.sharing)
+                .iosPageBackground()
                 .tabItem {
                     Label(
                         DeskhubClient.string(DHStrSidebarHost),
@@ -21,11 +23,11 @@ struct HomeView: View {
                 }
                 .tag(1)
 
-            ScrollView {
-                DevicesPage()
-                    .padding()
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
+            IosDevicesPage(
+                trustedHostsRevision: model.connect.trustedHostsRevision,
+                onConnectHost: connectSavedHost
+            )
+            .iosPageBackground()
             .tabItem {
                 Label(
                     DeskhubClient.string(DHStrSidebarDevices),
@@ -34,13 +36,30 @@ struct HomeView: View {
             }
             .tag(2)
 
-            SettingsView(settings: model.settings) { port in
-                model.discovery.usePort(port)
-            }
-            .tabItem {
-                Label(DeskhubClient.string(DHStrSidebarSettings), systemImage: "gearshape")
-            }
-            .tag(3)
+            SettingsView(settings: model.settings)
+                .iosPageBackground()
+                .tabItem {
+                    Label(DeskhubClient.string(DHStrSidebarSettings), systemImage: "gearshape")
+                }
+                .tag(3)
         }
+        .tint(DeskhubPalette.accent)
+        .onOpenURL(perform: openInvite)
+    }
+
+    private func connectSavedHost(_ address: String) {
+        page = 0
+        model.beginConnect(to: address)
+    }
+
+    private func openInvite(_ url: URL) {
+        let invite = url.absoluteString
+        guard DeskhubClient.isPairingInvite(invite) else {
+            model.connect.connectError = DeskhubClient.string(DHStrInviteInvalid)
+            return
+        }
+        page = 0
+        guard !model.connect.confirmsOutsideInvite(invite) else { return }
+        model.beginConnect(invite: invite)
     }
 }

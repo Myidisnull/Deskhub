@@ -5,6 +5,7 @@
 
 #include "deskhub/media/SourceLabel.h"
 #include "deskhub/net/Ipv4.h"
+#include "deskhub/net/PairingInvite.h"
 #include "deskhub/ui/Strings.h"
 
 namespace deskhub::cli {
@@ -127,7 +128,13 @@ bool ValueOf(const Flag& flag, Cursor& cursor, std::string& out, std::string& er
     return true;
 }
 
-FlagResult ApplyGlobalFlag(Command& command, const Flag& flag) {
+FlagResult ApplyGlobalFlag(Command& command, const Flag& flag, Cursor& cursor) {
+    if (flag.name == "--config-dir") {
+        std::string value;
+        if (!ValueOf(flag, cursor, value, command.error)) return FlagResult::Failed;
+        command.configDir = value;
+        return FlagResult::Handled;
+    }
     if (flag.hasInlineValue) return FlagResult::Unknown;
     if (flag.name == "--json") {
         command.json = true;
@@ -142,19 +149,6 @@ FlagResult ApplyGlobalFlag(Command& command, const Flag& flag) {
         return FlagResult::Handled;
     }
     return FlagResult::Unknown;
-}
-
-FlagResult ApplyTimeoutFlag(Command& command, const Flag& flag, Cursor& cursor) {
-    if (flag.name != "--timeout") return FlagResult::Unknown;
-    std::string text;
-    if (!ValueOf(flag, cursor, text, command.error)) return FlagResult::Failed;
-    const std::optional<uint32_t> value = ParseUint(text);
-    if (!value || *value == 0 || *value > kMaxTimeoutMs) {
-        command.error = BadValue(flag.name, text);
-        return FlagResult::Failed;
-    }
-    command.timeoutMs = *value;
-    return FlagResult::Handled;
 }
 
 FlagResult ApplyPortFlag(Command& command, const Flag& flag, Cursor& cursor) {
@@ -194,38 +188,34 @@ FlagResult ApplyTextFlag(Command& command, const Flag& flag, Cursor& cursor,
     return FlagResult::Handled;
 }
 
-FlagResult ApplyPasscodeFlag(Command& command, const Flag& flag, Cursor& cursor) {
-    if (flag.name != "--passcode") return FlagResult::Unknown;
-    std::string text;
-    if (!ValueOf(flag, cursor, text, command.error)) return FlagResult::Failed;
-
-    if (text == "-") {
-        command.passcodeSource = PasscodeSource::Stdin;
-        command.passcode.clear();
+FlagResult ApplyConnectionFlag(Command& command, const Flag& flag, Cursor& cursor) {
+    if (flag.name == "--accept-new-host-key" && !flag.hasInlineValue) {
+        command.acceptNewHostKey = true;
         return FlagResult::Handled;
     }
-    if (text.front() == '@') {
-        const std::string path = text.substr(1);
-        if (path.empty()) {
-            command.error = BadValue(flag.name, text);
-            return FlagResult::Failed;
-        }
-        command.passcodeSource = PasscodeSource::File;
-        command.passcode = path;
-        return FlagResult::Handled;
-    }
-    if (!IsValidPasscode(text)) {
-        command.error = std::string(ui::kPasscodeInvalid);
-        return FlagResult::Failed;
-    }
-    command.passcodeSource = PasscodeSource::Literal;
-    command.passcode = text;
-    return FlagResult::Handled;
+    return ApplyBoundedFlag(command, flag, cursor, "--approval-wait", 1, kMaxApprovalWaitSeconds,
+        command.approvalWaitSeconds);
 }
 
 bool TakeAddress(Command& command, std::string_view token) {
     std::string host;
     uint16_t port = command.port;
+    if (IsPairingInvite(token)) {
+        if (!ParsePairingInvite(token)) {
+            command.error = ui::kInviteInvalid;
+            return false;
+        }
+        command.pairingInvite = std::string(ui::TrimAscii(token));
+        return true;
+    }
+    if ((command.verb == Verb::Connect || command.verb == Verb::Sources ||
+            command.verb == Verb::Shell || command.verb == Verb::Send) &&
+        !token.empty() && token.find(':') == std::string_view::npos &&
+        token.find('.') == std::string_view::npos &&
+        token.find('/') == std::string_view::npos) {
+        command.profileAlias = std::string(token);
+        return true;
+    }
     if (!ui::SplitHostPort(ui::TrimAscii(token), host, port)) {
         command.error = ui::InvalidAddressLine(token) + " " + ui::InvalidAddressHint();
         return false;
@@ -240,10 +230,10 @@ Verb VerbOf(std::string_view token) {
     if (token == "version") return Verb::Version;
     if (token == "displays") return Verb::Displays;
     if (token == "sources") return Verb::Sources;
-    if (token == "scan") return Verb::Scan;
-    if (token == "probe") return Verb::Probe;
     if (token == "devices") return Verb::Devices;
     if (token == "trust") return Verb::Trust;
+    if (token == "host" || token == "host-key") return Verb::Host;
+    if (token == "key" || token == "access") return Verb::Devices;
     if (token == "settings") return Verb::Settings;
     if (token == "share") return Verb::Share;
     if (token == "shell") return Verb::Shell;
@@ -274,7 +264,9 @@ void ParseNoArgVerb(Command& command, Cursor& cursor) {
             command.verb = Verb::Help;
             return;
         }
-        if (ApplyGlobalFlag(command, flag) == FlagResult::Handled) continue;
+        const FlagResult global = ApplyGlobalFlag(command, flag, cursor);
+        if (global == FlagResult::Failed) return;
+        if (global == FlagResult::Handled) continue;
         if (verb == Verb::Displays && !flag.hasInlineValue && flag.name == "--forget") {
             command.forget = true;
             continue;
@@ -284,31 +276,7 @@ void ParseNoArgVerb(Command& command, Cursor& cursor) {
     }
 }
 
-void ParseScan(Command& command, Cursor& cursor) {
-    while (More(cursor)) {
-        const std::string_view token = Take(cursor);
-        if (!IsFlagToken(token)) {
-            command.error = std::string("scan takes no arguments, but got ") + Quoted(token);
-            return;
-        }
-        const Flag flag = SplitFlag(token);
-        if (WantsHelp(flag)) {
-            command.helpFor = Verb::Scan;
-            command.verb = Verb::Help;
-            return;
-        }
-        if (ApplyGlobalFlag(command, flag) == FlagResult::Handled) continue;
-
-        const FlagResult result = ApplyPortFlag(command, flag, cursor);
-        if (result == FlagResult::Failed) return;
-        if (result == FlagResult::Handled) continue;
-
-        command.error = UnknownOption(flag.name, Verb::Scan);
-        return;
-    }
-}
-
-void ParseAddressVerb(Command& command, Cursor& cursor, bool wantsPasscode, bool wantsTimeout) {
+void ParseAddressVerb(Command& command, Cursor& cursor) {
     bool haveAddress = false;
     while (More(cursor)) {
         const std::string_view token = Take(cursor);
@@ -327,23 +295,13 @@ void ParseAddressVerb(Command& command, Cursor& cursor, bool wantsPasscode, bool
             command.verb = Verb::Help;
             return;
         }
-        if (ApplyGlobalFlag(command, flag) == FlagResult::Handled) continue;
+        const FlagResult global = ApplyGlobalFlag(command, flag, cursor);
+        if (global == FlagResult::Failed) return;
+        if (global == FlagResult::Handled) continue;
 
-        if (wantsTimeout) {
-            const FlagResult result = ApplyTimeoutFlag(command, flag, cursor);
-            if (result == FlagResult::Failed) return;
-            if (result == FlagResult::Handled) continue;
-        }
-
-        if (wantsPasscode) {
-            FlagResult result = ApplyPasscodeFlag(command, flag, cursor);
-            if (result == FlagResult::Failed) return;
-            if (result == FlagResult::Handled) continue;
-
-            result = ApplyTextFlag(command, flag, cursor, "--name", command.deviceName);
-            if (result == FlagResult::Failed) return;
-            if (result == FlagResult::Handled) continue;
-        }
+        const FlagResult connection = ApplyConnectionFlag(command, flag, cursor);
+        if (connection == FlagResult::Failed) return;
+        if (connection == FlagResult::Handled) continue;
 
         command.error = UnknownOption(flag.name, command.verb);
         return;
@@ -379,12 +337,22 @@ void ParseDevices(Command& command, Cursor& cursor) {
     const std::string_view action = Take(cursor);
     if (action == "list") {
         command.devices = DevicesAction::List;
+    } else if (action == "public") {
+        command.devices = DevicesAction::Public;
+    } else if (action == "add") {
+        command.devices = DevicesAction::Add;
+        if (!More(cursor) || IsFlagToken(Look(cursor))) {
+            command.error = NeedsAction(Verb::Devices, "add PUBLIC_KEY or add -");
+            return;
+        }
+        command.target = std::string(Take(cursor));
     } else if (action == "forget") {
         bool forgetAll = false;
         if (!TakeForgetTarget(command, cursor, forgetAll)) return;
         command.devices = forgetAll ? DevicesAction::ForgetAll : DevicesAction::Forget;
     } else {
-        command.error = NeedsAction(Verb::Devices, "list, forget FINGERPRINT, forget all");
+        command.error = NeedsAction(Verb::Devices,
+            "list, public, add PUBLIC_KEY, forget FINGERPRINT, forget all");
         return;
     }
     ParseNoArgVerb(command, cursor);
@@ -403,15 +371,195 @@ void ParseTrust(Command& command, Cursor& cursor) {
     const std::string_view action = Take(cursor);
     if (action == "list") {
         command.trust = TrustAction::List;
+    } else if (action == "public") {
+        command.trust = TrustAction::Public;
+    } else if (action == "add") {
+        command.trust = TrustAction::Add;
+        if (!More(cursor) || IsFlagToken(Look(cursor))) {
+            command.error = NeedsAction(Verb::Trust, "add ADDRESS FINGERPRINT");
+            return;
+        }
+        command.target = std::string(Take(cursor));
+        if (!More(cursor) || IsFlagToken(Look(cursor))) {
+            command.error = NeedsAction(Verb::Trust, "add ADDRESS FINGERPRINT");
+            return;
+        }
+        command.value = std::string(Take(cursor));
+        while (More(cursor)) {
+            const std::string_view token = Take(cursor);
+            if (!IsFlagToken(token)) {
+                command.error = "trust add takes one address and one key";
+                return;
+            }
+            const Flag flag = SplitFlag(token);
+            if (WantsHelp(flag)) {
+                command.helpFor = command.verb;
+                command.verb = Verb::Help;
+                return;
+            }
+            const FlagResult global = ApplyGlobalFlag(command, flag, cursor);
+            if (global == FlagResult::Failed) return;
+            if (global == FlagResult::Handled) continue;
+            const FlagResult name = ApplyTextFlag(command, flag, cursor, "--name", command.deviceName);
+            if (name == FlagResult::Failed) return;
+            if (name == FlagResult::Handled) continue;
+            command.error = UnknownOption(flag.name, command.verb);
+            return;
+        }
+        return;
     } else if (action == "forget") {
         bool forgetAll = false;
         if (!TakeForgetTarget(command, cursor, forgetAll)) return;
         command.trust = forgetAll ? TrustAction::ForgetAll : TrustAction::Forget;
     } else {
-        command.error = NeedsAction(Verb::Trust, "list, forget ADDRESS, forget all");
+        command.error = NeedsAction(Verb::Trust,
+            "list, public, add ADDRESS FINGERPRINT, forget ADDRESS, forget all");
         return;
     }
     ParseNoArgVerb(command, cursor);
+}
+
+void ParseKey(Command& command, Cursor& cursor) {
+    if (More(cursor) && WantsHelp(SplitFlag(Look(cursor)))) {
+        command.helpFor = Verb::Devices;
+        command.verb = Verb::Help;
+        return;
+    }
+    if (!More(cursor) || IsFlagToken(Look(cursor)) || Take(cursor) != "public") {
+        command.error = "key needs public";
+        return;
+    }
+    command.devices = DevicesAction::Public;
+    ParseNoArgVerb(command, cursor);
+}
+
+void ParseAccess(Command& command, Cursor& cursor) {
+    command.accessSyntax = true;
+    if (More(cursor) && WantsHelp(SplitFlag(Look(cursor)))) {
+        command.helpFor = Verb::Devices;
+        command.verb = Verb::Help;
+        return;
+    }
+    constexpr const char* kActions =
+        "access needs add, list, requests, approve, deny, remove, or clear";
+    if (!More(cursor) || IsFlagToken(Look(cursor))) {
+        command.error = kActions;
+        return;
+    }
+    const std::string_view action = Take(cursor);
+    if (action == "add")
+        command.devices = DevicesAction::Add;
+    else if (action == "list")
+        command.devices = DevicesAction::List;
+    else if (action == "requests")
+        command.devices = DevicesAction::Requests;
+    else if (action == "approve")
+        command.devices = DevicesAction::Approve;
+    else if (action == "deny")
+        command.devices = DevicesAction::Deny;
+    else if (action == "remove")
+        command.devices = DevicesAction::Forget;
+    else if (action == "clear")
+        command.devices = DevicesAction::ForgetAll;
+    else {
+        command.error = kActions;
+        return;
+    }
+    const bool wantsFingerprint = command.devices == DevicesAction::Forget ||
+                                  command.devices == DevicesAction::Approve ||
+                                  command.devices == DevicesAction::Deny;
+    while (More(cursor)) {
+        const Flag flag = SplitFlag(Take(cursor));
+        if (WantsHelp(flag)) {
+            command.helpFor = Verb::Devices;
+            command.verb = Verb::Help;
+            return;
+        }
+        const FlagResult global = ApplyGlobalFlag(command, flag, cursor);
+        if (global == FlagResult::Failed) return;
+        if (global == FlagResult::Handled) continue;
+        if (command.devices == DevicesAction::Add && flag.name == "--stdin" &&
+            !flag.hasInlineValue) {
+            command.target = "-";
+            continue;
+        }
+        if (wantsFingerprint && flag.name == "--fingerprint") {
+            if (!ValueOf(flag, cursor, command.target, command.error)) return;
+            continue;
+        }
+        command.error = UnknownOption(flag.name, Verb::Devices);
+        return;
+    }
+    if ((command.devices == DevicesAction::Add || wantsFingerprint) && command.target.empty())
+        command.error =
+            "access add needs --stdin; access approve, deny and remove need --fingerprint";
+}
+
+void ParseHost(Command& command, Cursor& cursor) {
+    if (More(cursor) && WantsHelp(SplitFlag(Look(cursor)))) {
+        command.helpFor = Verb::Host;
+        command.verb = Verb::Help;
+        return;
+    }
+    if (!More(cursor) || IsFlagToken(Look(cursor))) {
+        command.error = "host needs add, update, list, remove, or public";
+        return;
+    }
+    const std::string_view action = Take(cursor);
+    if (action == "public")
+        command.trust = TrustAction::Public;
+    else if (action == "list")
+        command.trust = TrustAction::List;
+    else if (action == "add")
+        command.trust = TrustAction::Add;
+    else if (action == "update")
+        command.trust = TrustAction::Update;
+    else if (action == "remove")
+        command.trust = TrustAction::Forget;
+    else {
+        command.error = "host needs add, update, list, remove, or public";
+        return;
+    }
+    if (command.trust == TrustAction::Add || command.trust == TrustAction::Update ||
+        command.trust == TrustAction::Forget) {
+        if (More(cursor) && WantsHelp(SplitFlag(Look(cursor)))) {
+            command.helpFor = Verb::Host;
+            command.verb = Verb::Help;
+            return;
+        }
+        if (!More(cursor) || IsFlagToken(Look(cursor))) {
+            command.error = "host action needs an alias";
+            return;
+        }
+        command.profileAlias = std::string(Take(cursor));
+    }
+    while (More(cursor)) {
+        const Flag flag = SplitFlag(Take(cursor));
+        if (WantsHelp(flag)) {
+            command.helpFor = Verb::Host;
+            command.verb = Verb::Help;
+            return;
+        }
+        const FlagResult global = ApplyGlobalFlag(command, flag, cursor);
+        if (global == FlagResult::Failed) return;
+        if (global == FlagResult::Handled) continue;
+        if (flag.name == "--address" && command.trust != TrustAction::List &&
+            command.trust != TrustAction::Public && command.trust != TrustAction::Forget) {
+            if (!ValueOf(flag, cursor, command.target, command.error)) return;
+            continue;
+        }
+        if (flag.name == "--host-key-stdin" && !flag.hasInlineValue &&
+            (command.trust == TrustAction::Add || command.trust == TrustAction::Update)) {
+            command.value = "-";
+            continue;
+        }
+        command.error = UnknownOption(flag.name, Verb::Host);
+        return;
+    }
+    if (command.trust == TrustAction::Add && (command.target.empty() || command.value.empty()))
+        command.error = "host add needs --address and --host-key-stdin";
+    if (command.trust == TrustAction::Update && command.target.empty() && command.value.empty())
+        command.error = "host update needs a field to change";
 }
 
 void ParseSettings(Command& command, Cursor& cursor) {
@@ -455,23 +603,6 @@ void ParseSettings(Command& command, Cursor& cursor) {
     ParseNoArgVerb(command, cursor);
 }
 
-FlagResult ApplyPairingFlag(Command& command, const Flag& flag, Cursor& cursor) {
-    if (flag.name != "--pairing") return FlagResult::Unknown;
-    std::string text;
-    if (!ValueOf(flag, cursor, text, command.error)) return FlagResult::Failed;
-    if (text == "deny") {
-        command.share.pairing = PairingPolicy::Deny;
-    } else if (text == "allow") {
-        command.share.pairing = PairingPolicy::Allow;
-    } else if (text == "ask") {
-        command.share.pairing = PairingPolicy::Ask;
-    } else {
-        command.error = BadValue(flag.name, text);
-        return FlagResult::Failed;
-    }
-    return FlagResult::Handled;
-}
-
 void ParseSend(Command& command, Cursor& cursor) {
     bool haveAddress = false;
     while (More(cursor)) {
@@ -496,13 +627,15 @@ void ParseSend(Command& command, Cursor& cursor) {
             command.verb = Verb::Help;
             return;
         }
-        if (ApplyGlobalFlag(command, flag) == FlagResult::Handled) continue;
+        const FlagResult global = ApplyGlobalFlag(command, flag, cursor);
+        if (global == FlagResult::Failed) return;
+        if (global == FlagResult::Handled) continue;
 
-        FlagResult result = ApplyPasscodeFlag(command, flag, cursor);
+        FlagResult result = ApplyTextFlag(command, flag, cursor, "--name", command.deviceName);
         if (result == FlagResult::Failed) return;
         if (result == FlagResult::Handled) continue;
 
-        result = ApplyTextFlag(command, flag, cursor, "--name", command.deviceName);
+        result = ApplyConnectionFlag(command, flag, cursor);
         if (result == FlagResult::Failed) return;
         if (result == FlagResult::Handled) continue;
 
@@ -530,7 +663,9 @@ void ParseShare(Command& command, Cursor& cursor) {
             command.verb = Verb::Help;
             return;
         }
-        if (ApplyGlobalFlag(command, flag) == FlagResult::Handled) continue;
+        const FlagResult global = ApplyGlobalFlag(command, flag, cursor);
+        if (global == FlagResult::Failed) return;
+        if (global == FlagResult::Handled) continue;
 
         if (!flag.hasInlineValue) {
             if (flag.name == "--terminal") {
@@ -557,12 +692,12 @@ void ParseShare(Command& command, Cursor& cursor) {
                 share.audio = false;
                 continue;
             }
-            if (flag.name == "--no-new-pairings") {
-                share.allowNewPairings = false;
-                continue;
-            }
             if (flag.name == "--no-status") {
                 share.status = false;
+                continue;
+            }
+            if (flag.name == "--qr") {
+                share.qr = true;
                 continue;
             }
         }
@@ -575,14 +710,6 @@ void ParseShare(Command& command, Cursor& cursor) {
         }
 
         FlagResult result = ApplyPortFlag(command, flag, cursor);
-        if (result == FlagResult::Failed) return;
-        if (result == FlagResult::Handled) continue;
-
-        result = ApplyPasscodeFlag(command, flag, cursor);
-        if (result == FlagResult::Failed) return;
-        if (result == FlagResult::Handled) continue;
-
-        result = ApplyPairingFlag(command, flag, cursor);
         if (result == FlagResult::Failed) return;
         if (result == FlagResult::Handled) continue;
 
@@ -632,6 +759,59 @@ void ParseShare(Command& command, Cursor& cursor) {
         command.error = BadValue("--bind", *share.bindIp);
 }
 
+void ParseShell(Command& command, Cursor& cursor) {
+    bool haveAddress = false;
+    while (More(cursor)) {
+        const std::string_view token = Take(cursor);
+        if (!IsFlagToken(token)) {
+            if (haveAddress) {
+                command.error = "shell takes one address, but got " + Quoted(token) + " as well";
+                return;
+            }
+            if (!TakeAddress(command, token)) return;
+            haveAddress = true;
+            continue;
+        }
+        const Flag flag = SplitFlag(token);
+        if (WantsHelp(flag)) {
+            command.helpFor = Verb::Shell;
+            command.verb = Verb::Help;
+            return;
+        }
+        const FlagResult global = ApplyGlobalFlag(command, flag, cursor);
+        if (global == FlagResult::Failed) return;
+        if (global == FlagResult::Handled) continue;
+
+        if (!flag.hasInlineValue && flag.name == "--list") {
+            command.shell.list = true;
+            continue;
+        }
+        if (flag.name == "--resume") {
+            std::string text;
+            if (!ValueOf(flag, cursor, text, command.error)) return;
+            const std::optional<uint32_t> id = ParseUint(text);
+            if (!id || *id == 0) {
+                command.error = BadValue(flag.name, text);
+                return;
+            }
+            command.shell.resumeId = *id;
+            continue;
+        }
+
+        FlagResult result = ApplyTextFlag(command, flag, cursor, "--name", command.deviceName);
+        if (result == FlagResult::Failed) return;
+        if (result == FlagResult::Handled) continue;
+
+        result = ApplyConnectionFlag(command, flag, cursor);
+        if (result == FlagResult::Failed) return;
+        if (result == FlagResult::Handled) continue;
+
+        command.error = UnknownOption(flag.name, Verb::Shell);
+        return;
+    }
+    if (!haveAddress) command.error = NeedsAddress(Verb::Shell);
+}
+
 void ParseConnect(Command& command, Cursor& cursor) {
     bool haveAddress = false;
     while (More(cursor)) {
@@ -651,7 +831,9 @@ void ParseConnect(Command& command, Cursor& cursor) {
             command.verb = Verb::Help;
             return;
         }
-        if (ApplyGlobalFlag(command, flag) == FlagResult::Handled) continue;
+        const FlagResult global = ApplyGlobalFlag(command, flag, cursor);
+        if (global == FlagResult::Failed) return;
+        if (global == FlagResult::Handled) continue;
 
         if (!flag.hasInlineValue) {
             if (flag.name == "--view-only") {
@@ -675,11 +857,11 @@ void ParseConnect(Command& command, Cursor& cursor) {
             continue;
         }
 
-        FlagResult result = ApplyPasscodeFlag(command, flag, cursor);
+        FlagResult result = ApplyTextFlag(command, flag, cursor, "--name", command.deviceName);
         if (result == FlagResult::Failed) return;
         if (result == FlagResult::Handled) continue;
 
-        result = ApplyTextFlag(command, flag, cursor, "--name", command.deviceName);
+        result = ApplyConnectionFlag(command, flag, cursor);
         if (result == FlagResult::Failed) return;
         if (result == FlagResult::Handled) continue;
 
@@ -709,10 +891,9 @@ const char* VerbName(Verb verb) {
         case Verb::Version: return "version";
         case Verb::Displays: return "displays";
         case Verb::Sources: return "sources";
-        case Verb::Scan: return "scan";
-        case Verb::Probe: return "probe";
         case Verb::Devices: return "devices";
         case Verb::Trust: return "trust";
+        case Verb::Host: return "host";
         case Verb::Settings: return "settings";
         case Verb::Share: return "share";
         case Verb::Shell: return "shell";
@@ -737,7 +918,9 @@ Command ParseCommand(int argc, const char* const* argv) {
             command.verb = Verb::Version;
             return command;
         }
-        if (ApplyGlobalFlag(command, flag) == FlagResult::Handled) continue;
+        const FlagResult global = ApplyGlobalFlag(command, flag, cursor);
+        if (global == FlagResult::Failed) return command;
+        if (global == FlagResult::Handled) continue;
         command.error = UnknownOption(flag.name, Verb::None);
         return command;
     }
@@ -758,14 +941,29 @@ Command ParseCommand(int argc, const char* const* argv) {
         case Verb::Help: ParseHelp(command, cursor); break;
         case Verb::Version:
         case Verb::Displays: ParseNoArgVerb(command, cursor); break;
-        case Verb::Scan: ParseScan(command, cursor); break;
-        case Verb::Sources: ParseAddressVerb(command, cursor, true, false); break;
-        case Verb::Probe: ParseAddressVerb(command, cursor, false, true); break;
-        case Verb::Devices: ParseDevices(command, cursor); break;
+        case Verb::Sources: ParseAddressVerb(command, cursor); break;
+        case Verb::Devices:
+            if (token == "key")
+                ParseKey(command, cursor);
+            else if (token == "access")
+                ParseAccess(command, cursor);
+            else
+                ParseDevices(command, cursor);
+            break;
         case Verb::Trust: ParseTrust(command, cursor); break;
+        case Verb::Host:
+            if (token == "host-key") {
+                if (More(cursor) && Take(cursor) == "public")
+                    command.trust = TrustAction::Public;
+                else
+                    command.error = "host-key needs public";
+                if (command.error.empty()) ParseNoArgVerb(command, cursor);
+            } else
+                ParseHost(command, cursor);
+            break;
         case Verb::Settings: ParseSettings(command, cursor); break;
         case Verb::Share: ParseShare(command, cursor); break;
-        case Verb::Shell: ParseAddressVerb(command, cursor, true, false); break;
+        case Verb::Shell: ParseShell(command, cursor); break;
         case Verb::Connect: ParseConnect(command, cursor); break;
         case Verb::Send: ParseSend(command, cursor); break;
         case Verb::None: break;
@@ -843,7 +1041,6 @@ ui::UiSettings ApplyShareOptions(const Command& command, ui::UiSettings settings
     if (share.maxDim) settings.maxDim = *share.maxDim;
     if (share.allowInput) settings.allowInput = *share.allowInput;
     if (share.audio) settings.shareAudio = *share.audio;
-    if (share.allowNewPairings) settings.allowNewPairings = *share.allowNewPairings;
     if (command.deviceName) settings.deviceName = ui::TruncateDeviceName(*command.deviceName);
     if (share.bindIp) settings.bindIp = *share.bindIp;
     if (share.filesDir) settings.transferDir = ui::TruncateSettingsPath(*share.filesDir);
@@ -857,7 +1054,7 @@ std::string UsageText() {
            "Usage:\n"
            "  " +
            std::string(kProgram) +
-           " [--json] [--quiet] [--verbose] <command> [arguments]\n"
+           " [--json] [--quiet] [--verbose] [--config-dir PATH] <command> [arguments]\n"
            "\n"
            "Commands:\n"
            "  share               share this machine on the network\n"
@@ -865,11 +1062,13 @@ std::string UsageText() {
            "  shell ADDRESS       open a shell on a host, right here in this terminal\n"
            "  send ADDRESS FILE   send files to a host that takes them\n"
            "  displays            the displays this machine can share\n"
-           "  scan                look for machines sharing on this network\n"
            "  sources ADDRESS     ask a host what it is sharing\n"
-           "  probe ADDRESS       measure the round trip to a host\n"
            "  devices             machines allowed to connect to this one\n"
            "  trust               hosts this machine has decided to trust\n"
+           "  key public          print this machine's public key\n"
+           "  access              allowed clients and pending connection requests\n"
+           "  host                manage saved host profiles\n"
+           "  host-key public     print this host's public key\n"
            "  settings            the settings the desktop app also uses\n"
            "  version             print the version\n"
            "  help [COMMAND]      print this list, or one command in detail\n"
@@ -890,34 +1089,47 @@ std::string UsageText(Verb verb) {
                    "  --forget    drop the screen choice this machine saved, so the next listing\n"
                    "              asks again. Use it when sharing reports that the compositor\n"
                    "              sent no frame - the saved choice has gone stale.\n";
-        case Verb::Scan:
-            return "Usage: " + program +
-                   " scan [--port PORT]\n"
-                   "\n"
-                   "Look for machines sharing on this network. Every address on every real\n"
-                   "adapter is tried, the same way the desktop app scans.\n"
-                   "\n"
-                   "  --port PORT     the UDP port to look on (default " +
-                   std::to_string(kDeskhubPort) + ")\n";
         case Verb::Sources:
             return "Usage: " + program +
-                   " sources ADDRESS[:PORT] [--passcode VALUE]\n"
+                   " sources ADDRESS[:PORT]|INVITE [--accept-new-host-key] [--approval-wait SEC]\n"
                    "\n"
-                   "Ask a host what it is sharing.\n"
-                   "\n"
-                   "  --passcode VALUE  the host's passcode. '-' reads one line from stdin, '@FILE'\n"
-                   "                    reads it from a file, or set DESKHUB_PASSCODE instead\n";
-        case Verb::Probe:
-            return "Usage: " + program +
-                   " probe ADDRESS[:PORT] [--timeout MS]\n"
-                   "\n"
-                   "Measure the round trip to a host, and report whether it answers at all.\n"
-                   "\n"
-                   "  --timeout MS    how long to wait for the reply (default " +
-                   std::to_string(kDefaultTimeoutMs) + ")\n";
+                   "Ask a host what it is sharing. A host whose key is not saved yet is refused\n"
+                   "and its fingerprint is printed; compare it with the host, then rerun with\n"
+                   "--accept-new-host-key to save it. An INVITE is the deskhub://pair/ link a\n"
+                   "host shows as a QR code: it pins the host and lets this machine in at once.\n";
         case Verb::Devices:
             return "Usage: " + program +
+                   " key public\n"
+                   "       " +
+                   program +
+                   " access add --stdin\n"
+                   "       " +
+                   program +
+                   " access list [--json]\n"
+                   "       " +
+                   program +
+                   " access requests [--json]\n"
+                   "       " +
+                   program +
+                   " access approve --fingerprint SHA256:...\n"
+                   "       " +
+                   program +
+                   " access deny --fingerprint SHA256:...\n"
+                   "       " +
+                   program +
+                   " access remove --fingerprint SHA256:...\n"
+                   "       " +
+                   program +
+                   " access clear\n"
+                   "       " +
+                   program +
                    " devices [list]\n"
+                   "       " +
+                   program +
+                   " devices public\n"
+                   "       " +
+                   program +
+                   " devices add PUBLIC_KEY|-\n"
                    "       " +
                    program +
                    " devices forget FINGERPRINT\n"
@@ -925,11 +1137,19 @@ std::string UsageText(Verb verb) {
                    program +
                    " devices forget all\n"
                    "\n"
-                   "Machines that are allowed to connect to this one. Forgetting a machine means it\n"
-                   "has to pair again.\n";
+                   "Machines allowed to connect to this one (authorized_keys), and the machines\n"
+                   "waiting for approval (access requests). A device that connects without\n"
+                   "being allowed waits up to ten minutes for 'access approve'; 'access deny'\n"
+                   "drops its request. 'key public' prints this machine's own public key line.\n";
         case Verb::Trust:
             return "Usage: " + program +
                    " trust [list]\n"
+                   "       " +
+                   program +
+                   " trust public\n"
+                   "       " +
+                   program +
+                   " trust add ADDRESS PUBLIC_KEY|-|FINGERPRINT [--name ALIAS]\n"
                    "       " +
                    program +
                    " trust forget ADDRESS\n"
@@ -937,8 +1157,29 @@ std::string UsageText(Verb verb) {
                    program +
                    " trust forget all\n"
                    "\n"
-                   "Hosts this machine has decided to trust, by key. Forgetting a host means its key\n"
-                   "is accepted afresh on the next connection.\n";
+                   "Hosts this machine has decided to trust, by key. --name saves an alias. Trust\n"
+                   "follows the key, so a host stays trusted when its address changes. Forgetting\n"
+                   "a host asks for its fingerprint again on the next connection.\n";
+        case Verb::Host:
+            return "Usage: " + program +
+                   " host add ALIAS --address IP[:PORT] --host-key-stdin\n"
+                   "       " +
+                   program +
+                   " host update ALIAS [--address IP[:PORT]] [--host-key-stdin]\n"
+                   "       " +
+                   program +
+                   " host remove ALIAS\n"
+                   "       " +
+                   program +
+                   " host list [--json]\n"
+                   "       " +
+                   program +
+                   " host public\n"
+                   "       " +
+                   program +
+                   " host-key public\n"
+                   "\n"
+                   "The host key is an OpenSSH public key line read from stdin. Saved aliases work with connect, sources, shell, and send.\n";
         case Verb::Settings:
             return "Usage: " + program +
                    " settings [list]\n"
@@ -952,38 +1193,46 @@ std::string UsageText(Verb verb) {
                    "The same settings the desktop app reads and writes.\n";
         case Verb::Connect:
             return "Usage: " + program +
-                   " connect ADDRESS[:PORT] [--source ID|NAME|all] [flags]\n"
+                   " connect ADDRESS[:PORT]|INVITE [--source ID|NAME|all] [flags]\n"
                    "\n"
                    "Open a window on a host's screen and drive it. Without --source the host's\n"
-                   "first screen is shown; 'all' opens one window each.\n"
+                   "first screen is shown; 'all' opens one window each. A host that has not\n"
+                   "allowed this machine yet is asked to; connect waits up to two minutes for\n"
+                   "its owner to press Approve. An INVITE (deskhub://pair/...) skips both steps.\n"
                    "\n"
                    "  --source ID|NAME|all  which of the host's screens to watch\n"
                    "  --view-only           watch without typing or clicking\n"
                    "  --audio / --no-audio  play the host's sound, or do not\n"
-                   "  --passcode VALUE      the host's passcode, the same way sources takes it\n"
                    "  --name NAME           what the host sees this machine called\n"
+                   "  --accept-new-host-key save the key of a host seen for the first time\n"
+                   "  --approval-wait SEC   how long to wait for the host owner to approve (1-600, default 120)\n"
                    "\n"
-                   "F9 locks the pointer to the window, Escape lets it go again.\n";
+                   "F9 shows or hides the local pointer, F11 toggles full screen.\n";
         case Verb::Shell:
             return "Usage: " + program +
-                   " shell ADDRESS[:PORT] [--passcode VALUE] [--name NAME]\n"
+                   " shell ADDRESS[:PORT]|INVITE [--name NAME] [--resume ID] [--list]\n"
                    "\n"
                    "Open a shell on a host and drive it from this terminal. Everything the\n"
                    "shell prints is written straight through, so your own terminal draws it.\n"
+                   "A shell outlives a dropped connection or a closed window: it stays on the\n"
+                   "host until its shell exits, so --list shows the shells left behind and\n"
+                   "--resume ID picks one back up instead of opening a new one.\n"
                    "\n"
-                   "  --passcode VALUE  the host's passcode, the same way sources takes it\n"
-                   "  --name NAME       what the host sees this machine called\n";
+                   "  --name NAME       what the host sees this machine called\n"
+                   "  --accept-new-host-key  save the key of a host seen for the first time\n"
+                   "  --resume ID       reattach a shell the host is keeping, by its id\n"
+                   "  --list            list the shells open on the host, then quit\n";
         case Verb::Send:
             return "Usage: " + program +
-                   " send ADDRESS[:PORT] FILE [FILE...] [--passcode VALUE] [--name NAME]\n"
+                   " send ADDRESS[:PORT]|INVITE FILE [FILE...] [--name NAME]\n"
                    "\n"
                    "Send files to a host that was started with --files. The host stores them in\n"
                    "its transfer folder without asking, so it only takes files from machines it\n"
                    "has admitted. Names are reduced to a plain file name before they are stored,\n"
                    "and nothing already there is ever overwritten.\n"
                    "\n"
-                   "  --passcode VALUE  the host's passcode, the same way sources takes it\n"
                    "  --name NAME       what the host sees this machine called\n"
+                   "  --accept-new-host-key  save the key of a host seen for the first time\n"
                    "\n"
                    "At most " +
                    std::to_string(kMaxTransferFiles) +
@@ -1008,13 +1257,10 @@ std::string UsageText(Verb verb) {
                    "  --max-dim PX           cap the longest side of the picture\n"
                    "  --port PORT            the UDP port to share on\n"
                    "  --bind IP              share on one network only\n"
-                   "  --passcode VALUE       the passcode viewers must type\n"
                    "  --name NAME            what viewers see this machine called\n"
-                   "  --no-new-pairings      only machines that already paired may connect\n"
-                   "  --pairing deny|allow|ask  what to do when a new machine asks in\n"
-                   "                         (deny by default, ask needs a terminal)\n"
                    "  --status-interval MS   how often to print the status line\n"
                    "  --no-status            print nothing until it stops\n"
+                   "  --qr                   print a QR code a phone scans to connect at once\n"
                    "\n"
                    "Anything not named here comes from the settings the desktop app uses.\n";
         case Verb::Version:

@@ -2,13 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-CLANG_FORMAT_VERSION=22.1.3
-CLANG_TIDY_VERSION=22.1.8
-KTLINT_VERSION=1.5.0
-KTLINT_SHA256=a16be01dcc480aab2f55f444b620142152f66e31564b3b9376506d624c28a2ad
-SWIFTFORMAT_VERSION=0.62.1
-SWIFTFORMAT_MACOS_SHA256=7cb1cb1fae04932047c7015441c543848e8e60e1572d808d080e0a1f1661114a
-SWIFTFORMAT_LINUX_SHA256=61ff55f3581e2144a4ad114831167102c38be853df75c1477d20b40a8e8120aa
+. scripts/tools.sh
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
@@ -19,34 +13,6 @@ sync_submodules() {
         git submodule update --init
     else
         echo "[ok]      git submodules"
-    fi
-}
-
-verify_sha256() {
-    if have sha256sum; then
-        echo "$2  $1" | sha256sum --check --status -
-    else
-        echo "$2  $1" | shasum -a 256 --check --status -
-    fi
-}
-
-install_clang_format() {
-    if have clang-format && clang-format --version | grep -qF "$CLANG_FORMAT_VERSION"; then
-        echo "[ok]      clang-format $CLANG_FORMAT_VERSION"
-    else
-        echo "[install] clang-format $CLANG_FORMAT_VERSION (pipx)..."
-        pipx install --force "clang-format==$CLANG_FORMAT_VERSION"
-        pipx ensurepath
-    fi
-}
-
-install_clang_tidy() {
-    if have clang-tidy && clang-tidy --version | grep -qF "$CLANG_TIDY_VERSION"; then
-        echo "[ok]      clang-tidy $CLANG_TIDY_VERSION"
-    else
-        echo "[install] clang-tidy $CLANG_TIDY_VERSION (pipx, what 'make lint-tidy' runs)..."
-        pipx install --force "clang-tidy==$CLANG_TIDY_VERSION"
-        pipx ensurepath
     fi
 }
 
@@ -69,63 +35,78 @@ install_cargo_ndk() {
     fi
 }
 
-install_format_tools() {
-    mkdir -p tools
+ANDROID_NDK_VERSION="${ANDROID_NDK_VERSION:-26.1.10909125}"
+ANDROID_SDK_PACKAGES="platform-tools platforms;android-37.0 ndk;$ANDROID_NDK_VERSION cmake;3.22.1"
 
-    if [ -f tools/ktlint.jar ] && [ "$(cat tools/ktlint.jar.version 2>/dev/null)" = "$KTLINT_VERSION" ]; then
-        echo "[ok]      ktlint $KTLINT_VERSION (tools/ktlint.jar)"
-    else
-        echo "[install] ktlint $KTLINT_VERSION..."
-        curl -fsSL -o tools/ktlint.jar "https://github.com/pinterest/ktlint/releases/download/$KTLINT_VERSION/ktlint"
-        verify_sha256 tools/ktlint.jar "$KTLINT_SHA256" || {
-            echo "bootstrap: ktlint download failed the checksum check." >&2
-            rm -f tools/ktlint.jar tools/ktlint.jar.version
-            exit 1
-        }
-        echo "$KTLINT_VERSION" >tools/ktlint.jar.version
-    fi
-
-    if have swiftformat; then
-        echo "[ok]      swiftformat ($(command -v swiftformat))"
-    elif [ -x tools/swiftformat ] && [ "$(tools/swiftformat --version 2>/dev/null)" = "$SWIFTFORMAT_VERSION" ]; then
-        echo "[ok]      swiftformat $SWIFTFORMAT_VERSION (tools/swiftformat)"
-    else
-        echo "[install] SwiftFormat $SWIFTFORMAT_VERSION..."
-        case "$(uname -s)" in
-        Darwin) ASSET=swiftformat.zip       BIN=swiftformat       SHA=$SWIFTFORMAT_MACOS_SHA256 ;;
-        *)      ASSET=swiftformat_linux.zip BIN=swiftformat_linux SHA=$SWIFTFORMAT_LINUX_SHA256 ;;
-        esac
-        curl -fsSL -o tools/swiftformat.zip "https://github.com/nicklockwood/SwiftFormat/releases/download/$SWIFTFORMAT_VERSION/$ASSET"
-        verify_sha256 tools/swiftformat.zip "$SHA" || {
-            echo "bootstrap: SwiftFormat download failed the checksum check." >&2
-            rm -f tools/swiftformat.zip
-            exit 1
-        }
-        unzip -o -q -d tools tools/swiftformat.zip "$BIN"
-        if [ "$BIN" != swiftformat ]; then mv "tools/$BIN" tools/swiftformat; fi
-        chmod +x tools/swiftformat
-        rm -f tools/swiftformat.zip
-    fi
+missing_android_packages() {
+    for pkg in $ANDROID_SDK_PACKAGES; do
+        [ -d "$1/$(echo "$pkg" | tr ';' '/')" ] || printf ' %s' "$pkg"
+    done
 }
 
 install_android_packages() {
     SDK="${ANDROID_HOME:-$1}"
+    ANDROID_CLI=""
     SDKMANAGER=""
+    for cand in "$SDK"/cmdline-tools/*/bin/android; do
+        if [ -x "$cand" ]; then ANDROID_CLI="$cand"; break; fi
+    done
     for cand in "$SDK"/cmdline-tools/*/bin/sdkmanager; do
         if [ -x "$cand" ]; then SDKMANAGER="$cand"; break; fi
     done
-    if [ -n "$SDKMANAGER" ]; then
-        echo "[ok]      Android SDK ($SDK)"
-        if [ -d "$SDK/platform-tools" ] && [ -d "$SDK/platforms/android-37.0" ] &&
-           [ -d "$SDK/ndk/26.1.10909125" ] && [ -d "$SDK/cmake/3.22.1" ]; then
-            echo "[ok]      Android SDK packages (platform 37.0, NDK 26.1.10909125, cmake 3.22.1)"
-            return
-        fi
-        echo "[install] SDK packages (platform 37.0, NDK 26.1.10909125, cmake 3.22.1)..."
-        "$SDKMANAGER" --install 'platform-tools' 'platforms;android-37.0' 'ndk;26.1.10909125' 'cmake;3.22.1'
-    else
+    if [ -z "$ANDROID_CLI" ] && [ -z "$SDKMANAGER" ]; then
         echo "[action]  Android cmdline-tools missing - install Android Studio or sdkmanager, set ANDROID_HOME, then re-run bootstrap."
+        return
     fi
+    echo "[ok]      Android SDK ($SDK)"
+    missing=$(missing_android_packages "$SDK")
+    if [ -z "$missing" ]; then
+        echo "[ok]      Android SDK packages ($ANDROID_SDK_PACKAGES)"
+        return
+    fi
+    echo "[install] SDK packages (${missing# })..."
+    for pkg in $missing; do
+        if [ -n "$ANDROID_CLI" ]; then
+            "$ANDROID_CLI" sdk install "$(echo "$pkg" | tr ';' '/')" || true
+        else
+            "$SDKMANAGER" --install "$pkg" || true
+        fi
+    done
+    missing=$(missing_android_packages "$SDK")
+    [ -z "$missing" ] || {
+        echo "bootstrap: Android SDK packages still absent after the install ran:$missing" >&2
+        echo "           cmdline-tools 23 replaced sdkmanager with 'android sdk install <group>/<version>', which returns a" >&2
+        echo "           non-zero exit code even when it succeeds, so bootstrap judges the install by the directories under" >&2
+        echo "           $SDK rather than by that code. Install them by hand and re-run." >&2
+        exit 1
+    }
+}
+
+CMAKE_MIN_VERSION=3.25
+
+cmake_is_recent_enough() {
+    local have
+    have=$(cmake --version 2>/dev/null | awk 'NR == 1 { print $3 }')
+    [ -n "$have" ] && [ "$(printf '%s\n%s\n' "$CMAKE_MIN_VERSION" "$have" | sort -V | head -1)" = "$CMAKE_MIN_VERSION" ]
+}
+
+ensure_recent_cmake() {
+    if cmake_is_recent_enough; then
+        echo "[ok]      cmake ($(cmake --version | awk 'NR == 1 { print $3 }'))"
+        return 0
+    fi
+    echo "[install] cmake >= $CMAKE_MIN_VERSION through pipx (this release's apt cmake is older)..."
+    pipx install --force "cmake>=$CMAKE_MIN_VERSION,<4"
+    pipx ensurepath >/dev/null
+    PATH="$HOME/.local/bin:$PATH"
+    export PATH
+    hash -r
+    cmake_is_recent_enough || {
+        echo "bootstrap: cmake is still older than $CMAKE_MIN_VERSION after the pipx install - the root" >&2
+        echo "           CMakeLists.txt refuses anything older. Put ~/.local/bin ahead of /usr/bin on PATH." >&2
+        exit 1
+    }
+    echo "[ok]      cmake ($(cmake --version | awk 'NR == 1 { print $3 }'), $(command -v cmake))"
 }
 
 sync_submodules
@@ -140,7 +121,7 @@ Darwin)
 
     have brew || { echo "Homebrew not found - install from https://brew.sh first." >&2; exit 1; }
 
-    for pkg in cmake ninja swiftlint pipx; do
+    for pkg in cmake ninja pipx; do
         if have "$pkg"; then
             echo "[ok]      $pkg ($(command -v "$pkg"))"
         else
@@ -155,8 +136,8 @@ Darwin)
         brew install llvm
     fi
 
-    if have java; then
-        echo "[ok]      java ($(command -v java))"
+    if /usr/libexec/java_home -v 17 >/dev/null 2>&1; then
+        echo "[ok]      JDK 17 ($(/usr/libexec/java_home -v 17))"
     else
         echo "[install] JDK 17 (Temurin)..."
         brew install --cask temurin@17
@@ -167,32 +148,32 @@ Darwin)
     scripts/build-quiche.sh apple
     scripts/build-opus.sh apple
 
-    install_clang_format
-    install_clang_tidy
-    install_format_tools
+    ensure_local_style_tools
+    ensure_local_swiftlint
     install_android_packages "$HOME/Library/Android/sdk"
 
-    ANDROID_NDK_HOME="$(ls -d "$HOME"/Library/Android/sdk/ndk/* 2>/dev/null | tail -1)"
-    if [ -n "$ANDROID_NDK_HOME" ]; then
+    ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_HOME:-$HOME/Library/Android/sdk}/ndk/$ANDROID_NDK_VERSION}"
+    if [ -d "$ANDROID_NDK_HOME" ]; then
         export ANDROID_NDK_HOME
         scripts/build-quiche.sh android
         scripts/build-opus.sh android
     else
-        echo "[skip]    quiche and opus for Android (no NDK under ~/Library/Android/sdk/ndk)"
+        echo "[skip]    quiche and opus for Android (no NDK at $ANDROID_NDK_HOME)"
     fi
     ;;
 
 Linux)
     have apt-get || { echo "Only Ubuntu/Debian (apt) is supported for now." >&2; exit 1; }
 
-    echo "[install] apt packages (build-essential clang llvm cmake ninja-build openjdk-17-jdk-headless pipx unzip curl pkg-config rpm)..."
+    echo "[install] apt packages (build-essential clang llvm cmake ninja-build openjdk-17-jdk-headless pipx python3-venv unzip curl pkg-config rpm)..."
     scripts/apt-install.sh build-essential clang llvm cmake ninja-build \
-        openjdk-17-jdk-headless pipx unzip curl pkg-config rpm
+        openjdk-17-jdk-headless pipx python3-venv unzip curl pkg-config rpm
+    ensure_recent_cmake
 
     echo "[install] apt packages for the Ubuntu app (PipeWire, VA-API, GTK3, tray, nasm)..."
     scripts/apt-install.sh \
         libgtk-3-dev libglib2.0-dev libepoxy-dev libegl-dev libgles-dev \
-        libdrm-dev libva-dev libpipewire-0.3-dev libspa-0.2-dev \
+        libdrm-dev libgbm-dev libva-dev libpipewire-0.3-dev libspa-0.2-dev \
         libayatana-appindicator3-dev \
         nasm
 
@@ -206,18 +187,16 @@ Linux)
     scripts/build-quiche.sh host
     scripts/build-opus.sh host
 
-    install_clang_format
-    install_clang_tidy
-    install_format_tools
+    ensure_local_style_tools
     install_android_packages "$HOME/Android/Sdk"
 
-    ANDROID_NDK_HOME="$(ls -d "$HOME"/Android/Sdk/ndk/* 2>/dev/null | tail -1)"
-    if [ -n "$ANDROID_NDK_HOME" ]; then
+    ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_HOME:-$HOME/Android/Sdk}/ndk/$ANDROID_NDK_VERSION}"
+    if [ -d "$ANDROID_NDK_HOME" ]; then
         export ANDROID_NDK_HOME
         scripts/build-quiche.sh android
         scripts/build-opus.sh android
     else
-        echo "[skip]    quiche and opus for Android (no NDK under ~/Android/Sdk/ndk)"
+        echo "[skip]    quiche and opus for Android (no NDK at $ANDROID_NDK_HOME)"
     fi
     ;;
 

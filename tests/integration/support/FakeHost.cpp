@@ -1,13 +1,17 @@
 #include "support/FakeHost.h"
 
 #include "support/FakeVideo.h"
+#include "support/TestSupport.h"
 
 #include "deskhub/control/StreamSize.h"
 #include "deskhub/session/host/SourcePipeline.h"
 
 #include "deskhubp/system/Clock.h"
+#include "deskhubp/system/HostIdentity.h"
+#include "deskhubp/system/TrustStoreFile.h"
 
 #include <cmath>
+#include <ctime>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -75,13 +79,12 @@ void SharingHost::StopTone() {
 }
 
 bool SharingHost::Start(const std::vector<deskhub::media::ShareSource>& sources, uint16_t port,
-    uint32_t fps, uint32_t maxDim, const std::string& passcode, bool allowInput, bool audio) {
+    uint32_t fps, uint32_t maxDim, bool allowInput, bool audio) {
     deskhub::media::ShareOptions opt;
     opt.fps = fps;
     opt.maxDim = maxDim;
     opt.bitrateMbps = 8;
     opt.port = port;
-    opt.passcode = passcode;
     opt.allowInput = allowInput;
     opt.audio = audio;
 
@@ -90,9 +93,6 @@ bool SharingHost::Start(const std::vector<deskhub::media::ShareSource>& sources,
     deskhubp::HostEnginePolicy policy;
     policy.source = deskhubp::MakeDefaultSourcePolicy<Pipeline>();
     policy.status = deskhubp::MakeDefaultStatusHooks<Pipeline>();
-    policy.onApprovalNeeded = [this](uint64_t addrPacked, std::string, std::string) {
-        PushPairingRequest(addrPacked);
-    };
 
     policy.startAudioCapture = [this](const deskhub::media::AudioFormat& format,
                                    std::function<void(std::span<const int16_t>)> offer) {
@@ -172,6 +172,13 @@ bool SharingHost::Start(const std::vector<deskhub::media::ShareSource>& sources,
         return deskhub::RetargetStream(st, engine->options().maxDim);
     };
 
+    const auto client = deskhubp::LoadOrCreateHostIdentity();
+    const auto host = deskhubp::LoadOrCreateHostIdentity();
+    const std::string address = NetAddr{0x7F000001u, port}.ToString();
+    if (!client.Valid() || !host.Valid() ||
+        !GrantClientKey(client) ||
+        !deskhubp::RememberTrustedHost(host.fingerprint, "loopback-host", address, std::time(nullptr)))
+        return false;
     return engine_.Start(sources, opt, std::move(policy));
 }
 

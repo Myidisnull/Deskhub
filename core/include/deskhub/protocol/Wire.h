@@ -12,7 +12,7 @@
 
 namespace deskhub {
 
-inline constexpr uint8_t kProtocolVersion = 2;
+inline constexpr uint8_t kProtocolVersion = 3;
 inline constexpr size_t kMaxDatagram = 1200;
 inline constexpr size_t kCommonHeaderSize = 8;
 inline constexpr size_t kVideoHeaderSize = 16;
@@ -81,6 +81,8 @@ enum class MsgType : uint8_t {
     TermResize = 0x53,
     TermClose = 0x54,
     TermExit = 0x55,
+    TermList = 0x56,
+    TermListAck = 0x57,
     AuthStart = 0x60,
     AuthChallenge = 0x61,
     AuthResponse = 0x62,
@@ -95,10 +97,6 @@ enum class MsgType : uint8_t {
 
 inline constexpr uint8_t kVideoFlagIdr = 1u << 0;
 inline constexpr uint8_t kVideoFlagFrameEnd = 1u << 1;
-
-inline constexpr uint16_t kCodecMaskH264 = 1u << 0;
-enum class Codec : uint8_t { H264 = 0,
-    Rejected = 0xFF };
 
 struct CommonHeader {
     uint8_t ver;
@@ -147,100 +145,78 @@ inline constexpr uint16_t kClientWantsAudio = 1u << 0;
 
 inline constexpr size_t kMaxClientNameBytes = 64;
 
-inline constexpr size_t kPasscodeDigits = 4;
-
-inline constexpr bool IsValidPasscode(std::string_view p) {
-    if (p.size() != kPasscodeDigits) return false;
-    for (char c : p)
-        if (c < '0' || c > '9') return false;
-    return true;
-}
-
-inline constexpr uint32_t kPasscodeRange = 10000;
-
-inline std::string PasscodeFromRandom(uint32_t value) {
-    std::string out(kPasscodeDigits, '0');
-    uint32_t left = value % kPasscodeRange;
-    for (size_t i = kPasscodeDigits; i-- > 0;) {
-        out[i] = char('0' + left % 10);
-        left /= 10;
-    }
-    return out;
-}
-
 struct Hello {
     uint32_t clientId;
-    uint16_t codecMask;
     uint16_t maxWidth;
     uint16_t maxHeight;
-    uint8_t desiredFps;
     uint16_t features;
     uint8_t sourceId = 0;
-    std::string passcode{};
     std::string clientName{};
 };
 
 enum class RejectReason : uint8_t {
     None = 0,
     Busy = 1,
-    CodecMismatch = 2,
-    WrongPasscode = 3,
 };
 
 struct HelloAck {
     uint32_t sessionId;
-    Codec codec;
     uint16_t width;
     uint16_t height;
     uint8_t fps;
     uint32_t bitrateBps;
-    uint64_t timebaseUs;
+    bool rejected = false;
     RejectReason reason = RejectReason::None;
 };
 
-inline constexpr size_t kAuthNonceBytes = 32;
-inline constexpr size_t kAuthSaltBytes = 16;
-inline constexpr size_t kAuthMacBytes = 32;
+inline constexpr size_t kAuthSessionIdBytes = 32;
+inline constexpr uint8_t kAuthVersion = 8;
 inline constexpr size_t kMaxAuthBlobBytes = 256;
+inline constexpr size_t kPairingTokenBytes = 32;
+using PairingToken = std::array<uint8_t, kPairingTokenBytes>;
 
 enum class AuthMode : uint8_t {
     Denied = 0,
     Signature = 1,
-    Passcode = 2,
-    Approval = 3,
+    ConfigError = 2,
+    AwaitingApproval = 3,
 };
 
 enum class AuthResultCode : uint8_t {
     Accepted = 0,
-    WrongPasscode = 1,
-    NotPaired = 2,
-    PairingDisabled = 3,
-    Refused = 4,
-    TimedOut = 5,
-    Locked = 6,
+    NotPaired = 1,
+    Refused = 2,
+    TimedOut = 3,
+    VersionMismatch = 4,
+    BadSignature = 5,
+    ConfigError = 6,
+    UntrustedHost = 7,
+    LocalKeyUnavailable = 8,
+    AwaitingApproval = 9,
+    RateLimited = 10,
 };
+
+constexpr bool IsWireAuthResultCode(uint8_t code) {
+    return code <= uint8_t(AuthResultCode::ConfigError) ||
+           code == uint8_t(AuthResultCode::AwaitingApproval);
+}
 
 struct AuthStart {
     std::vector<uint8_t> publicKey{};
     std::string clientName{};
-    bool hasPasscode = false;
+    std::vector<uint8_t> pairingToken{};
 };
 
 struct AuthChallenge {
     AuthMode mode = AuthMode::Denied;
-    std::array<uint8_t, kAuthNonceBytes> nonce{};
-    std::array<uint8_t, kAuthSaltBytes> salt{};
-    std::vector<uint8_t> spake{};
 };
 
 struct AuthResponse {
     std::vector<uint8_t> proof{};
-    std::array<uint8_t, kAuthMacBytes> confirm{};
 };
 
 struct AuthResult {
     AuthResultCode code = AuthResultCode::NotPaired;
-    std::array<uint8_t, kAuthMacBytes> confirm{};
 };
 
 struct PingPong {
@@ -249,7 +225,6 @@ struct PingPong {
 };
 
 struct Feedback {
-    uint16_t lostFrames;
     uint8_t lossPct;
     uint16_t rttMs;
     uint32_t recvBitrateKbps;
@@ -285,10 +260,6 @@ struct InputEvent {
     uint8_t state = 0;
     uint8_t absolute = 0;
 };
-
-inline constexpr bool IsStateEvent(InputType t) {
-    return t == InputType::Key || t == InputType::MouseButton;
-}
 
 struct VideoHeader {
     uint32_t frameId;
@@ -341,9 +312,9 @@ size_t BuildAuthChallenge(std::span<uint8_t> out, const AuthChallenge& m);
 size_t BuildAuthResponse(std::span<uint8_t> out, const AuthResponse& m);
 size_t BuildAuthResult(std::span<uint8_t> out, const AuthResult& m);
 size_t BuildStart(std::span<uint8_t> out, uint32_t sessionId);
-size_t BuildListSources(std::span<uint8_t> out, std::string_view passcode = {});
+size_t BuildListSources(std::span<uint8_t> out);
 size_t BuildSourceList(std::span<uint8_t> out, std::span<const SourceInfo> sources,
-    HostCaps caps = {});
+    HostCaps caps = {}, std::string_view hostName = {});
 size_t BuildBye(std::span<uint8_t> out, uint32_t sessionId);
 size_t BuildPing(std::span<uint8_t> out, uint32_t sessionId, const PingPong& m);
 size_t BuildPong(std::span<uint8_t> out, uint32_t sessionId, const PingPong& m);
@@ -369,8 +340,8 @@ std::optional<CommonHeader> ParseCommonHeader(std::span<const uint8_t> datagram)
 std::span<const uint8_t> PayloadOf(std::span<const uint8_t> datagram);
 
 std::optional<Hello> ParseHello(std::span<const uint8_t> payload);
-std::string ParseListSourcesPasscode(std::span<const uint8_t> payload);
 size_t ParseSourceList(std::span<const uint8_t> payload, std::span<SourceInfo> out);
+std::string ParseSourceListHostName(std::span<const uint8_t> payload);
 std::optional<HelloAck> ParseHelloAck(std::span<const uint8_t> payload);
 std::optional<AuthStart> ParseAuthStart(std::span<const uint8_t> payload);
 std::optional<AuthChallenge> ParseAuthChallenge(std::span<const uint8_t> payload);
@@ -423,6 +394,12 @@ inline constexpr uint16_t kMaxTermRows = 1000;
 inline constexpr uint16_t kDefaultTermCols = 80;
 inline constexpr uint16_t kDefaultTermRows = 24;
 
+enum class TerminalState : uint8_t {
+    Live = 0,
+    Detached = 1,
+    Local = 2,
+};
+
 struct TermSize {
     uint16_t cols = kDefaultTermCols;
     uint16_t rows = kDefaultTermRows;
@@ -430,22 +407,33 @@ struct TermSize {
     bool operator==(const TermSize&) const = default;
 };
 
+struct TermSessionEntry {
+    uint32_t termId = 0;
+    TerminalState state = TerminalState::Live;
+    TermSize size{};
+    std::string clientName{};
+};
+
+struct TermSessionList {
+    std::vector<TermSessionEntry> sessions{};
+};
+
+inline constexpr size_t kMaxTermListEntries = 16;
+
 bool IsValidTermSize(TermSize size);
 TermSize ClampTermSize(TermSize size);
 
 struct TermOpen {
     TermSize size{};
     uint32_t resumeId = 0;
-    std::string passcode{};
     std::string clientName{};
 };
 
 enum class TermReason : uint8_t {
     Accepted = 0,
-    WrongPasscode = 1,
-    TooManySessions = 2,
-    NotShared = 3,
-    NoSuchSession = 4,
+    TooManySessions = 1,
+    NotShared = 2,
+    NoSuchSession = 3,
 };
 
 struct TermOpenAck {
@@ -460,11 +448,14 @@ size_t BuildTermData(std::span<uint8_t> out, uint32_t termId, std::span<const ui
 size_t BuildTermResize(std::span<uint8_t> out, uint32_t termId, TermSize size);
 size_t BuildTermClose(std::span<uint8_t> out, uint32_t termId);
 size_t BuildTermExit(std::span<uint8_t> out, uint32_t termId, int32_t exitCode);
+size_t BuildTermList(std::span<uint8_t> out);
+size_t BuildTermListAck(std::span<uint8_t> out, const TermSessionList& m);
 
 std::optional<TermOpen> ParseTermOpen(std::span<const uint8_t> payload);
 std::optional<TermOpenAck> ParseTermOpenAck(std::span<const uint8_t> payload);
 std::optional<TermSize> ParseTermResize(std::span<const uint8_t> payload);
 std::optional<int32_t> ParseTermExit(std::span<const uint8_t> payload);
+std::optional<TermSessionList> ParseTermListAck(std::span<const uint8_t> payload);
 
 inline constexpr size_t kMaxTransferFiles = 32;
 inline constexpr size_t kMaxTransferNameBytes = 255;

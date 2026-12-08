@@ -36,6 +36,34 @@ struct HostQuery: Sendable {
     var caps = HostCaps()
 }
 
+struct HostQueryOutcome: Sendable {
+    var query: HostQuery?
+    var failure = ""
+    var newHostKey = ""
+    var answeredAddress = ""
+    var failureKind: Int32 = 0
+
+    func failed(as kind: DHSourceQueryFailure) -> Bool {
+        failureKind == Int32(kind.rawValue)
+    }
+}
+
+struct AccessRequestRow: Identifiable, Hashable, Sendable {
+    let name: String
+    let address: String
+    let shortKey: String
+    let fingerprint: String
+
+    var id: String { fingerprint }
+}
+
+struct PendingHostTrust: Sendable, Equatable {
+    let address: String
+    let fingerprint: String
+    let prompt: String
+    var invite = ""
+}
+
 struct TransferState: Sendable, Equatable {
     var active = false
     var done = false

@@ -31,18 +31,23 @@ enum class HostLinkState : uint8_t {
     Refused = 6,
     Failed = 7,
     Ended = 8,
+    AwaitingApproval = 9,
 };
+
+inline constexpr uint64_t kDefaultApprovalWaitUs = 120'000'000;
 
 struct HostLinkConfig {
     NetAddr host{};
     std::string hostLabel{};
-    std::string passcode{};
     std::string clientName{};
     bool recoverLink = false;
-    bool trustGate = true;
+    bool acceptNewHostKey = false;
+    std::optional<deskhub::Fingerprint> expectedHostKey{};
+    std::vector<uint8_t> pairingToken{};
+    uint64_t approvalWaitUs = kDefaultApprovalWaitUs;
     uint64_t recoverGraceUs = 0;
     uint32_t connectTimeoutMs = 10'000;
-    uint32_t authTimeoutMs = 65'000;
+    uint32_t authTimeoutMs = kClientAuthTimeoutMs;
     uint32_t recvWaitMs = 5;
 };
 
@@ -52,7 +57,6 @@ struct HostLinkCallbacks {
     std::function<void(bool resumed)> onReady;
     std::function<void()> onLinkLost;
     std::function<void(uint64_t streamId)> onStreamBroken;
-    std::function<void(const deskhub::LinkPulseView&)> onPulse;
 };
 
 class HostLinkChannel {
@@ -86,7 +90,6 @@ public:
     void RejectFingerprint();
 
     void RequestRedial();
-    deskhub::LinkPulseView Pulse() const;
 
     bool Send(std::span<const uint8_t> message);
     bool SendRecordOn(uint64_t streamId, std::span<const uint8_t> message);
@@ -101,12 +104,6 @@ public:
     std::string Message() const;
     std::string FingerprintText() const;
     deskhub::TrustVerdict Verdict() const;
-    deskhub::AuthResultCode AuthCode() const {
-        return authCode_.load(std::memory_order_acquire);
-    }
-    const HostLinkConfig& Config() const {
-        return config_;
-    }
 
 private:
     enum class TrustDecision : int { Pending = 0,
@@ -117,14 +114,17 @@ private:
     bool DialAndAdmit();
     bool AwaitEstablished();
     bool SettleTrust();
+    bool PinExpectedHostKey(const deskhub::Fingerprint& expected, const deskhub::Fingerprint& peer,
+        const std::string& endpoint);
     bool RunAuth();
+    bool WaitBeforeRedial(uint32_t attempt);
+    bool KeepWaitingForApproval();
     void PumpReady();
     void Route(std::span<const uint8_t> message);
     void SetState(HostLinkState state, std::string_view message);
     void Fail(HostLinkState state, std::string_view message);
     void NoteSent();
     void SendLinkPing(uint64_t nowUs);
-    void PublishPulse(uint64_t nowUs);
 
     HostLinkConfig config_{};
     HostLinkCallbacks cb_{};
@@ -139,7 +139,6 @@ private:
     mutable std::mutex mutex_;
     std::thread thread_{};
     std::atomic<HostLinkState> state_{HostLinkState::Idle};
-    std::atomic<deskhub::AuthResultCode> authCode_{deskhub::AuthResultCode::NotPaired};
     std::atomic<int> trustDecision_{int(TrustDecision::Pending)};
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_{false};
@@ -150,8 +149,9 @@ private:
     uint64_t keepaliveIntervalUs_ = 0;
     uint64_t linkLostAtUs_ = 0;
     uint32_t redialAttempts_ = 0;
+    uint64_t approvalStartedUs_ = 0;
+    uint32_t approvalAttempts_ = 0;
     deskhub::LinkPulse pulse_{};
-    deskhub::LinkPulseView pulseView_{};
 };
 
 }

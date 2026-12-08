@@ -1,8 +1,0 @@
-• Âm thanh — nghe được máy tính bạn đang xem phát gì, khớp với hình
-• Truyền file hai chiều: gửi sang máy tính, và nhận lại thứ máy tính gửi. Ảnh và video vào thư viện ảnh, mọi thứ khác vào app Files, kèm thông báo cho biết vừa nhận được gì
-• iPhone hay iPad nhận file ngay từ lúc mở app, kể cả khi đang chia sẻ màn hình
-• Kết nối một lần, rồi chọn thứ muốn mở: màn hình, shell, hay truyền file
-• Dòng trạng thái kết nối có ping của máy chủ và nút Ngắt kết nối
-• Phiên bị rớt mạng giờ tự nối lại thay vì kết thúc
-• Chia sẻ màn hình thiết bị này giờ kèm cả âm thanh các app đang phát
-• Sửa lỗi và cải thiện độ ổn định khi stream
